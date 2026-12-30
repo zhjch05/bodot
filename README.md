@@ -18,9 +18,9 @@ Write gameplay in Blood, define scenes in code or in `.bdsn` text files, and ins
 
 ## Cascade 3D in the editor
 
-[![Cascade 3D running in Bodot with the Profiler showing live frame and GPU timings](docs/cascade-3d.jpg)](docs/cascade-3d.mp4)
+https://github.com/user-attachments/assets/4f3abbeb-fea5-4351-b752-99df3fbd70b6
 
-[▶ Watch the demo (MP4, 10 seconds)](docs/cascade-3d.mp4) · Follow the simulation, frame and GPU timings in the Profiler as the balls fall through the paddles.
+Follow the simulation, frame and GPU timings in the Profiler as the balls fall through the paddles. [Download the MP4](docs/cascade-3d.mp4?raw=true) (9.8 seconds, 4.4 MB).
 
 ## Run the editor
 
