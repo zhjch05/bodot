@@ -1,0 +1,293 @@
+/// Planar geometry. XY shares the world's vector storage, but the only angular
+/// degree of freedom is Z. Convex shapes are points, segments or CCW polygons
+/// with an optional radius. A disk and a capsule need no tessellation.
+namespace rigid
+
+const PLANAR: u32 = 28
+@inline fn xy(v: math.Vec3) -> math.Vec3 { v3(v.x, v.y, 0.0) }
+@inline fn perp(v: math.Vec3) -> math.Vec3 { v3(-v.y, v.x, 0.0) }
+fn planar_rotation(q: math.Quat) -> math.Quat { fix(math.Quat { x: 0.0, y: 0.0, z: q.z, w: q.w }) }
+
+priv fn ordered(x: f32) -> u32 {
+    let bits = (x + 0.0).to_bits()
+    bits ^ (if x < 0.0 { 0xffffffffu32 } else { 0x80000000u32 })
+}
+
+/// Monotone chain over the source points, before the spatial hull simplifies them.
+fn silhouette(points: [math.Vec3]) -> Vec<math.Vec3> {
+    let pts: Vec<math.Vec3> = []
+    for p in points { pts.push(xy(p)) }
+    pts.sort_by_key({ p => ordered(p.x).to_u64() << 32 | ordered(p.y).to_u64() })
+    let out: Vec<math.Vec3> = []
+    for reverse in [false, true] {
+        let base = out.len()
+        for i in 0..pts.len() {
+            let p = pts[if reverse { pts.len() - 1 - i } else { i }]
+            if out.len() > base && len(sub(out[out.len() - 1], p)) < 1.0e-7 { continue }
+            while out.len() >= base + 2 {
+                let a = out[out.len() - 2]
+                let b = out[out.len() - 1]
+                if cross(sub(b, a), sub(p, b)).z > 0.0 { break }
+                out.truncate(out.len() - 1)
+            }
+            out.push(p)
+        }
+        if out.len() > base { out.truncate(out.len() - 1) }
+    }
+    out
+}
+
+fn reach2(solids: Vec<Solid>, s: Shape) -> (f32, f32) {
+    let h = s.half
+    match s.kind {
+        .Box | .Cylinder => (fmin(h.x, h.y), len(xy(h))),
+        .Hull | .Mesh => {
+            let b = solids[s.solid.to_u64()].bounds
+            (0.25 * fmin(b.hi.x - b.lo.x, b.hi.y - b.lo.y), len(xy(high(vabs(b.lo), vabs(b.hi)))))
+        }
+        _ => reach(solids, s)
+    }
+}
+
+/// Area and polar moment per unit mass. The capsule's two semicircles have
+/// centroids 4r/(3π) beyond their respective diameters.
+fn heft2(solids: Vec<Solid>, s: Shape) -> Heft {
+    let (r, h) = (s.half.x, s.half.y)
+    let disk = 3.14159265 * r * r
+    let rect = 4.0 * r * h
+    let box_i = (r * r + h * h) / 3.0
+    match s.kind {
+        .Ball => Heft { volume: disk, inertia: Sym { zz: 0.5 * r * r } },
+        .Box | .Cylinder => Heft { volume: rect, inertia: Sym { zz: box_i } },
+        .Capsule => {
+            let caps = disk * (0.5 * r * r + h * h) + 8.0 / 3.0 * h * r * r * r
+            Heft { volume: rect + disk, inertia: Sym { zz: (rect * box_i + caps) / (rect + disk) } }
+        }
+        .Cone => Heft { volume: rect * 0.5, mid: v3(0.0, -h / 3.0, 0.0), inertia: Sym { zz: r * r / 6.0 + 2.0 * h * h / 9.0 } },
+        .Mesh => Heft {},
+        .Hull => {
+            let vs = solids[s.solid.to_u64()].outline
+            if vs.len() < 3 { return Heft {} }
+            let (area, moment) = (0.0f32, 0.0f32)
+            let c = math.Vec3.ZERO
+            for i in 1..vs.len() - 1 {
+                let (a, b) = (sub(vs[i], vs[0]), sub(vs[i + 1], vs[0]))
+                let w = 0.5 * cross(a, b).z
+                area += w
+                c = mad(c, add(a, b), w / 3.0)
+                moment += w * (dot(a, a) + dot(a, b) + dot(b, b)) / 6.0
+            }
+            c = mul(c, reciprocal(area))
+            Heft { volume: area, mid: add(c, vs[0]), inertia: Sym { zz: fmax(0.0, moment * reciprocal(area) - dot(c, c)) } }
+        }
+    }
+}
+
+priv fn vertices(mut v: Vec<math.Vec3>, solids: Vec<Solid>, a: Placed) -> f32 {
+    v.clear()
+    let (r, h) = (a.shape.half.x, a.shape.half.y)
+    match a.shape.kind {
+        .Ball => { v.push(a.p); return r }
+        .Capsule => {
+            let d = mul(rot(a.q, math.Vec3.Y), h)
+            v.push(sub(a.p, d))
+            v.push(add(a.p, d))
+            return r
+        }
+        .Hull => { for p in solids[a.shape.solid.to_u64()].outline { v.push(add(a.p, rot(a.q, p))) } }
+        .Mesh => ()
+        _ => {
+            let x = mul(rot(a.q, math.Vec3.X), r)
+            let y = mul(rot(a.q, math.Vec3.Y), h)
+            v.push(sub(sub(a.p, y), x))
+            v.push(add(sub(a.p, y), x))
+            if a.shape.kind == .Cone { v.push(add(a.p, y)) } else {
+                v.push(add(add(a.p, y), x))
+                v.push(sub(add(a.p, y), x))
+            }
+        }
+    }
+    0.0
+}
+
+@derive(Copy)
+struct Separation { n: math.Vec3 = math.Vec3.Y, gap: f32 = -1.0e30 }
+
+fn support(v: [math.Vec3], n: math.Vec3) -> math.Vec3 {
+    let best = v[0]
+    for p in v { if dot(n, p) > dot(n, best) { best = p } }
+    best
+}
+
+/// Each outward edge normal is a candidate separating axis. Rounded corners
+/// also need the direction between the nearest vertices.
+priv fn axes(mut best: Separation, a: [math.Vec3], b: [math.Vec3], flip: bool) {
+    if a.len() < 2 { return }
+    for i in 0..a.len() {
+        let n = unit_or(perp(sub(a[i], a[(i + 1) % a.len()])), math.Vec3.ZERO)
+        if dot(n, n) < 0.5 { continue }
+        let gap = dot(n, sub(support(b, neg(n)), a[i]))
+        if gap > best.gap { best = Separation { n: if flip { neg(n) } else { n }, gap } }
+    }
+}
+
+fn separation2(a: [math.Vec3], b: [math.Vec3], radius: f32) -> Separation {
+    let best = Separation {}
+    axes(mut best, a, b, false)
+    axes(mut best, b, a, true)
+    if radius > 0.0 || a.len() < 3 || b.len() < 3 {
+        for p in a { for q in b {
+            let n = unit_or(sub(q, p), math.Vec3.Y)
+            let gap = dot(n, sub(support(b, neg(n)), support(a, n)))
+            if gap > best.gap { best = Separation { n, gap } }
+        } }
+    }
+    best.gap -= radius
+    best
+}
+
+/// Pick the incident edge adjacent to the support vertex. Keep both ends
+/// through clipping, even when one end is slightly higher than the other.
+priv fn feature(v: [math.Vec3], n: math.Vec3, tangent: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let at: u64 = 0
+    for i in 1..v.len() { if dot(v[i], n) > dot(v[at], n) { at = i } }
+    let p = v[at]
+    let q = p
+    let best: f32 = 0.0
+    for i in [(at + v.len() - 1) % v.len(), (at + 1) % v.len()] {
+        let d = unit_or(sub(v[i], p), math.Vec3.ZERO)
+        let score = std.f32.abs(dot(d, tangent))
+        if score > best { best = score; q = v[i] }
+    }
+    if dot(q, tangent) < dot(p, tangent) { (q, p) } else { (p, q) }
+}
+
+priv fn pair2(mut s: Scratch, ra: f32, rb: f32, margin: f32) {
+    if s.a.len() == 0 || s.b.len() == 0 { return }
+    let axis = separation2(s.a.view_of(), s.b.view_of(), ra + rb)
+    if axis.gap > margin { return }
+    let n = axis.n
+    let t = perp(n)
+    let (a, c) = feature(s.a.view_of(), n, t)
+    let (b, d) = feature(s.b.view_of(), neg(n), t)
+    let lo = fmax(dot(a, t), dot(b, t))
+    let hi = fmin(dot(c, t), dot(d, t))
+    let k = open(mut s, n)
+    for x in [lo, hi] {
+        let pa = mad(a, sub(c, a), fclamp((x - dot(a, t)) * reciprocal(dot(sub(c, a), t)), 0.0, 1.0))
+        let pb = mad(b, sub(d, b), fclamp((x - dot(b, t)) * reciprocal(dot(sub(d, b), t)), 0.0, 1.0))
+        let gap = dot(sub(pb, pa), n) - ra - rb
+        if gap <= margin { s.out[k].spots.push(Spot { p: mad(mul(add(pa, pb), 0.5), n, 0.5 * (ra - rb)), gap }) }
+        if hi <= lo + 0.00001 { break }
+    }
+    if s.out[k].spots.len() == 0 { s.n -= 1 }
+}
+
+fn ground2(mut s: Scratch, solids: Vec<Solid>, a: Placed, margin: f32) {
+    let r = vertices(mut s.a, solids, a)
+    if s.a.len() == 0 { return }
+    let (p, q) = feature(s.a.view_of(), math.Vec3.NEG_Y, math.Vec3.X)
+    let k = open(mut s, math.Vec3.NEG_Y)
+    for v in [p, q] {
+        let gap = v.y - r
+        if gap <= margin { s.out[k].spots.push(Spot { p: v3(v.x, gap * 0.5, 0.0), gap }) }
+        if q.x <= p.x + 0.00001 { break }
+    }
+    if s.out[k].spots.len() == 0 { s.n -= 1 }
+}
+
+/// An edge-on triangle projects to a segment. Keep its extreme endpoints.
+priv fn triangle2(mut v: Vec<math.Vec3>, m: Solid, id: u32, p: math.Vec3, q: math.Quat) {
+    v.clear()
+    let k = id.to_u64() * 3
+    for i in k..k + 3 { v.push(add(p, rot(q, xy(m.verts[m.index[i].to_u64()])))) }
+    let (a, b, c) = (v[0], v[1], v[2])
+    let area = cross(sub(b, a), sub(c, a)).z
+    if area < 0.0 { v[1] = c; v[2] = b }
+    if std.f32.abs(area) < 1.0e-9 {
+        let (ab, ac, bc) = (len(sub(a, b)), len(sub(a, c)), len(sub(b, c)))
+        v.truncate(2)
+        v[0] = a
+        v[1] = b
+        if ac > ab { v[1] = c }
+        if bc > fmax(ab, ac) { v[0] = b; v[1] = c }
+        if fmax(ab, fmax(ac, bc)) < 1.0e-7 { v.truncate(1) }
+    }
+}
+
+fn depthless(b: Bounds) -> Bounds { Bounds { lo: v3(b.lo.x, b.lo.y, -1.0e30), hi: v3(b.hi.x, b.hi.y, 1.0e30) } }
+
+fn collide2(mut s: Scratch, solids: Vec<Solid>, a: Placed, b: Placed, margin: f32) {
+    if a.shape.kind == .Mesh {
+        if b.shape.kind != .Mesh {
+            collide2(mut s, solids, b, a, margin)
+            for i in 0..s.n { s.out[i].n = neg(s.out[i].n) }
+        }
+        return
+    }
+    let ra = vertices(mut s.a, solids, a)
+    if b.shape.kind == .Mesh {
+        let m = solids[b.shape.solid.to_u64()]
+        let bounds = bounds_at(solids, a.shape, unrot(b.q, sub(a.p, b.p)), math.Quat.mul(conj(b.q), a.q))
+        m.tree.each(depthless(grow(bounds, margin)), { id =>
+            triangle2(mut s.b, m, id, b.p, b.q)
+            pair2(mut s, ra, 0.0, margin)
+        })
+        return
+    }
+    let rb = vertices(mut s.b, solids, b)
+    pair2(mut s, ra, rb, margin)
+}
+
+/// Point, disk and ray queries use the same planar supports as contacts.
+priv fn cast_outline(v: [math.Vec3], o: math.Vec3, d: math.Vec3, radius: f32, most: f32) -> Option<(f32, math.Vec3)> {
+    if v.len() == 0 { return .None }
+    let t: f32 = 0.0
+    for _i in 0..32 {
+        let point = [mad(o, d, t)]
+        let axis = separation2(v, point[0..1], radius)
+        if axis.gap <= 0.00001 { return .Some((t, axis.n)) }
+        let speed = -dot(axis.n, d)
+        if speed <= 1.0e-8 { return .None }
+        t += axis.gap / speed
+        if t > most { return .None }
+    }
+    .None
+}
+
+fn sweep2(solids: Vec<Solid>, shape: Shape, o: math.Vec3, d: math.Vec3, r: f32, most: f32) -> Option<(f32, math.Vec3)> {
+    let v: Vec<math.Vec3> = []
+    if shape.kind == .Mesh {
+        let m = solids[shape.solid.to_u64()]
+        let end = mad(o, d, most)
+        let best = most
+        let result: Option<(f32, math.Vec3)> = .None
+        m.tree.each(depthless(grow(Bounds { lo: low(o, end), hi: high(o, end) }, r)), { id =>
+            triangle2(mut v, m, id, math.Vec3.ZERO, math.Quat.IDENTITY)
+            if cast_outline(v.view_of(), o, d, r, best) is .Some(hit) { best = hit.0; result = .Some(hit) }
+        })
+        return result
+    }
+    let radius = vertices(mut v, solids, Placed { shape, p: math.Vec3.ZERO, q: math.Quat.IDENTITY })
+    cast_outline(v.view_of(), o, d, radius + r, most)
+}
+
+/// Local drawing geometry for an XY collider, including the projected hull.
+pub fn wires2(solids: Vec<Solid>, shape: Shape) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = []
+    let v: Vec<math.Vec3> = []
+    let r = vertices(mut v, solids, Placed { shape, p: math.Vec3.ZERO, q: math.Quat.IDENTITY })
+    if shape.kind == .Mesh {
+        let b = solids[shape.solid.to_u64()].bounds
+        v = [xy(b.lo), v3(b.hi.x, b.lo.y, 0.0), xy(b.hi), v3(b.lo.x, b.hi.y, 0.0)]
+    }
+    if shape.kind == .Ball || shape.kind == .Capsule {
+        let (x, y) = (v3(r, 0.0, 0.0), v3(0.0, r, 0.0))
+        circle(mut out, v[v.len() - 1], x, y, 0, 12)
+        circle(mut out, v[0], x, y, 12, 24)
+        if shape.kind == .Capsule { for d in [x, neg(x)] { out.push((add(v[0], d), add(v[1], d))) } }
+    } else {
+        for i in 0..v.len() { out.push((v[i], v[(i + 1) % v.len()])) }
+    }
+    out
+}

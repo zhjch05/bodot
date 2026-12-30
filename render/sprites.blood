@@ -1,0 +1,175 @@
+/// Unlit XY primitives. The same ordered list and basis drive drawing and picking.
+namespace render
+
+@derive(Copy)
+struct Quad {
+    id: ecs.Entity, center: math.Vec3, x: math.Vec3, y: math.Vec3, style: engine.Sprite,
+    packed: bool = false, sheet: u64 = 0, grid: u32 = 0, frame: u32 = 0,
+}
+
+priv fn layer(q: Quad) -> u64 {
+    let z = q.center.z + 0.0
+    let key = z.to_bits() ^ (if z < 0.0 { 0xffffffffu32 } else { 0x80000000u32 })
+    key.to_u64() << 32 | q.id.ix.to_u64()
+}
+
+fn offset(q: Quad, dx: f32, dy: f32) -> math.Vec3 {
+    math.Vec3.add(q.center, math.Vec3.add(math.Vec3.scale(q.x, 2.0 * dx), math.Vec3.scale(q.y, 2.0 * dy)))
+}
+
+priv fn lines_of_text(mut out: Vec<Quad>, q: Quad, label: engine.Text2d, sheets: Vec<Sheet>) {
+    let row: f32 = 0.0
+    for line in label.value.split("|") {
+        let id = sheet_id(sheets, line_key(line))
+        if id != 0 {
+            let width = sheets[id - 1].aspect * std.f32.max(label.spacing, 0.1)
+            let dx = if label.align == 0 { width * 0.5 } else if label.align == 2 { -width * 0.5 } else { 0.0 }
+            out.push(Quad { sheet: id, grid: 65537, x: math.Vec3.scale(q.x, width), center: offset(q, dx, -row), ..q })
+        }
+        row += 1.0
+    }
+}
+
+priv fn glyphs(mut out: Vec<Quad>, q: Quad, label: engine.Text2d) {
+    let row: f32 = 0.0
+    for line in label.value.split("|") {
+        let count: f32 = 0.0
+        for i in 0..line.len { if line.byte(i) & 192 != 128 { count += 1.0 } }
+        let step = std.f32.max(0.1, label.spacing)
+        let width = 1.0 + (count - 1.0) * step
+        let dx = if label.align == 0 { 0.5 } else if label.align == 2 { 0.5 - width } else { (1.0 - width) * 0.5 }
+        for i in 0..line.len {
+            let c = line.byte(i)
+            if c & 192 == 128 { continue }
+            if c != 32 {
+                let frame = if c >= 33 && c <= 126 { c.to_u32() - 32 } else { 31u32 }
+                out.push(Quad { center: offset(q, dx, -row), frame, grid: 6 << 16 | 16, ..q })
+            }
+            dx += step
+        }
+        row += 1.0
+    }
+}
+
+struct Batch { sheet: u64, start: u64, count: u64 }
+
+priv fn frame_quad(q: Quad, layout: engine.Layout, frame: u32) -> Quad {
+    if layout.rects.len() == 0 { return Quad { frame, ..q } }
+    let r = layout.rects[frame.to_u64()]
+    Quad { packed: true, grid: r.h << 16 | r.w, frame: r.y << 16 | r.x, ..q }
+}
+
+priv fn atlas_quads(mut out: Vec<Quad>, base: Quad, a: engine.Atlas, layout: engine.Layout, t: engine.Table, i: u64, time: f32) {
+    if t.tilemap.len() > 0 {
+        for tile in t.tilemap.all()[i].tiles() {
+            if !layout.valid(tile.frame) { continue }
+            out.push(frame_quad(Quad { center: offset(base, tile.x.to_f32(), -tile.y.to_f32()), ..base }, layout, tile.frame))
+        }
+    } else if a.index(time, layout.size) is .Some(frame) && layout.valid(frame) { out.push(frame_quad(base, layout, frame)) }
+}
+
+fn sprites(w: ecs.World<engine.Table>, time: f32, sheets: Vec<Sheet>) -> Vec<Quad> {
+    let out: Vec<Quad> = []
+    // Instances often share the same packed sheet. Parse a run only once.
+    let rects = ""
+    let cached = engine.Layout { size: 0, rects: [] }
+    for t in w.tables {
+        let native = ecs.matches(t, engine.TRANSFORM | engine.SPRITE, engine.HIDDEN)
+        if !native && !ecs.matches(t, engine.DRAWN, engine.HIDDEN) { continue }
+        for i in 0..t.transform.len() {
+            if t.global.len() > 0 && t.global.all()[i].concealed { continue }
+            let style = if native { t.sprite.all()[i] } else {
+                // Legacy flat scenes authored with spheres and cubes.
+                engine.Sprite { disk: t.mesh.all()[i].shape == 1, color: t.material.all()[i].color }
+            }
+            if style.opacity <= 0.0 { continue }
+            let pose = t.transform.all()[i]
+            if t.global.len() > 0 {
+                let g = t.global.all()[i]
+                pose = engine.Transform { position: g.position, rotation: g.rotation, scale: g.scale }
+            }
+            let q = pose.rotation
+            let d = q.z * q.z + q.w * q.w
+            let c = if d > 0.0 { (q.w * q.w - q.z * q.z) / d } else { 1.0 }
+            let s = if d > 0.0 { 2.0 * q.w * q.z / d } else { 0.0 }
+            let x = math.Vec3.scale(math.Vec3.new(c, s, 0.0), pose.scale.x * 0.5)
+            let y = math.Vec3.scale(math.Vec3.new(-s, c, 0.0), pose.scale.y * 0.5)
+            let base = Quad { id: t.head.ids.all()[i], center: pose.position, x, y, style }
+            if t.text2d.len() > 0 {
+                let label = t.text2d.all()[i]
+                if system_text(label) { lines_of_text(mut out, base, label, sheets); continue }
+                base.sheet = sheet_id(sheets, label.font)
+                glyphs(mut out, base, label)
+            } else if t.atlas.len() > 0 {
+                let a = t.atlas.all()[i]
+                base.sheet = sheet_id(sheets, a.file)
+                if a.rects.len == 0 {
+                    base.grid = a.rows << 16 | a.columns
+                    atlas_quads(mut out, base, a, a.layout(), t, i, time)
+                } else {
+                    if rects != a.rects {
+                        rects = a.rects.clone()
+                        cached = a.layout()
+                    }
+                    atlas_quads(mut out, base, a, cached, t, i, time)
+                }
+            } else { out.push(base) }
+        }
+    }
+    out.sort_by_key({ q => layer(q) })
+    out
+}
+
+pub fn pick_sprite(w: ecs.World<engine.Table>, v: View, x: f32, y: f32, size: math.Vec2) -> Option<ecs.Entity> {
+    pick_with_sheets(w, v, x, y, size, [])
+}
+
+pub fn pick_with_sheets(w: ecs.World<engine.Table>, v: View, x: f32, y: f32, size: math.Vec2, sheets: Vec<Sheet>) -> Option<ecs.Entity> {
+    pick_only(w,v,x,y,size,sheets,[])
+}
+
+pub fn pick_only(w: ecs.World<engine.Table>, v: View, x: f32, y: f32, size: math.Vec2, sheets: Vec<Sheet>, only: Vec<ecs.Entity>) -> Option<ecs.Entity> {
+    let at = v.ray(x, y, size.x, size.y).origin
+    let list = sprites(w, 0.0, sheets)
+    for i in 0..list.len() {
+        let q = list[list.len() - 1 - i]
+        if only.len()>0 && !only.contains(q.id) { continue }
+        let d = math.Vec3.sub(at, q.center)
+        let u = math.Vec3.dot(q.x, d) / math.Vec3.dot(q.x, q.x)
+        let t = math.Vec3.dot(q.y, d) / math.Vec3.dot(q.y, q.y)
+        if std.f32.abs(u) <= 1.0 && std.f32.abs(t) <= 1.0 && (!q.style.disk || u * u + t * t <= 1.0) { return .Some(q.id) }
+    }
+    .None
+}
+
+/// Pack the two clip-space basis vectors once per sprite, independent of depth.
+fn pack_sprites(w: ecs.World<engine.Table>, s: Scene, aspect: f32, sheets: Vec<Sheet>, mut batches: Vec<Batch>) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    let up = math.Vec3.scale(s.view.up(), 2.0 / s.view.height)
+    let right = math.Vec3.scale(s.view.right(), 2.0 / (aspect * s.view.height))
+    for q in sprites(w, s.time, sheets) {
+        if s.only.len()>0 && !s.only.contains(q.id) { continue }
+        let p = math.Vec3.sub(q.center, s.view.eye)
+        let px = math.Vec3.dot(p, right)
+        let py = math.Vec3.dot(p, up)
+        let xx = math.Vec3.dot(q.x, right)
+        let xy = math.Vec3.dot(q.x, up)
+        let yx = math.Vec3.dot(q.y, right)
+        let yy = math.Vec3.dot(q.y, up)
+        if std.f32.abs(px) > 1.0 + std.f32.abs(xx) + std.f32.abs(yx) ||
+           std.f32.abs(py) > 1.0 + std.f32.abs(xy) + std.f32.abs(yy) { continue }
+        let n = batches.len()
+        if n == 0 || batches[n - 1].sheet != q.sheet {
+            batches.push(Batch { sheet: q.sheet, start: out.len(), count: 1 })
+        } else { batches[n - 1].count += 1 }
+        let selected: u32 = 0
+        for id in s.selected { if id == q.id { selected = 1; break } }
+        out.push(Inst {
+            pos: std.simd.f32x4.from_array([px, py, 0.0, 1.0]),
+            rot: std.simd.f32x4.from_array([xx, xy, yx, yy]),
+            scale: v4(q.style.color, q.style.opacity),
+            mat: std.simd.u32x4.from_array([if q.style.disk { 1 } else { 0 }, selected | (if q.packed { 2u32 } else { 0u32 }), q.grid, q.frame]),
+        })
+    }
+    out
+}

@@ -1,0 +1,282 @@
+/// Model files: loading them when a scene uses them, reloading them when they change on disk, and
+/// copying new ones into the project.
+namespace bodot
+
+/// A model file the scene uses. `model` is empty when it could not be read; `why` says why.
+pub struct Asset {
+    pub path: str,
+    /// Geometry, kept for picking. Its pictures live only on the GPU.
+    pub model: Option<gltf.Model>,
+    pub why: str,
+    pub pictures: u64,
+    /// When the loaded version was written, and the latest time seen.
+    pub time: i64,
+    pub newer: i64,
+    /// Physics has its triangles.
+    pub taught: bool,
+}
+
+pub fn find_asset(all: Vec<Asset>, path: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn is_model(path: str) -> bool { let p = path.lower(); p.ends_with(".glb") || p.ends_with(".gltf") }
+
+priv fn folder(path: str) -> str { let cut = path.rfind("/") ?? path.len; if cut == path.len { "" } else { path[0..cut + 1].clone() } }
+
+/// "models/old-lamp/Old Lamp.glb" is "Old Lamp".
+pub fn model_stem(path: str) -> str {
+    let from = folder(path).len
+    let to = path.rfind(".") ?? path.len
+    if to > from { path[from..to].clone() } else { path.clone() }
+}
+
+fn read_model(path: str) -> gltf.Model needs { std.sys.Fs, std.tasks.Tasks } fails { gltf.Bad } {
+    if !is_model(path) { fail gltf.Bad { why: "it is not a .glb or .gltf file" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail gltf.Bad { why: "there is no such file" } }
+    let extras: Vec<gltf.Extra> = []
+    for name in gltf.needs_files(bytes.view_of())? {
+        // The reader decides whether a missing file matters.
+        try { extras.push(gltf.Extra { name: name.clone(), bytes: std.sys.Fs.read(folder(path).concat(name))? }) } catch { _ => () }
+    }
+    gltf.read(bytes.view_of(), extras)?
+}
+
+priv fn stamp(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0 } }
+
+/// Loads `path`, or loads it again. A failed reload keeps the version that worked. Returns lines
+/// for the console.
+pub fn load_asset(mut all: Vec<Asset>, mut gpu: render.Renderer, path: str) -> Vec<str> needs { render.Mtl, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
+    load_version(mut all,mut gpu,path,path)
+}
+
+fn load_version(mut all: Vec<Asset>, mut gpu: render.Renderer, path:str, source:str) -> Vec<str> needs { render.Mtl, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
+    let time = stamp(source)
+    let at = find_asset(all, path)
+    let t0 = std.perf.now_ns()
+    let log: Vec<str> = []
+    let next = Asset { path: path.clone(), model: .None, why: "", pictures: 0, time, newer: time, taught: false }
+    try {
+        let m = read_model(source)?
+        gpu.add_model(path, m)
+        next.pictures = m.pictures.len()
+        m.pictures.clear()
+        log.push("${model_stem(path)}: ${m.parts.len()} parts, ${count_text(m.triangles())} triangles, ${next.pictures} textures, ${(std.perf.now_ns() - t0) / 1000000} ms")
+        for n in m.notes { log.push("${model_stem(path)}: $n") }
+        next.model = .Some(m)
+    } catch { gltf.Bad { why } => {
+        log.push("! Cannot load $path: $why")
+        if at is .Some(i) && all[i].model is .Some(_) { all[i].time = time; all[i].newer = time; return log }
+        next.why = why.clone()
+        gpu.fail_model(path)
+    } }
+    if at is .Some(i) { all[i] = next } else { all.push(next) }
+    log
+}
+
+/// Hands physics the triangles of models it has not seen.
+pub fn teach(mut all: Vec<Asset>, mut p: engine.Physics) {
+    for i in 0..all.len() {
+        if all[i].taught { continue }
+        all[i].taught = true
+        let Option.Some { value: m } = all[i].model else { continue }
+        let points: Vec<math.Vec3> = []
+        let index: Vec<u32> = []
+        for q in m.parts {
+            let from = points.len().to_u32()
+            for k in 0..q.verts.len() / 6 { points.push(math.Vec3.add(q.center, math.Vec3.new(q.verts[k * 6], q.verts[k * 6 + 1], q.verts[k * 6 + 2]))) }
+            for k in q.index { index.push(from + k) }
+        }
+        p.learn(all[i].path, move points, move index)
+    }
+}
+
+/// 12345 as "12,345".
+pub fn count_text(n: u64) -> str { if n < 1000 { "$n" } else { let r = n % 1000; "${count_text(n / 1000)},${if r < 10 { "00" } else if r < 100 { "0" } else { "" }}$r" } }
+
+/// Paths of the models a world uses that are not loaded.
+pub fn unloaded(w: ecs.World<engine.Table>, all: Vec<Asset>) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    for t in w.tables {
+        for m in t.model.all() {
+            if m.file.len == 0 || last < all.len() && all[last].path == m.file { continue }
+            if find_asset(all, m.file) is .Some(i) { last = i } else if !out.contains(m.file) { out.push(m.file.clone()) }
+        }
+    }
+    out
+}
+
+/// Distance along a ray to a model's surface. `o` and `d` are the ray in the model's own space.
+pub fn ray_model(m: gltf.Model, o: math.Vec3, d: math.Vec3) -> Option<f32> {
+    let best: f32 = 1.0e30
+    for p in m.parts {
+        let q = math.Vec3.sub(o, p.center)
+        // Skip parts whose bounding sphere the ray passes by.
+        let k = -math.Vec3.dot(q, d) / math.Vec3.dot(d, d)
+        let c = math.Vec3.add(q, math.Vec3.scale(d, k))
+        if math.Vec3.dot(c, c) > p.radius * p.radius * 1.0001 { continue }
+        for i in 0..p.index.len() / 3 {
+            let a = vertex(p, i * 3)
+            let e1 = math.Vec3.sub(vertex(p, i * 3 + 1), a)
+            let e2 = math.Vec3.sub(vertex(p, i * 3 + 2), a)
+            let h = math.Vec3.cross(d, e2)
+            let det = math.Vec3.dot(e1, h)
+            if det == 0.0 { continue }
+            let s = math.Vec3.sub(q, a)
+            let u = math.Vec3.dot(s, h) / det
+            if u < 0.0 || u > 1.0 { continue }
+            let g = math.Vec3.cross(s, e1)
+            let v = math.Vec3.dot(d, g) / det
+            if v < 0.0 || u + v > 1.0 { continue }
+            let t = math.Vec3.dot(e2, g) / det
+            if t > 0.0 && t < best { best = t }
+        }
+    }
+    if best < 1.0e30 { .Some(best) } else { .None }
+}
+
+priv fn vertex(p: gltf.Part, i: u64) -> math.Vec3 { let v = p.index[i].to_u64() * 6; math.Vec3.new(p.verts[v], p.verts[v + 1], p.verts[v + 2]) }
+
+/// The model files in `models/`, up to one folder deep.
+pub fn model_files() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try {
+        for e in std.sys.Fs.list("models")? {
+            if e.kind == .Dir {
+                try { for x in std.sys.Fs.list("models/${e.name}")? { if is_model(x.name) { out.push("models/${e.name}/${x.name}") } } } catch { _ => () }
+            } else if is_model(e.name) { out.push("models/${e.name}") }
+        }
+    } catch { _ => () }
+    out
+}
+
+priv fn same_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } { try { std.sys.Fs.read(path)?.view_of() == bytes } catch { _ => false } }
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir(path)? } }
+
+/// Copies a model and the files it needs into `models/` and returns its path there. Existing files
+/// are never replaced: the same model is reused, a different one gets a new name.
+priv fn bring_in(src: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { gltf.Bad, std.sys.IoError } {
+    if src.starts_with("models/") && !src.contains("..") { return src.clone() }
+    // Reading it first keeps broken files out of the project.
+    let _ = read_model(src)?
+    let bytes = std.sys.Fs.read(src)?
+    let extras = gltf.needs_files(bytes.view_of())?
+    let name = model_stem(src).replace("\"", "'")
+    let ext = if src.lower().ends_with(".glb") { "glb" } else { "gltf" }
+    ensure_dir("models")?
+    let n: u64 = 1
+    loop {
+        let stem = if n == 1 { name.clone() } else { "$name $n" }
+        let dir = if extras.len() > 0 { "models/$stem" } else { "models" }
+        let path = "$dir/${if extras.len() > 0 { name.clone() } else { stem }}.$ext"
+        if same_file(path, bytes.view_of()) { return path }
+        if std.sys.Fs.exists(if extras.len() > 0 { dir } else { path })? { n += 1; continue }
+        ensure_dir(dir)?
+        for x in extras {
+            let at = dir.concat("/")
+            let steps = x.split("/")
+            for i in 0..steps.len() - 1 { at = at.concat(steps[i]); ensure_dir(at)?; at = at.concat("/") }
+            // A missing picture is reported when the model loads.
+            try { std.sys.Fs.write_atomic("$dir/$x", std.sys.Fs.read(folder(src).concat(x))?.view_of())? } catch { _ => () }
+        }
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        return path
+    }
+}
+
+/// Puts a model from anywhere on disk into the project and the scene.
+pub fn import_model(mut a: App, mut gpu: render.Renderer, src: str) needs { render.Mtl, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
+    let path = try { bring_in(src)? } catch {
+        gltf.Bad { why } => { a.log("! Cannot import ${model_stem(src)}: $why"); return }
+        _ => { a.log("! Cannot copy ${model_stem(src)} into models/"); return }
+    }
+    a.models = model_files()
+    if find_asset(a.assets, path) is .None { for line in load_asset(mut a.assets, mut gpu, path) { a.log(line) } }
+    let Option.Some { value: i } = find_asset(a.assets, path) else { return }
+    let Option.Some { value: m } = a.assets[i].model else { return }
+    let size = math.Vec3.sub(m.hi, m.lo)
+    let big = std.f32.max(size.x, std.f32.max(size.y, size.z))
+    // Files made in millimetres or centimetres would be invisible or swallow the scene.
+    let k: f32 = if big > 0.0 && (big < 0.1 || big > 50.0) { 2.0 / big } else { 1.0 }
+    let mid = math.Vec3.scale(math.Vec3.add(m.lo, m.hi), 0.5 * k)
+    let low = m.lo.y * k
+    let name = free_name(a.w, model_stem(path))
+    let f = a.goal.focus
+    let scale = if k == 1.0 { "" } else { " transform.scale=$k" }
+    a.run_as("Add $name", "spawn \"$name\" model.file=\"$path\" transform.position=(${fixed(f.x - mid.x, 2)}, ${fixed(-low, 3)}, ${fixed(f.z - mid.z, 2)})$scale")
+    a.tell(.Good, if k == 1.0 { "Added $name" } else { "Added $name, scaled to 2 m because the file is ${if big < 0.1 { "tiny" } else { "huge" }}" })
+}
+
+/// Loads what the scene newly uses, and twice a second reloads files that changed on disk.
+pub fn sync_models(mut a: App, mut gpu: render.Renderer, frame: u64) needs { render.Mtl, std.Unsafe, std.sys.Fs, std.tasks.Tasks } {
+    for path in unloaded(a.w, a.assets) { for line in load_asset(mut a.assets, mut gpu, path) { a.log(line) } }
+    if frame % 60 != 30 { return }
+    if frame % 240 == 30 { a.models = model_files() }
+    for i in 0..a.assets.len() {
+        let now = stamp(a.assets[i].path)
+        // Wait for two equal readings, so a file still being written is left alone.
+        let still = now == a.assets[i].newer
+        a.assets[i].newer = now
+        if now == 0 || now == a.assets[i].time || !still { continue }
+        let path = a.assets[i].path.clone()
+        for line in load_asset(mut a.assets, mut gpu, path) { a.log(line) }
+        if a.assets[i].model is .Some(_) { a.tell(.Good, "Reloaded ${model_stem(path)}") }
+    }
+}
+
+struct SheetStamp { path: str, time: i64 }
+
+priv fn read_sheet(mut gpu: render.Renderer, path: str) -> bool needs { render.Mtl, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return false }
+    let pic = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { _ => return false }
+    gpu.add_sheet(path, pic.w.to_u64(), pic.h.to_u64(), pic.pixels.view_of())
+}
+
+fn sync_atlases(w: ecs.World<engine.Table>, mut gpu: render.Renderer, mut known: Vec<SheetStamp>, mut info: Vec<render.Sheet>, frame: u64) -> Vec<str> needs { render.Mtl, std.sys.Fs } {
+    let paths: Vec<str> = []
+    for t in w.tables {
+        for a in t.atlas.all() { if !paths.contains(a.file) { paths.push(a.file.clone()) } }
+        for l in t.text2d.all() {
+            if render.system_text(l) {
+                for line in l.value.split("|") {
+                    let key = render.line_key(line)
+                    if line.trim().len > 0 && !paths.contains(key) { paths.push(key) }
+                }
+            } else if !paths.contains(l.font) { paths.push(l.font.clone()) }
+        }
+    }
+    let log: Vec<str> = []
+    let stale = false
+    for entry in known { if !paths.contains(entry.path) { stale = true; break } }
+    if stale {
+        gpu.retain_sheets(paths)
+        for entry in std.mem.replace(mut known, []) {
+            if paths.contains(entry.path) { known.push(entry.clone()) }
+        }
+    }
+    for path in paths {
+        let at = known.len()
+        for i in 0..known.len() { if known[i].path == path { at = i; break } }
+        if path.starts_with("/text/") {
+            if at == known.len() {
+                if !gpu.add_line(path[6..path.len].clone()) { log.push("! Cannot rasterize text line") }
+                known.push(SheetStamp { path: path.clone(), time: 0 })
+                stale = true
+            }
+            continue
+        }
+        if at < known.len() && frame % 60 != 0 { continue }
+        let valid = path.len > 0 && !path.starts_with("/") && !path.contains("..")
+        let now = if valid { stamp(path) } else { 0 }
+        if at == known.len() { known.push(SheetStamp { path: path.clone(), time: now }) }
+        else if known[at].time == now { continue }
+        else { known[at].time = now }
+        stale = true
+        if !valid || !read_sheet(mut gpu, path) { log.push("! Cannot load sprite sheet: $path") }
+    }
+    if stale { info = gpu.sheet_info() }
+    log
+}

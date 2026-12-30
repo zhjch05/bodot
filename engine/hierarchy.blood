@@ -1,0 +1,122 @@
+namespace engine
+
+pub fn parent_of(w: ecs.World<Table>, e: ecs.Entity) -> ecs.Entity {
+    if w.find(e) is .Some(l) {
+        let t = w.tables[l.table.to_u64()]
+        if t.parent.len() > 0 { return t.parent.all()[l.row.to_u64()].entity }
+    }
+    ecs.NONE
+}
+
+pub fn ancestor(w: ecs.World<Table>, child: ecs.Entity, target: ecs.Entity) -> bool {
+    let p = parent_of(w, child)
+    for _i in 0..w.len() {
+        if p == ecs.NONE || !w.alive(p) { return false }
+        if p == target { return true }
+        p = parent_of(w, p)
+    }
+    true
+}
+
+pub fn reparent(mut w: ecs.World<Table>, mut h: ecs.History, e: ecs.Entity, to: ecs.Entity) -> Reply {
+    if e == to || to != ecs.NONE && (!w.alive(to) || ancestor(w, to, e)) { return bad("invalid parent or cycle") }
+    propagate(mut w)
+    let .Some(x) = world_transform(w,e) else { return bad("child needs a transform") }
+    let local = x
+    let m = w.mask(e) & ~(PARENT | GLOBAL)
+    if to != ecs.NONE {
+        let .Some(p) = world_transform(w,to) else { return bad("parent needs a transform") }
+        let s = math.Vec3.abs(p.scale)
+        if !math.Vec3.is_finite(s) || s.x < 0.000001 || s.y < 0.000001 || s.z < 0.000001 { return bad("parent scale is not invertible") }
+        let inv = math.Quat.conjugate(p.rotation)
+        local.position = math.Vec3.div(math.Quat.mul_vec3(inv, math.Vec3.sub(x.position,p.position)),p.scale)
+        local.rotation = math.Quat.mul(inv,x.rotation)
+        local.scale = math.Vec3.div(x.scale,p.scale)
+        m |= PARENT | GLOBAL
+    }
+    let _ = h.remask(mut w,e,closure_of(m))
+    if to != ecs.NONE { let _ = ecs.History.set(mut h,mut w,e,bit_of(PARENT),0,.Link { e: to }) }
+    let _ = ecs.History.set(mut h,mut w,e,1,0,.Vec3 { v: local.position })
+    let _ = ecs.History.set(mut h,mut w,e,1,1,ecs.Prop.read(local.rotation))
+    let _ = ecs.History.set(mut h,mut w,e,1,2,.Vec3 { v: local.scale })
+    propagate(mut w)
+    Reply { ok: true, text: "reparented", touched: [e] }
+}
+
+/// Allocate all destinations before resolving internal references.
+pub fn duplicate(mut w: ecs.World<Table>, mut h: ecs.History, selection: Vec<ecs.Entity>, branch: bool) -> Vec<ecs.Entity> {
+    let src: Vec<ecs.Entity> = []
+    for e in selection { if w.alive(e) && !src.contains(e) { src.push(e) } }
+    if branch {
+        for t in w.tables {
+            for i in 0..t.parent.len() {
+                let e = t.head.ids.all()[i]
+                for root in selection {
+                    if ancestor(w,e,root) && !src.contains(e) { src.push(e); break }
+                }
+            }
+        }
+    }
+    let dest: Vec<ecs.Entity> = []
+    let ids = Map.new<u32,u64>()
+    for e in src {
+        ids.insert(e.ix,dest.len())
+        let mask = w.members(e)
+        dest.push(h.spawn_members(mut w,mask))
+    }
+    for i in 0..src.len() {
+        let e = src[i]
+        let root = !src.contains(parent_of(w,e))
+        for c in ecs.capture_members(w,e,w.members(e).minus(ecs.Membership { low:GLOBAL })) {
+            let v = c.value.clone()
+            if v is .Link { e: link } {
+                if !w.alive(link) { v = .Link { e: ecs.NONE } }
+                else if ids.get_view(link.ix) is .Some(j) { v = .Link { e: dest[j] } }
+            }
+            if root && c.bit == 1 && c.field == 0 && v is .Vec3 { v: p } { v = .Vec3 { v: math.Vec3.add(p,math.Vec3.X) } }
+            let _ = ecs.History.set(mut h,mut w,dest[i],c.bit,c.field,v)
+        }
+    }
+    propagate(mut w)
+    dest
+}
+
+pub struct Problem { pub entity: ecs.Entity, pub field: str, pub why: str, pub warning: bool = false }
+
+pub fn validate(w: ecs.World<Table>) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for t in w.tables {
+        let m = t.head.mask
+        let links: Vec<(u64,u64)> = []
+        for b in 0..w.component_count() {
+            if b < ecs.Table.comp_count<Table>() && !t.head.has(b) { continue }
+            let fields = w.fields(b)
+            for f in 0..fields.len() { if fields[f].kind == .Link { links.push((b,f)) } }
+        }
+        for i in 0..t.head.ids.len() {
+            let e = t.head.ids.all()[i]
+            if closure_of(m) != m { out.push(Problem { entity:e,field:"components",why:"missing required component" }) }
+            for (b,f) in links {
+                if ecs.World.get(w,e,b,f) is .Some(.Link { e: target }) && target != ecs.NONE && !w.alive(target) {
+                    out.push(Problem { entity:e,field:w.key(b).concat(".").concat(w.fields(b)[f].name),why:"dangling entity reference" })
+                }
+            }
+            if t.parent.len() > 0 && ancestor(w,e,e) { out.push(Problem { entity:e,field:"parent.entity",why:"parent cycle" }) }
+            if t.atlas.len() == 0 { continue }
+            let a = t.atlas.all()[i]
+            let l = a.layout()
+            for k in 0..l.rects.len() { if !l.valid(k.to_u32()) { out.push(Problem { entity:e,field:"atlas.rects",why:"invalid rectangle $k" }) } }
+            if t.tilemap.len() > 0 {
+                for tile in t.tilemap.all()[i].tiles() {
+                    if !l.valid(tile.frame) { out.push(Problem { entity:e,field:"tilemap.cells",why:"invalid frame ${tile.frame} at ${tile.x},${tile.y}" }); break }
+                }
+            } else if !l.valid(a.frame) || a.frames > l.size - a.frame { out.push(Problem { entity:e,field:"atlas.frame",why:"animation exceeds sheet" }) }
+        }
+    }
+    out
+}
+
+@inline pub fn visible(t: Table, r: u64, only: Vec<ecs.Entity>) -> bool {
+    t.head.mask & HIDDEN == 0 && (t.global.len()==0 || !t.global.all()[r].concealed) &&
+        (only.len()==0 || only.contains(t.head.ids.all()[r]))
+}

@@ -1,0 +1,406 @@
+/// Every built-in component. A component is a plain struct; `ecs.Reflect` gives it an inspector, a
+/// file format, undo and an agent schema.
+namespace engine
+
+@derive(ecs.Reflect, engine.Component)
+pub struct Name { pub text: str = "Entity" }
+
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Transform {
+    pub position: math.Vec3 = math.Vec3.ZERO,
+    pub rotation: math.Quat = math.Quat.IDENTITY,
+    pub scale: math.Vec3 = math.Vec3.ONE,
+}
+
+/// Follows another entity.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Parent { pub entity: ecs.Entity = ecs.NONE }
+
+/// Unlit planar primitive. XY scale gives the size, Z orders the layers.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Sprite {
+    pub disk: bool = false,
+    @ecs.Reflect(min: "0", max: "1", color: true) pub color: math.Vec3 = math.Vec3.ONE,
+    @ecs.Reflect(min: "0", max: "1") pub opacity: f32 = 1.0,
+}
+impl std.Default for Sprite { fn default() -> Sprite { Sprite {} } }
+
+/// A regular grid or explicit top-left pixel rectangles in frame order.
+@derive(ecs.Reflect, engine.Component)
+pub struct Atlas {
+    pub file: str = "",
+    @ecs.Reflect(min: "1", max: "65535") pub columns: u32 = 1,
+    @ecs.Reflect(min: "1", max: "65535") pub rows: u32 = 1,
+    pub rects: str = "",
+    pub frame: u32 = 0,
+    @ecs.Reflect(min: "1") pub frames: u32 = 1,
+    @ecs.Reflect(min: "0", max: "120") pub fps: f32 = 0.0,
+}
+
+/// Commas separate tiles, slashes separate rows, a dot leaves a hole.
+@derive(ecs.Reflect, engine.Component)
+pub struct Tilemap { pub cells: str = "0" }
+
+/// Bitmap glyphs or shaped Unicode lines. Alignment is left (0), centre (1), or right (2).
+@derive(ecs.Reflect, engine.Component)
+pub struct Text2d {
+    pub value: str = "Text",
+    pub font: str = "sprites/pixel.png",
+    @ecs.Reflect(min: "0", max: "2") pub align: u32 = 1,
+    @ecs.Reflect(min: "0.1", max: "4") pub spacing: f32 = 1.0,
+}
+impl std.Default for Atlas { fn default() -> Atlas { Atlas {} } }
+impl std.Default for Tilemap { fn default() -> Tilemap { Tilemap {} } }
+impl std.Default for Text2d { fn default() -> Text2d { Text2d {} } }
+
+/// Which built-in mesh to draw: see `SHAPES`.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Mesh { @ecs.Reflect(min: "0", max: "5") pub shape: u32 = 0 }
+
+/// An imported model, by its path in the project. It brings its own materials; adding `material`
+/// repaints all of it.
+@derive(ecs.Reflect, engine.Component)
+pub struct Model { pub file: str = "" }
+
+/// Metallic-roughness surface.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Material {
+    @ecs.Reflect(min: "0", max: "1", color: true) pub color: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 },
+    @ecs.Reflect(min: "0", max: "1") pub metallic: f32 = 0.0,
+    @ecs.Reflect(min: "0.03", max: "1") pub roughness: f32 = 0.5,
+    @ecs.Reflect(min: "0", max: "20") pub emissive: f32 = 0.0,
+}
+
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Light {
+    @ecs.Reflect(min: "0", max: "1", color: true) pub color: math.Vec3 = math.Vec3.ONE,
+    @ecs.Reflect(min: "0", max: "200") pub intensity: f32 = 20.0,
+    @ecs.Reflect(min: "0.1", max: "50") pub range: f32 = 10.0,
+}
+
+/// Directional light shining along the entity's local -Z.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Sun {
+    @ecs.Reflect(min: "0", max: "1", color: true) pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 0.94, z: 0.86 },
+    @ecs.Reflect(min: "0", max: "20") pub intensity: f32 = 4.0,
+}
+
+/// Turns about a local axis, in degrees per second.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Spin {
+    pub axis: math.Vec3 = math.Vec3.Y,
+    @ecs.Reflect(min: "-360", max: "360") pub speed: f32 = 45.0,
+}
+
+/// Circles `center` on the XZ plane, in degrees per second.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Orbit {
+    pub center: math.Vec3 = math.Vec3.ZERO,
+    @ecs.Reflect(min: "0", max: "100") pub radius: f32 = 4.0,
+    @ecs.Reflect(min: "-360", max: "360") pub speed: f32 = 30.0,
+    @ecs.Reflect(min: "0", max: "360") pub phase: f32 = 0.0,
+}
+
+/// Moves by physics. Its shape comes from a `Collider`, or else from what it looks like. Mass 0
+/// holds it in place against everything; it still moves by its own velocity, or when moved.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Body {
+    pub velocity: math.Vec3 = math.Vec3.ZERO,
+    @ecs.Reflect(min: "0", max: "1") pub bounce: f32 = 0.35,
+    @ecs.Reflect(min: "0", max: "100") pub mass: f32 = 1.0,
+    /// Degrees per second about each world axis.
+    pub turn: math.Vec3 = math.Vec3.ZERO,
+    @ecs.Reflect(min: "0", max: "2") pub friction: f32 = 0.5,
+    /// How strongly gravity pulls. 0 floats and a negative value rises.
+    @ecs.Reflect(min: "-2", max: "4") pub gravity: f32 = 1.0,
+    @ecs.Reflect(min: "0", max: "10") pub drag: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "10") pub turn_drag: f32 = 0.05,
+}
+
+// ---- colliders
+
+/// A box, as a share of the entity's scale.
+@derive(Copy, ecs.Reflect)
+pub struct Box { pub size: math.Vec3 = math.Vec3.ONE }
+@derive(Copy, ecs.Reflect)
+pub struct Ball { @ecs.Reflect(min: "0.001", max: "10") pub radius: f32 = 0.5 }
+/// Upright along Y. `height` is from tip to tip.
+@derive(Copy, ecs.Reflect)
+pub struct Round {
+    @ecs.Reflect(min: "0.001", max: "10") pub radius: f32 = 0.5,
+    @ecs.Reflect(min: "0.001", max: "20") pub height: f32 = 1.0,
+}
+
+/// The shape of a collider. Sizes multiply the entity's scale.
+@derive(Copy, ecs.Prop)
+pub enum Form {
+    /// Whatever fits the mesh or model best.
+    Auto,
+    Box(Box),
+    Ball(Ball),
+    Capsule(Round),
+    Cylinder(Round),
+    Cone(Round),
+    /// The mesh or model, wrapped tight.
+    Hull,
+    /// Every triangle. Only for things that do not move.
+    Exact,
+}
+
+/// What an entity is to physics when that is not simply its looks. Without a body it is a fixed
+/// wall; on a child of a body it becomes part of that body.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Collider {
+    pub offset: math.Vec3 = math.Vec3.ZERO,
+    /// Notices what touches it and lets it through.
+    pub sensor: bool = false,
+    /// Bits. Two colliders meet when each one's `layer` is among the other's `hits`.
+    pub layer: u32 = 1,
+    pub hits: u32 = 0xffff_ffff,
+    pub form: Form = .Auto,
+}
+
+// ---- joints
+
+/// Turns every way about its anchor.
+@derive(Copy, ecs.Reflect)
+pub struct Swivel {
+    /// How far `axis` may lean from where it started, in degrees. 0 for no limit.
+    @ecs.Reflect(min: "0", max: "180") pub swing: f32 = 0.0,
+    pub axis: math.Vec3 = math.Vec3.Y,
+    /// Springs back this many times a second. 0 for no spring.
+    @ecs.Reflect(min: "0", max: "30") pub spring: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "5") pub damping: f32 = 0.5,
+}
+
+/// Turns about one axis, in degrees.
+@derive(Copy, ecs.Reflect)
+pub struct Hinge {
+    pub axis: math.Vec3 = math.Vec3.Y,
+    /// How far it may turn from where it started. Equal means no limit.
+    @ecs.Reflect(min: "-180", max: "180") pub low: f32 = 0.0,
+    @ecs.Reflect(min: "-180", max: "180") pub high: f32 = 0.0,
+    /// A motor, in degrees a second, and the most torque it has. With torque it replaces the spring.
+    pub speed: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "1000000") pub torque: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "30") pub spring: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "5") pub damping: f32 = 0.5,
+}
+
+/// Moves along one axis, in metres.
+@derive(Copy, ecs.Reflect)
+pub struct Slider {
+    pub axis: math.Vec3 = math.Vec3.Y,
+    /// How far it may move from where it started. Equal means no limit.
+    pub low: f32 = 0.0,
+    pub high: f32 = 0.0,
+    /// A motor, in metres a second, and the most force it has. With force it replaces the spring.
+    pub speed: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "1000000") pub force: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "30") pub spring: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "5") pub damping: f32 = 0.5,
+}
+
+/// Keeps a distance. Slack until it is `length` long; with a spring it pulls both ways.
+@derive(Copy, ecs.Reflect)
+pub struct Rope {
+    /// In metres. 0 for the distance it starts at.
+    @ecs.Reflect(min: "0", max: "100000") pub length: f32 = 0.0,
+    /// The nearest the ends may come.
+    @ecs.Reflect(min: "0", max: "100000") pub shortest: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "30") pub spring: f32 = 0.0,
+    @ecs.Reflect(min: "0", max: "5") pub damping: f32 = 0.5,
+}
+
+@derive(Copy, ecs.Prop)
+pub enum JointKind { Ball(Swivel), Hinge(Hinge), Slider(Slider), Fixed, Rope(Rope) }
+
+/// Ties this body to another, or to the world when `to` is none. The two hold the pose they start
+/// in. When the other one is deleted the joint lets go. For a second joint, add a child entity
+/// that has one.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Joint {
+    pub to: ecs.Entity = ecs.NONE,
+    /// Where it holds, in this entity's own space.
+    pub anchor: math.Vec3 = math.Vec3.ZERO,
+    /// The force that breaks it. 0 for never.
+    @ecs.Reflect(min: "0", max: "1000000") pub strength: f32 = 0.0,
+    pub kind: JointKind = .Ball(Swivel {}),
+}
+
+/// Directions and turns a body is not allowed.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Lock {
+    pub x: bool = false, pub y: bool = false, pub z: bool = false,
+    pub turn_x: bool = false, pub turn_y: bool = false, pub turn_z: bool = false,
+}
+
+/// The laws of a scene. The first one found holds.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Rules {
+    @ecs.Reflect(min: "-50", max: "50") pub gravity: f32 = 9.81,
+    /// Solid ground everywhere below `y = 0`.
+    pub ground: bool = true,
+    /// 2D: everything happens in the XY plane, and Z only decides what is drawn in front.
+    pub flat: bool = false,
+}
+
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Camera {
+    @ecs.Reflect(min: "10", max: "120") pub fov: f32 = 50.0,
+    /// Vertical span in world units for a flat scene. Zero fits legacy cameras.
+    @ecs.Reflect(min: "0") pub height: f32 = 0.0,
+}
+
+/// Sky, fog and post-processing. The first one found wins.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Environment {
+    @ecs.Reflect(min: "0", max: "1", color: true) pub zenith: math.Vec3 = math.Vec3 { x: 0.10, y: 0.22, z: 0.50 },
+    @ecs.Reflect(min: "0", max: "1", color: true) pub horizon: math.Vec3 = math.Vec3 { x: 0.50, y: 0.60, z: 0.74 },
+    @ecs.Reflect(min: "0", max: "1", color: true) pub ground: math.Vec3 = math.Vec3 { x: 0.16, y: 0.15, z: 0.15 },
+    @ecs.Reflect(min: "0", max: "3") pub ambient: f32 = 0.8,
+    @ecs.Reflect(min: "0.05", max: "4") pub exposure: f32 = 1.0,
+    @ecs.Reflect(min: "0", max: "0.1") pub fog: f32 = 0.004,
+    @ecs.Reflect(min: "0", max: "1") pub bloom: f32 = 0.12,
+    @ecs.Reflect(min: "0", max: "1") pub stars: f32 = 0.0,
+}
+
+/// Keeps an entity in the scene but out of the picture. A tag: having it is the whole value.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Hidden {}
+
+/// World-space transform of a parented entity, rewritten each frame by `propagate`.
+@derive(Copy, ecs.Reflect, engine.Component)
+pub struct Global {
+    pub concealed: bool = false,
+    pub position: math.Vec3 = math.Vec3.ZERO,
+    pub rotation: math.Quat = math.Quat.IDENTITY,
+    pub scale: math.Vec3 = math.Vec3.ONE,
+}
+
+impl std.Default for Name { fn default() -> Name { Name {} } }
+impl std.Default for Transform { fn default() -> Transform { Transform {} } }
+impl std.Default for Parent { fn default() -> Parent { Parent {} } }
+impl std.Default for Mesh { fn default() -> Mesh { Mesh {} } }
+impl std.Default for Model { fn default() -> Model { Model {} } }
+impl std.Default for Material { fn default() -> Material { Material {} } }
+impl std.Default for Light { fn default() -> Light { Light {} } }
+impl std.Default for Sun { fn default() -> Sun { Sun {} } }
+impl std.Default for Spin { fn default() -> Spin { Spin {} } }
+impl std.Default for Orbit { fn default() -> Orbit { Orbit {} } }
+impl std.Default for Body { fn default() -> Body { Body {} } }
+impl std.Default for Collider { fn default() -> Collider { Collider {} } }
+impl std.Default for Joint { fn default() -> Joint { Joint {} } }
+impl std.Default for Box { fn default() -> Box { Box {} } }
+impl std.Default for Ball { fn default() -> Ball { Ball {} } }
+impl std.Default for Round { fn default() -> Round { Round {} } }
+impl std.Default for Swivel { fn default() -> Swivel { Swivel {} } }
+impl std.Default for Hinge { fn default() -> Hinge { Hinge {} } }
+impl std.Default for Slider { fn default() -> Slider { Slider {} } }
+impl std.Default for Rope { fn default() -> Rope { Rope {} } }
+impl std.Default for Lock { fn default() -> Lock { Lock {} } }
+impl std.Default for Rules { fn default() -> Rules { Rules {} } }
+impl std.Default for Camera { fn default() -> Camera { Camera {} } }
+impl std.Default for Environment { fn default() -> Environment { Environment {} } }
+impl std.Default for Hidden { fn default() -> Hidden { Hidden {} } }
+impl std.Default for Global { fn default() -> Global { Global {} } }
+
+/// The engine's archetype storage. A component is a struct, here or in `parts`, plus a column here.
+@derive(ecs.Table)
+pub struct Table {
+    pub head: ecs.Head,
+    pub name: ecs.Col<Name>,
+    pub transform: ecs.Col<Transform>,
+    pub parent: ecs.Col<Parent>,
+    pub mesh: ecs.Col<Mesh>,
+    pub model: ecs.Col<Model>,
+    pub material: ecs.Col<Material>,
+    pub light: ecs.Col<Light>,
+    pub sun: ecs.Col<Sun>,
+    pub spin: ecs.Col<Spin>,
+    pub orbit: ecs.Col<Orbit>,
+    pub body: ecs.Col<Body>,
+    pub camera: ecs.Col<Camera>,
+    pub env: ecs.Col<Environment>,
+    pub hidden: ecs.Col<Hidden>,
+    pub collider: ecs.Col<Collider>,
+    pub joint: ecs.Col<Joint>,
+    pub lock: ecs.Col<Lock>,
+    pub rules: ecs.Col<Rules>,
+    pub player: ecs.Col<parts.Player>,
+    pub pickup: ecs.Col<parts.Pickup>,
+    pub enemy: ecs.Col<parts.Enemy>,
+    pub follow: ecs.Col<parts.Follow>,
+    pub sprite: ecs.Col<Sprite>,
+    pub atlas: ecs.Col<Atlas>,
+    pub tilemap: ecs.Col<Tilemap>,
+    pub text2d: ecs.Col<Text2d>,
+    pub global: ecs.Col<Global>,
+}
+
+
+/// The mask bit of a component, by its column name.
+pub fn bit(name: str) -> u64 { 1 << (ecs.bit_named<Table>(name) ?? 63) }
+
+/// The column index behind a single-component mask.
+pub fn bit_of(mask: u64) -> u64 { std.u64.trailing_zeros(mask) }
+
+pub const NAME: u64 = bit("name")
+pub const TRANSFORM: u64 = bit("transform")
+pub const PARENT: u64 = bit("parent")
+pub const ATLAS: u64 = bit("atlas")
+pub const TILEMAP: u64 = bit("tilemap")
+pub const TEXT2D: u64 = bit("text2d")
+pub const SPRITE: u64 = bit("sprite")
+pub const MESH: u64 = bit("mesh")
+pub const MODEL: u64 = bit("model")
+pub const MATERIAL: u64 = bit("material")
+pub const LIGHT: u64 = bit("light")
+pub const SUN: u64 = bit("sun")
+pub const SPIN: u64 = bit("spin")
+pub const ORBIT: u64 = bit("orbit")
+pub const BODY: u64 = bit("body")
+pub const CAMERA: u64 = bit("camera")
+pub const ENV: u64 = bit("env")
+pub const HIDDEN: u64 = bit("hidden")
+pub const COLLIDER: u64 = bit("collider")
+pub const JOINT: u64 = bit("joint")
+pub const LOCK: u64 = bit("lock")
+pub const RULES: u64 = bit("rules")
+pub const GLOBAL: u64 = bit("global")
+/// What a built-in shape has. A model needs only `MODEL | TRANSFORM`, and wins if it has both.
+pub const DRAWN: u64 = NAME | TRANSFORM | MESH | MATERIAL
+
+pub const SHAPES: [str; 6] = ["cube", "sphere", "plane", "cylinder", "torus", "cone"]
+
+/// The names a field picks from: the variants of an enum, or the built-in meshes. Empty for the rest.
+pub fn choices(f: ecs.Field) -> Vec<str> {
+    if f.name == "shape" && f.kind == .Int { let out: Vec<str> = []; for x in SHAPES { out.push(x.clone()) }; return out }
+    f.choices.clone()
+}
+
+/// Index of a shape by name.
+pub fn shape_named(name: str) -> Option<u32> {
+    for i in 0..SHAPES.len() { if SHAPES[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn entity_name(w: ecs.World<Table>, e: ecs.Entity) -> str {
+    if w.find(e) is .Some(l) {
+        let t = w.tables[l.table.to_u64()]
+        if l.row.to_u64() < t.name.len() { return t.name.all()[l.row.to_u64()].text.clone() }
+    }
+    "#${e.ix}"
+}
+
+/// World-space transform: `global` for parented entities, `transform` for the rest.
+pub fn world_transform(w: ecs.World<Table>, e: ecs.Entity) -> Option<Transform> {
+    let .Some(l) = w.find(e) else { return .None }
+    let t = w.tables[l.table.to_u64()]
+    let r = l.row.to_u64()
+    if r < t.global.len() {
+        let g = t.global.all()[r]
+        return .Some(Transform { position: g.position, rotation: g.rotation, scale: g.scale })
+    }
+    if r < t.transform.len() { .Some(t.transform.all()[r]) } else { .None }
+}

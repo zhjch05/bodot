@@ -1,0 +1,90 @@
+/// Retain these IDs across steps of one Space. Raw indices are useful only
+/// inside a batch where storage cannot be recycled. Slot zero is the world.
+namespace rigid
+
+@derive(Copy, Eq)
+pub struct BodyId { slot: u32 = 0, version: u64 = 0 }
+@derive(Copy, Eq)
+pub struct PartId { slot: u32 = 0, version: u64 = 0 }
+@derive(Copy, Eq)
+pub struct LinkId { slot: u32 = 0, version: u64 = 0 }
+
+pub const WORLD: BodyId = BodyId {}
+pub const NO_LINK: LinkId = LinkId {}
+
+pub fn Space.body_index(s: Space, id: BodyId) -> Option<u32> {
+    let i = id.slot.to_u64()
+    if i < s.bodies.len() && s.bodies[i].alive && s.bodies[i].version == id.version { .Some(id.slot) } else { .None }
+}
+pub fn Space.part_index(s: Space, id: PartId) -> Option<u32> {
+    let i = id.slot.to_u64()
+    if i < s.parts.len() && s.parts[i].alive && s.parts[i].version == id.version { .Some(id.slot) } else { .None }
+}
+pub fn Space.link_index(s: Space, id: LinkId) -> Option<u32> {
+    let i = id.slot.to_u64()
+    if id != NO_LINK && i < s.links.len() && s.links[i].alive && s.links[i].version == id.version { .Some(id.slot) } else { .None }
+}
+
+pub fn Space.spawn(mut s: Space, move body: Body, at: math.Vec3, q: math.Quat) -> BodyId {
+    let slot = s.add_body(move body, at, q)
+    BodyId { slot, version: s.bodies[slot.to_u64()].version }
+}
+pub fn Space.attach(mut s: Space, owner: BodyId, part: Part) -> Option<PartId> {
+    let .Some(i) = s.body_index(owner) else { return .None }
+    if i == 0 { return .None }
+    let slot = s.add_part(Part { body: i, ..part })
+    s.weigh(i)
+    s.wake(i)
+    .Some(PartId { slot, version: s.parts[slot.to_u64()].version })
+}
+pub fn Space.connect(mut s: Space, a: BodyId, b: BodyId, move link: Link) -> Option<LinkId> {
+    let .Some(i) = s.body_index(a) else { return .None }
+    let .Some(j) = s.body_index(b) else { return .None }
+    if i == j || j == 0 { return .None }
+    link.a = i
+    link.b = j
+    let slot = s.add_link(move link)
+    .Some(LinkId { slot, version: s.links[slot.to_u64()].version })
+}
+pub fn Space.disconnect(mut s: Space, id: LinkId) -> bool {
+    let .Some(i) = s.link_index(id) else { return false }
+    s.remove_link(i)
+    true
+}
+pub fn Space.detach(mut s: Space, id: PartId) -> bool {
+    let .Some(i) = s.part_index(id) else { return false }
+    if i == 0 { return false }
+    let b = s.parts[i.to_u64()].body
+    s.wake(b)
+    s.wake_near(b)
+    for c in 0..s.contacts.len() {
+        if s.contacts[c].alive && (s.contacts[c].a == i || s.contacts[c].b == i) { drop_contact(mut s, c, false) }
+    }
+    let list = std.mem.replace(mut s.bodies[b.to_u64()].parts, [])
+    for j in list { if j != i { s.bodies[b.to_u64()].parts.push(j) } }
+    s.parts[i.to_u64()].alive = false
+    s.free_parts.push(i)
+    s.fixed_stale = true
+    s.loose_stale = true
+    s.weigh(b)
+    true
+}
+pub fn Space.despawn(mut s: Space, id: BodyId) -> bool {
+    let .Some(i) = s.body_index(id) else { return false }
+    if i == 0 { return false }
+    for j in 0..s.links.len() {
+        if s.links[j].alive && (s.links[j].a == i || s.links[j].b == i) { s.remove_link(j.to_u32()) }
+    }
+    s.remove_body(i)
+    true
+}
+
+/// Read a collider in world coordinates without exposing its storage slot.
+pub fn Space.collider_shape(s: Space, owner: BodyId, tag: u32, generation: u32) -> Option<Placed> {
+    let .Some(index) = s.body_index(owner) else { return .None }
+    for id in s.bodies[index.to_u64()].parts {
+        let part = s.parts[id.to_u64()]
+        if part.tag == tag && part.generation == generation { return .Some(placed(s, part)) }
+    }
+    .None
+}

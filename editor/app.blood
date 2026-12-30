@@ -1,0 +1,1310 @@
+/// Editor state and its one update function. Nothing here touches the GPU, files or sockets: those
+/// are requested through `App.todo`, so the whole editor can be driven from a test.
+namespace bodot
+
+@derive(Copy, Eq) pub enum Tool { Select, Move, Rotate, Scale }
+@derive(Copy, Eq) pub enum Mode { Edit, Play, Pause }
+@derive(Copy, Eq) pub enum Dock { Library, Profiler, Console, Tools, Problems, Sprites }
+@derive(Copy, Eq) pub enum Side { Inspector, History }
+/// The three docks around the viewport, and the split between the scene tree and the files.
+@derive(Copy, Eq) pub enum Edge { Left, Right, Bottom, Files }
+@derive(Copy, Eq) pub enum MenuKind { Scene, Edit, Create, View, Node, Components, Property(u64,u64) }
+@derive(Copy, Eq) pub enum Tone { Good, Info, Bad }
+@derive(Copy, Eq) pub enum Phase { Start, Move, End }
+
+/// Pointer and key input over the viewport, in viewport-local points.
+@derive(Copy)
+pub enum Touch {
+    Down { x: f32, y: f32, pan: bool, orbit: bool, add: bool },
+    Move { x: f32, y: f32, snap: bool },
+    Up { x: f32, y: f32, add: bool },
+    Wheel { dx: f32, dy: f32, pan: bool },
+}
+
+pub enum Msg {
+    Delta(str), LocalAxes, CyclePivot,
+    InspectFilter(str), ChangedOnly, CopyOrigin(u64,u64), CopyField(u64,u64,bool), CopyComp(u64), PasteComp(u64),
+    Pick(ecs.Entity),
+    PickAlso(ecs.Entity),
+    UseTool(Tool),
+    Play, Pause, Stop, Step,
+    Undo, Redo, Delete, DuplicateBranch, Duplicate, Focus, Escape,
+    Touch(Touch),
+    /// Drag on a number: component bit, field, axis, phase, position across the box, movement.
+    Scrub(u64, u64, u64, Phase, f32, f32),
+    Edit(u64, u64, u64),
+    EditText(str),
+    EditDone,
+    Flip(u64, u64),
+    Shape(u32),
+    /// Picks one of a field's named choices.
+    Choose(u64, u64, u32),
+    /// Sets a field of on and off bits.
+    Mask(u64, u64, u32),
+    /// Joins the main selection to the other selected entity.
+    JoinTo(u32),
+    AddComp(u64),
+    DropComp(u64),
+    Prompt(str),
+    Submit,
+    Accept, Reject,
+    Palette,
+    Filter(str),
+    Show(Dock),
+    Turn(Side),
+    OpenMenu(MenuKind, f32, f32),
+    CloseMenu,
+    /// A key for the running game, going down or up.
+    Key(u8, bool),
+    /// The pointer dragged over the running game.
+    Look(Phase, f32, f32),
+    /// The view lost the keyboard.
+    Unfocus,
+    /// Switch between the game's camera and the free one.
+    Lens,
+    Reload,
+    /// Bring a model file into the project and the scene.
+    AddModel(str),
+    ChooseModel,
+    /// The pointer is on a labelled control: text, shortcut and where to show them.
+    Hint(str, str, f32, f32),
+    Unhint,
+    /// Right-click on an entity.
+    NodeMenu(ecs.Entity, f32, f32),
+    /// Select and fly to.
+    Frame(ecs.Entity),
+    /// Drag on a divider, in window points.
+    Split(Edge, Phase, f32, f32),
+    Cursor(ui.PointerCursor),
+    Toggle(Edge),
+    Zen,
+    Snap, Grid,
+    /// Look along an axis: +x, +y, +z, -x, -y, -z.
+    Aim(u64),
+    Create(u64),
+    Paint(u64),
+    /// Undo or redo until this many steps are applied.
+    Jump(u64),
+    Fold(u32),
+    FoldComp(u64),
+    Hide(ecs.Entity),
+    Rename(str),
+    RenameStart,
+    EditNext,
+    Find(str),
+    FindMove(bool),
+    FindGo,
+    Tab(u64),
+    CloseTab(u64),
+    /// Answer to "save before closing?"
+    CloseSave, CloseDrop, CloseKeep,
+    Tint(u64, u64, f32),
+    TintArea(Phase, f32, f32),
+    TintHue(Phase, f32),
+    TintHex(str),
+    Reset(u64, u64), BindField(u64,u64,str),
+    Command(str),
+    RunCommand,
+    Run(str),
+    Ask(str),
+    Backend,
+    Save, SaveAll, SaveAs, SaveName(str), CheckScene, Isolate,
+    Locate(ecs.Entity), ParentQuery(str), Recover, DiscardRecovery, Preferences(str), ResetPrefs,
+    New, New2D, Stress,
+    Open(str),
+}
+
+/// Work that needs the outside world, done by the main loop.
+pub enum Todo { Clipboard(str), Write(SaveJob), Validate, Open(str), AskModel(str), Reload, AddModel(str), ChooseModel }
+
+/// The number being typed into.
+pub struct Cell { pub bit: u64, pub field: u64, pub axis: u64, pub text: str }
+
+/// What the pointer is doing in the viewport.
+@derive(Copy, Eq)
+pub enum Grab { Nothing, Orbit, Pan, Axis(u64) }
+
+/// An open menu and the window point it hangs from.
+@derive(Copy)
+pub struct Menu { pub kind: MenuKind, pub x: f32, pub y: f32 }
+
+/// The colour being picked, in HSV so that hue survives a trip through grey.
+@derive(Copy)
+pub struct Tinting { pub bit: u64, pub field: u64, pub y: f32, pub hue: f32, pub sat: f32, pub val: f32 }
+
+/// A short message over the viewport.
+pub struct Hover { pub text: str, pub keys: str, pub x: f32, pub y: f32, pub since: f32 }
+
+pub struct Toast { pub text: str, pub tone: Tone, pub until: f32 }
+
+/// Dock sizes in points.
+@derive(Copy)
+pub struct Lay { pub left: f32, pub right: f32, pub dock: f32, pub files: f32 }
+
+/// An open scene that is not on screen. The one on screen lives in `App` itself.
+pub struct Sheet {
+    pub document:u64 = 0,
+    pub path: str,
+    pub w: ecs.World<engine.Table>,
+    pub h: ecs.History,
+    pub sel: Vec<ecs.Entity>,
+    pub only: Vec<ecs.Entity> = [],
+    pub goal: Rig,
+    pub rev: u64,
+    pub saved: u64,
+}
+
+pub const HOME_RIG: Rig = Rig { focus: math.Vec3 { x: 1.6, y: 1.3, z: -1.0 }, yaw: 0.26, pitch: -0.2, dist: 16.5 }
+
+fn Sheet.blank(path: str) -> Sheet { Sheet { path: path.clone(), w: ecs.World.new<engine.Table>(), h: ecs.History.new(), sel: [], goal: HOME_RIG, rev: 0, saved: 0 } }
+
+/// Orbit camera: a focus point seen from `dist` away.
+@derive(Copy)
+pub struct Rig { pub focus: math.Vec3, pub yaw: f32, pub pitch: f32, pub dist: f32 }
+
+pub fn Rig.view(r: Rig) -> render.View {
+    let rot = math.Quat.mul(math.Quat.from_rotation_y(r.yaw), math.Quat.from_rotation_x(r.pitch))
+    render.View { eye: math.Vec3.add(r.focus, math.Quat.mul_vec3(rot, math.Vec3.new(0.0, 0.0, r.dist))), rot, fov: 50.0, grid: 1.0 }
+}
+
+pub const SAMPLES: u64 = 120
+
+pub struct App {
+    pub document:u64 = 0,
+    pub next_document:u64 = 0,
+    pub w: ecs.World<engine.Table>,
+    pub h: ecs.History,
+    pub sel: Vec<ecs.Entity>,
+    pub only: Vec<ecs.Entity> = [],
+    /// Cached scene tree and what it was built from.
+    pub rows: Vec<Row>,
+    pub rows_at: (u64, u64, str),
+    /// Undo depth when Play was pressed; edits made while playing vanish with the simulation.
+    pub mark: u64,
+    pub rig: Rig,
+    pub goal: Rig,
+    pub tool: Tool,
+    pub mode: Mode,
+    pub time: f32,
+    /// The world as it was when Play was pressed. Stop puts it back, as in Godot.
+    pub before: Option<ecs.World<engine.Table>>,
+    pub grab: Grab,
+    pub hover: Option<u64>,
+    pub from: math.Vec2,
+    pub last: math.Vec2,
+    pub moved: f32,
+    pub local_axes: bool = false,
+    /// Individual origins, active object, selection mean.
+    pub pivot: u64 = 0,
+    pub origin: math.Vec3 = math.Vec3.ZERO,
+    pub orientation: math.Quat = math.Quat.IDENTITY,
+    pub precision: str = "",
+    pub sprite_files: Vec<str> = [],
+    pub preview_stamp: i64 = 0,
+    pub preview_key: str = "",
+    pub preview_ratio: f32 = 0.0,
+    pub base: Vec<engine.Transform>,
+    pub scrub: f32,
+    pub cell: Option<Cell>,
+    pub palette: bool,
+    pub filter: str,
+    pub dock: Dock,
+    pub agent: Agent,
+    pub console: Vec<str>,
+    pub files: Vec<str>,
+    pub path: str,
+    pub todo: Vec<Todo>,
+    pub frame_us: Vec<u64>,
+    pub gpu_us: Vec<u64>,
+    pub sim_us: u64,
+    /// Optional, live 600-tick stress run. Only the physics call is timed.
+    pub watch: bool = false,
+    pub watch_tick: u64 = 0,
+    pub watch_ns: Vec<u64> = [],
+    pub watch_round: u64 = 0,
+    /// What physics did last, and outlines of the selected colliders.
+    pub bodies: rigid.Counts,
+    pub wires: Vec<(math.Vec3, math.Vec3)>,
+    /// The world tick and selection those outlines belong to.
+    pub wired: (u64, Vec<ecs.Entity>, Vec<ecs.Entity>),
+    /// A round has just begun, so physics must forget the last one.
+    pub fresh: bool,
+    pub stats: render.Stats,
+    pub gpu: str,
+    /// Viewport size in points.
+    pub stage: math.Vec2,
+    pub win: math.Vec2,
+    pub lay: Lay,
+    pub left_on: bool,
+    pub right_on: bool,
+    pub dock_on: bool,
+    pub split_from: f32,
+    pub splitting: Option<Edge>,
+    pub hint: Option<Hover>,
+    /// Window size to open with.
+    pub start: math.Vec2,
+    pub cursor: ui.PointerCursor,
+    pub menu: Option<Menu>,
+    pub tint: Option<Tinting>,
+    pub toast: Option<Toast>,
+    pub side: Side,
+    pub tabs: Vec<Sheet>,
+    pub tab: u64,
+    /// A tab waiting for "save before closing?".
+    pub closing: Option<u64>,
+    /// Counts changes to the scene; it is unsaved while this differs from `saved`.
+    pub rev: u64,
+    pub saved: u64,
+    pub folded: Vec<u32>,
+    /// Component bits whose inspector sections are closed.
+    pub shut: ecs.Membership,
+    pub snap: bool,
+    pub grid: bool,
+    /// Text is going into the open transaction, which ends with the next other action.
+    pub typing: bool,
+    pub find: str,
+    pub find_at: u64,
+    pub command: str,
+    /// One row of default values, for "reset to default".
+    pub blank: Vec<engine.Table>,
+    pub clock: f32,
+    /// The running game, its input and the clock that feeds it whole steps.
+    pub builtin: bool = true,
+    pub game: game.Game,
+    pub input: engine.Input,
+    pub ticks: engine.Clock,
+    pub last_prefs: str = "", pub checkpoint: str = "", pub recover: str = "",
+    pub inspect_filter: str="", pub changed_only: bool=false, pub copied: Vec<ecs.Cell> =[],
+    pub parent_query: str = "",
+    pub save_name: str = "", pub play_rev: u64 = 0,
+    pub conflict: str = "",
+    pub problems: Vec<engine.Problem> = [],
+    pub steps: math.Vec3 = math.Vec3 { x:0.5, y:15.0, z:0.25 },
+    pub step_text: str = "",
+    pub tick_id: u64 = 0,
+    pub pending_steps: u64 = 0,
+    /// Looking through the game's camera while playing. The keyboard then belongs to the game.
+    pub lens: bool,
+    pub pad: bool,
+    pub code: Code,
+    /// Models in use, and every model file in the project.
+    pub assets: Vec<Asset>,
+    pub sheets: Vec<render.Sheet> = [],
+    pub models: Vec<str>,
+    /// The new program takes over once this one has closed.
+    pub restarting: bool,
+}
+
+/// How the game's source relates to the running program.
+@derive(Copy, Eq)
+pub enum Code { Current, Building, Broken, Ready }
+
+pub fn App.new() -> App {
+    App {
+        w: ecs.World.new<engine.Table>(), h: ecs.History.new(), sel: [], rows: [], rows_at: (0, 0, "\0"), mark: 0, rig: HOME_RIG, goal: HOME_RIG, tool: .Move, mode: .Edit, time: 0.0, before: .None,
+        grab: .Nothing, hover: .None, from: math.Vec2.ZERO, last: math.Vec2.ZERO, moved: 0.0, base: [], scrub: 0.0, cell: .None,
+        palette: false, filter: "", dock: .Library, agent: Agent.new(), console: [], files: [], path: "scenes/showcase.bdsn",
+        todo: [], frame_us: [], gpu_us: [], sim_us: 0, bodies: rigid.Counts {}, wires: [], wired: (0, [], []), fresh: true, stats: render.Stats {}, gpu: "", stage: math.Vec2.new(1000.0, 600.0),
+        win: math.Vec2.new(1440.0, 900.0), lay: Lay { left: 256.0, right: 316.0, dock: 198.0, files: 198.0 }, left_on: true, right_on: true, dock_on: true, split_from: 0.0, splitting: .None, hint: .None, start: math.Vec2.new(1440.0, 900.0), cursor: .Default,
+        menu: .None, tint: .None, toast: .None, side: .Inspector, tabs: [Sheet.blank("scenes/showcase.bdsn")], tab: 0, closing: .None, rev: 0, saved: 0,
+        folded: [], shut: ecs.Membership {}, snap: false, grid: true, typing: false, find: "", find_at: 0, command: "", blank: engine.blanks(), clock: 0.0,
+        game: game.Game.new(), input: engine.Input.none(), ticks: engine.Clock.new(), lens: false, pad: false, code: .Current, assets: [], models: [], restarting: false,
+    }
+}
+
+pub fn App.log(mut a: App, line: str) {
+    a.console.push(line.clone())
+    cap(mut a.console, 200)
+    if line.starts_with("! ") { a.tell(.Bad, tail_text(line, 2)) }
+}
+
+pub fn App.tell(mut a: App, tone: Tone, text: str) { a.toast = .Some(Toast { text: text.clone(), tone, until: a.clock + (if tone == .Bad { 5.0 } else { 2.2 }) }) }
+
+pub fn App.dirty(a: App) -> bool { if a.before is .Some(_) { a.play_rev != a.saved } else { a.rev != a.saved } }
+
+/// Closes the open transaction.
+pub fn App.commit(mut a: App) {
+    let n = a.h.open.ops.len()
+    a.h.commit()
+    if n > 0 { a.rev = a.h.serial }
+}
+
+/// Replaces the scene and forgets everything that referred to the old one.
+pub fn App.open_text(mut a: App, name: str, text: str) {
+    let r = engine.load(mut a.w, text)
+    a.log("$name: ${r.text}")
+    if !r.ok { return }
+    reset(mut a)
+    frame_flat(mut a)
+}
+
+fn reset(mut a: App) {
+    a.conflict=""
+    a.next_document+=1
+    a.document=a.next_document
+    a.watch = false
+    a.grab=.Nothing
+    a.wired=(0,[],[])
+    a.wires.clear()
+    a.precision=""
+    a.h = ecs.History.new()
+    a.sel.clear()
+    a.only.clear()
+    a.problems.clear()
+    a.before = .None
+    a.mode = .Edit
+    a.time = 0.0
+    a.cell = .None
+    a.agent.state = .Idle
+    a.agent.queue.clear()
+    a.typing = false
+    a.tint = .None
+    a.menu = .None
+    a.folded.clear()
+    a.rows_at.1 = 0
+    a.rev = 0
+    a.saved = 0
+}
+
+/// Shows another open scene and parks the current one with its undo history.
+pub fn App.switch(mut a: App, to: u64) {
+    if to == a.tab || to >= a.tabs.len() { return }
+    stop_play(mut a)
+    a.settle_agent()
+    a.commit()
+    a.tabs[a.tab] = Sheet { document:a.document, path: a.path.clone(), w: std.mem.replace(mut a.w, ecs.World.new<engine.Table>()), h: std.mem.replace(mut a.h, ecs.History.new()), sel: a.sel.clone(), only:a.only.clone(), goal: a.goal, rev: a.rev, saved: a.saved }
+    a.tab = to
+    let s = std.mem.replace(mut a.tabs[to], Sheet.blank(""))
+    reset(mut a)
+    a.document=s.document
+    a.path = s.path.clone()
+    a.sel = s.sel.clone()
+    a.only = s.only.clone()
+    a.goal = s.goal
+    a.rev = s.rev
+    a.saved = s.saved
+    a.w = std.mem.replace(mut s.w, ecs.World.new<engine.Table>())
+    a.h = std.mem.replace(mut s.h, ecs.History.new())
+}
+
+/// Moves to a new empty tab, reusing the current one if nothing is in it.
+pub fn App.fresh_tab(mut a: App, path: str) {
+    if a.w.len() > 0 || a.dirty() {
+        let sheet = Sheet.blank(path)
+        sheet.w = a.w.empty_like()
+        a.tabs.push(move sheet)
+        a.switch(a.tabs.len() - 1)
+    }
+    reset(mut a)
+    a.path = path.clone()
+    a.goal = HOME_RIG
+}
+
+/// Path shown on a tab.
+pub fn App.tab_path(a: App, i: u64) -> str { if i == a.tab { a.path.clone() } else { a.tabs[i].path.clone() } }
+pub fn App.tab_dirty(a: App, i: u64) -> bool { if i == a.tab { a.dirty() } else { a.tabs[i].rev != a.tabs[i].saved } }
+
+/// Opens scene text in its own tab, or shows the tab that already has it.
+pub fn App.open_tab(mut a: App, path: str, text: str) {
+    for i in 0..a.tabs.len() { if a.tab_path(i) == path && (i != a.tab || a.w.len() > 0 || a.dirty()) { a.switch(i); return } }
+    let probe = a.w.empty_like()
+    let r = engine.load(mut probe, text)
+    if !r.ok { a.log("! $path: ${r.text}"); return }
+    a.fresh_tab(path)
+    a.w = probe
+    frame_flat(mut a)
+    a.log("$path: ${r.text}")
+}
+
+fn close_tab(mut a: App, i: u64) {
+    a.closing = .None
+    if i >= a.tabs.len() { return }
+    if a.tabs.len() == 1 { reset(mut a); a.w = a.w.empty_like(); starter(mut a, free_path(a)); return }
+    if i == a.tab { a.switch(if i == 0 { 1 } else { i - 1 }) }
+    let keep: Vec<Sheet> = []
+    let old = std.mem.replace(mut a.tabs, [])
+    let n: u64 = 0
+    for s in move old { if n != i { keep.push(move s) }; n += 1 }
+    a.tabs = keep
+    if a.tab > i { a.tab -= 1 }
+}
+
+/// A scene path that no file and no open tab uses, so that saving never replaces something.
+fn free_path(a: App) -> str {
+    let n: u64 = 1
+    let path = "scenes/untitled.bdsn"
+    loop {
+        let taken = false
+        for f in a.files { if f == path { taken = true } }
+        for i in 0..a.tabs.len() { if a.tab_path(i) == path { taken = true } }
+        if !taken { return path }
+        n += 1
+        path = "scenes/untitled-$n.bdsn"
+    }
+}
+
+/// An empty scene with light, sky and ground.
+priv fn starter(mut a: App, path: str) {
+    a.fresh_tab(path)
+    let _ = engine.load(mut a.w, "scene 2 starter\nentity sun \"Sun\" sun transform.rotation=(-42, 38, 0)\nentity sky \"Sky\" env\nentity floor \"Floor\" mesh.shape=plane transform.scale=(60, 1, 60) material.color=(0.12, 0.12, 0.14)")
+}
+
+pub fn App.showcase(mut a: App) {
+    a.open_text("showcase", engine.showcase())
+}
+
+/// The entity the inspector shows.
+pub fn App.main_pick(a: App) -> Option<ecs.Entity> {
+    if a.sel.len() > 0 && a.w.alive(a.sel[a.sel.len() - 1]) { .Some(a.sel[a.sel.len() - 1]) } else { .None }
+}
+
+/// Runs a command line as the user's own transaction.
+pub fn App.run_line(mut a: App, line: str) { a.run_as(line, line) }
+
+/// The same with a friendlier name for the history.
+pub fn App.run_as(mut a: App, label: str, line: str) {
+    a.settle_agent()
+    a.h.begin(label, .User)
+    let r = engine.run(mut a.w, mut a.h, a.sel, line)
+    a.log(if r.ok { "> $line  (${r.text})" } else { "! ${r.text}" })
+    if r.touched.len() > 0 { a.sel = r.touched }
+    a.commit()
+}
+
+fn App.close_palette(mut a: App) { a.palette = false; a.find = ""; a.find_at = 0 }
+
+/// Accepting is the safe default when the user moves on from a preview they liked enough to edit.
+pub fn App.settle_agent(mut a: App) {
+    if a.agent.state == .Review || a.agent.state == .Building {
+        a.agent.queue.clear()
+        a.commit()
+        a.agent.state = .Idle
+    }
+}
+
+priv fn begin_drag(mut a: App, label: str) {
+    a.settle_agent()
+    if !a.h.is_open { a.h.begin(label, .User) }
+}
+
+fn axis_of(v: math.Vec3, i: u64) -> f32 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+priv fn with_axis(v: math.Vec3, i: u64, x: f32) -> math.Vec3 {
+    math.Vec3.new(if i == 0 { x } else { v.x }, if i == 1 { x } else { v.y }, if i == 2 { x } else { v.z })
+}
+
+/// Current number at a field's axis, and how to write one back.
+pub fn number(v: ecs.Value, axis: u64) -> f32 {
+    match v {
+        .Float { v: x } => x,
+        .Int { v: x } => x.to_f32(),
+        .Vec3 { v: x } => axis_of(x, axis),
+        _ => 0.0,
+    }
+}
+
+priv fn put_number(mut a: App, bit: u64, field: u64, axis: u64, x: f32) {
+    let Option.Some { value: lead } = a.main_pick() else { return }
+    let Option.Some { value: old } = ecs.World.get(a.w, lead, bit, field) else { return }
+    let info = a.w.fields(bit)[field].clone()
+    for e in a.sel.clone() {
+        let Option.Some { value: own } = ecs.World.get(a.w, e, bit, field) else { continue }
+        // With several entities picked, each keeps the axes that were not touched.
+        let v: ecs.Value = match own {
+            .Vec3 { v: q } => .Vec3 { v: with_axis(q, axis, x) },
+            .Int { .. } => .Int { v: std.f32.max(x, 0.0).to_u32() },
+            _ => .Float { v: x },
+        }
+        let _ = ecs.History.set(mut a.h, mut a.w, e, bit, field, engine.clamp(v, info))
+    }
+    let _ = old
+}
+
+fn start_play(mut a: App) {
+    a.only.clear()
+    if a.mode == .Edit {
+        a.settle_agent()
+        a.commit()
+        a.play_rev = a.rev
+        a.mark = a.h.done.len()
+        a.before = .Some(a.w.clone())
+        a.time = 0.0
+    }
+    a.mode = .Play
+    begin_game(mut a)
+    a.log("play")
+}
+
+priv fn begin_game(mut a: App) {
+    a.fresh = true
+    a.input.clear()
+    a.ticks = engine.Clock.new()
+    a.tick_id = 0
+    a.pending_steps = 0
+    a.lens = a.watch || (if a.builtin { game.playable(a.w) } else { engine.first(a.w, engine.CAMERA) is .Some(_) })
+    if a.watch { a.watch_tick = 0; a.watch_ns.clear(); a.watch_round += 1 }
+    if a.builtin { a.game.start(mut a.w) }
+}
+
+/// Puts the scene back and plays it again.
+priv fn restart(mut a: App) {
+    if a.before is .Some(w) { a.w = w.clone() }
+    a.rows_at.1 = 0
+    a.time = 0.0
+    a.sel = alive(a)
+    begin_game(mut a)
+}
+
+/// Whether the keyboard and pointer in the viewport go to the game.
+pub fn App.gaming(a: App) -> bool { a.mode == .Play && a.lens }
+
+fn flat_view(w: ecs.World<engine.Table>) -> render.View {
+    if engine.first(w, engine.CAMERA) is .Some(e) && w.find(e) is .Some(l) && engine.world_transform(w, e) is .Some(t) {
+        let cam = w.tables[l.table.to_u64()].camera.all()[l.row.to_u64()]
+        let height = if cam.height > 0.0 { cam.height } else if t.position.z > 0.0 { 2.0 * t.position.z * std.f32.tan(cam.fov * 0.008726646) } else { 20.0 }
+        let q = t.rotation
+        let angle = 2.0 * std.f32.atan2(q.z, q.w)
+        return render.View { eye: t.position, rot: math.Quat.from_rotation_z(angle), height, grid: 0.0 }
+    }
+    render.View { eye: math.Vec3.ZERO, height: 20.0, grid: 0.0 }
+}
+
+priv fn frame_flat(mut a: App) {
+    if !engine.scene_rules(a.w).flat { return }
+    let v = flat_view(a.w)
+    a.goal = Rig { focus: v.eye, yaw: 0.0, pitch: 0.0, dist: v.height }
+    a.rig = a.goal
+}
+
+/// What the viewport shows: the game's camera while playing through it, the free one otherwise.
+pub fn App.view(a: App) -> render.View {
+    if engine.scene_rules(a.w).flat {
+        if a.mode != .Edit && a.lens { return flat_view(a.w) }
+        return render.View { eye: a.rig.focus, height: a.rig.dist, grid: 0.0 }
+    }
+    if a.mode != .Edit && a.lens && engine.first(a.w, engine.CAMERA) is .Some(e) && engine.world_transform(a.w, e) is .Some(t) {
+        let fov = if ecs.World.get(a.w, e, engine.bit_of(engine.CAMERA), 0) is .Some(.Float { v }) { v } else { 50.0 }
+        return render.View { eye: t.position, rot: t.rotation, fov, grid: 0.0 }
+    }
+    a.rig.view()
+}
+
+/// Continues with the free camera from where the game's camera is.
+pub fn App.leave_lens(mut a: App) {
+    if !a.lens || a.mode == .Edit { return }
+    let v = a.view()
+    a.lens = false
+    a.input.clear()
+    if v.height > 0.0 { frame_flat(mut a); return }
+    let f = v.fwd()
+    let dist: f32 = 10.0
+    a.goal = Rig { focus: math.Vec3.add(v.eye, math.Vec3.scale(f, dist)), yaw: std.f32.atan2(-f.x, -f.z), pitch: std.f32.asin(std.f32.clamp(f.y, -1.0, 1.0)), dist }
+    a.rig = a.goal
+}
+
+fn stop_play(mut a: App) {
+    if a.mode == .Edit { return }
+    a.commit()
+    a.rev = a.play_rev
+    a.h.done.truncate(a.mark)
+    a.pending_steps = 0
+    if std.mem.replace(mut a.before, .None) is .Some(w) { a.w = w }
+    a.rows_at.1 = 0
+    a.mode = .Edit
+    a.lens = false
+    a.input.clear()
+    a.sel = alive(a)
+    a.time = 0.0
+    a.log("stop: scene restored")
+}
+
+/// The loaded model an entity shows.
+pub fn asset_of(a: App, e: ecs.Entity) -> Option<u64> {
+    if a.w.mask(e) & engine.MODEL == 0 { return .None }
+    if ecs.World.get(a.w, e, engine.bit_of(engine.MODEL), 0) is .Some(.Text { v }) { find_asset(a.assets, v) } else { .None }
+}
+
+priv fn frame_selection(mut a: App) {
+    if a.main_pick() is .Some(e) && engine.world_transform(a.w, e) is .Some(t) {
+        a.goal.focus = t.position
+        let s = std.f32.max(t.scale.x, std.f32.max(t.scale.y, t.scale.z))
+        a.goal.dist = std.f32.clamp(s * 3.2, 2.5, 60.0)
+        if asset_of(a, e) is .Some(i) && a.assets[i].model is .Some(m) {
+            let mid = math.Vec3.scale(math.Vec3.add(m.lo, m.hi), 0.5)
+            a.goal.focus = math.Vec3.add(t.position, math.Quat.mul_vec3(t.rotation, math.Vec3.mul(mid, t.scale)))
+            a.goal.dist = std.f32.clamp(math.Vec3.length(math.Vec3.sub(m.hi, m.lo)) * s * 1.5, 0.8, 200.0)
+        }
+    }
+}
+
+/// What an edit applies to, in words: "Lamp" or "3 entities".
+pub fn about(a: App) -> str { if a.sel.len() == 1 && a.main_pick() is .Some(e) { engine.entity_name(a.w, e) } else { "${a.sel.len()} entities" } }
+
+/// Undo or redo until `n` steps are applied.
+priv fn jump(mut a: App, n: u64) {
+    if a.mode != .Edit { a.tell(.Info, "Stop the scene to change its history"); return }
+    a.settle_agent()
+    a.commit()
+    while a.h.done.len() > n { if !a.h.undo(mut a.w) { break } }
+    while a.h.done.len() < n { if !a.h.redo(mut a.w) { break } }
+    a.rev = if a.h.done.len() == 0 { 0 } else { a.h.done[a.h.done.len()-1].revision }
+    if a.w.document.rebased {
+        refresh_bindings(mut a.w)
+        let disk=if a.w.document.disk=="" { a.w.document.source.clone() } else { a.w.document.disk.clone() }
+        if engine.save(a.w)==disk { a.saved=a.rev }
+        else if a.saved==a.rev { a.saved=0xffffffffffffffff }
+    }
+    a.sel = alive(a)
+}
+
+/// The selection without entities that no longer exist.
+priv fn alive(a: App) -> Vec<ecs.Entity> {
+    let out: Vec<ecs.Entity> = []
+    for e in a.sel { if a.w.alive(e) { out.push(e) } }
+    out
+}
+
+pub fn undo(mut a: App) -> bool {
+    if a.mode != .Edit { a.tell(.Info, "Stop the scene to undo"); return false }
+    if a.agent.state == .Review || a.agent.state == .Building { reject(mut a); return true }
+    if a.h.done.len() == 0 && a.h.open.ops.len() == 0 { return false }
+    a.h.commit()
+    let label = a.h.done[a.h.done.len() - 1].label.clone()
+    jump(mut a, a.h.done.len() - 1)
+    a.log("undo: $label")
+    a.tell(.Info, "Undid: ${clip(label, 60)}")
+    true
+}
+
+/// A free entity name: "Cube", then "Cube 2".
+priv fn free_name(w: ecs.World<engine.Table>, stem: str) -> str {
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 { stem.clone() } else { "$stem $n" }
+        if engine.resolve(w, [], "\"$name\"").len() == 0 || n > 500 { return name }
+        n += 1
+    }
+}
+
+/// What Create offers: name, symbol and the command after `spawn "Name"`. `@` is the place in view.
+pub fn kinds(a: App) -> Vec<(str, str, str)> {
+    if engine.scene_rules(a.w).flat {
+        return [
+            ("Rectangle", "rectangle.fill", "sprite.color=#26c8ca transform.position=@"),
+            ("Disk", "circle.fill", "sprite.disk=true sprite.color=#ff7864 transform.position=@"),
+            ("Bouncy disk", "figure.fall", "sprite.disk=true sprite.color=#ffc34a body.bounce=0.8 transform.position=@"),
+            ("Box", "square.fill", "sprite.color=#8875ff body transform.position=@"),
+            ("Platform", "rectangle.fill", "sprite.color=#649af1 collider transform.scale=(4, 0.4, 1) transform.position=@"),
+            ("Trigger", "square.dashed", "sprite.opacity=0.25 collider.sensor=true transform.scale=2 transform.position=@"),
+            ("Atlas sprite", "photo", "atlas.file=sprites/moonwater.png atlas.columns=8 atlas.rows=4 atlas.frame=8 atlas.frames=4 atlas.fps=6 transform.position=@"),
+            ("Tilemap", "square.grid.3x3", "atlas.file=sprites/moonwater.png atlas.columns=8 atlas.rows=4 tilemap.cells=0,1,2/3,4,5 transform.position=@"),
+            ("Text", "textformat", "text2d.value=Label transform.scale=(0.75,1,1) transform.position=@"),
+            ("Packed sprite", "photo.stack", "atlas.file=sprites/actors.png atlas.rects=0,0,16,16/17,0,16,16/34,0,16,16/51,0,16,16 atlas.frames=4 atlas.fps=4 transform.position=@"),
+            ("Solid tilemap", "square.grid.3x3.fill", "atlas.file=sprites/moonwater.png atlas.columns=8 atlas.rows=4 tilemap.cells=0,1,2/3,4,5 collider transform.position=@"),
+            ("Unicode text", "character", "text2d.font=system text2d.value=こんにちは transform.position=@"),
+            ("Empty", "circle.dotted", "transform.position=@"),
+        ]
+    }
+    [
+        ("Cube", "cube.fill", "mesh.shape=cube transform.position=@"),
+        ("Sphere", "circle.fill", "mesh.shape=sphere transform.position=@"),
+        ("Cylinder", "cylinder.fill", "mesh.shape=cylinder transform.position=@"),
+        ("Cone", "cone.fill", "mesh.shape=cone transform.position=@"),
+        ("Torus", "circle.circle", "mesh.shape=torus transform.position=@"),
+        ("Plane", "square.fill", "mesh.shape=plane transform.scale=(4, 1, 4) transform.position=@"),
+        ("Point light", "lightbulb.fill", "light.intensity=40 transform.position=@ transform.position+=(0, 2, 0)"),
+        ("Bouncy ball", "figure.fall", "mesh.shape=sphere body.bounce=0.8 transform.position=@ transform.position+=(0, 4, 0)"),
+        ("Crate", "shippingbox.fill", "mesh.shape=cube body transform.position=@ transform.position+=(0, 2, 0)"),
+        ("Wall", "rectangle.fill", "mesh.shape=cube collider transform.scale=(4, 2, 0.3) transform.position=@"),
+        ("Trigger", "square.dashed", "collider.sensor=true transform.scale=2 transform.position=@"),
+        ("Empty", "circle.dotted", "transform.position=@"),
+    ]
+}
+
+/// Ready-made surfaces: name, sRGB colour, metallic, roughness, emissive.
+pub fn paints() -> Vec<(str, u32, str)> {
+    [
+        ("Gold", 0xFFC356, "1 0.18 0"), ("Chrome", 0xE6E9EE, "1 0.05 0"), ("Copper", 0xF0935E, "1 0.28 0"),
+        ("Ivory", 0xEFE8DA, "0 0.45 0"), ("Clay", 0xC66B4A, "0 0.9 0"), ("Rubber", 0x26282E, "0 0.7 0"),
+        ("Cherry", 0xD8213B, "0 0.12 0"), ("Ocean", 0x1F6BFF, "0 0.2 0"), ("Jade", 0x25A56A, "0 0.25 0"),
+        ("Ember", 0xFF7A2A, "0 0.5 8"), ("Neon", 0x4AD8FF, "0 0.5 8"), ("Violet", 0xA05BFF, "0 0.5 8"),
+    ]
+}
+
+priv fn paint(mut a: App, i: u64) {
+    let all = paints()
+    if i >= all.len() { return }
+    if a.sel.len() == 0 { a.tell(.Info, "Select something to paint first"); return }
+    let (name, hex, rest) = all[i]
+    if engine.scene_rules(a.w).flat {
+        a.run_as("$name on ${about(a)}", "set sel sprite.color=${hex_text(hex)}")
+        return
+    }
+    let p = rest.split(" ")
+    a.run_as("$name on ${about(a)}", "set sel material.color=${hex_text(hex)} material.metallic=${p[0]} material.roughness=${p[1]} material.emissive=${p[2]}")
+}
+
+priv fn split_edge(mut a: App, edge: Edge, phase: Phase, x: f32, y: f32) {
+    let at = if edge == .Left || edge == .Right { x } else { y }
+    let was = match edge { .Left => a.lay.left, .Right => a.lay.right, .Bottom => a.lay.dock, .Files => a.lay.files }
+    // The offset between pointer and size stays fixed for the whole drag.
+    let sign: f32 = if edge == .Left { 1.0 } else { -1.0 }
+    if phase == .Start { a.split_from = was - sign * at; a.splitting = .Some(edge); return }
+    if phase == .End { a.splitting = .None; a.cursor = .Default; return }
+    let now = a.split_from + sign * at
+    match edge {
+        .Left => a.lay.left = std.f32.clamp(now, 200.0, 420.0)
+        .Right => a.lay.right = std.f32.clamp(now, 280.0, 460.0)
+        .Bottom => a.lay.dock = std.f32.clamp(now, 130.0, std.f32.max(a.win.y - 420.0, 131.0))
+        .Files => a.lay.files = std.f32.clamp(now, 110.0, std.f32.max(a.win.y - 380.0, 111.0))
+    }
+}
+
+fn hide(mut a: App, e: ecs.Entity) {
+    let on = a.w.mask(e) & engine.HIDDEN == 0
+    let ids: Vec<ecs.Entity> = [e]
+    // Children follow their parent; the list grows while it is walked.
+    let i: u64 = 0
+    while i < ids.len() && ids.len() < 4096 {
+        for t in a.w.tables { for r in 0..t.parent.len() { if t.parent.all()[r].entity == ids[i] { ids.push(t.head.ids.all()[r]) } } }
+        i += 1
+    }
+    a.settle_agent()
+    a.h.begin("${if on { "Hide" } else { "Show" }} ${engine.entity_name(a.w, e)}", .User)
+    for x in ids { let m = a.w.mask(x); let _ = a.h.remask(mut a.w, x, if on { m | engine.HIDDEN } else { m & ~engine.HIDDEN }) }
+    a.commit()
+}
+
+priv fn put_color(mut a: App, bit: u64, field: u64, c: math.Vec3) {
+    for e in a.sel.clone() { let _ = ecs.History.set(mut a.h, mut a.w, e, bit, field, .Vec3 { v: c }) }
+}
+
+priv fn tint_to(mut a: App, phase: Phase, next: Tinting) {
+    if phase == .Start || !a.h.is_open { begin_drag(mut a, "Colour of ${about(a)}") }
+    a.tint = .Some(next)
+    put_color(mut a, next.bit, next.field, from_hsv(next.hue, next.sat, next.val))
+    if phase == .End { a.commit() }
+}
+
+/// Ends text entry as its own undo step.
+fn finish_typing(mut a: App) {
+    a.cell = .None
+    if a.typing { a.typing = false; a.commit() }
+}
+
+/// Messages that happen while text is being entered and do not end it.
+priv fn is_passive(m: Msg) -> bool {
+    match m {
+        .EditText(_) | .Rename(_) | .Cursor(_) | .TintHex(_) | .Hint(_, _, _, _) | .Unhint | .Key(_, _) | .Look(_, _, _) | .Unfocus => true
+        .Touch(t) => t is .Move { .. }
+        _ => false
+    }
+}
+
+pub fn update(mut a: App, move m: Msg, mut c: ui.Cmds<Msg>) {
+    if a.grab is .Axis(axis) {
+        if m is .Escape {
+            a.h.rollback(mut a.w)
+            a.grab=.Nothing
+            a.precision=""
+            return
+        }
+        if m is .Delta(s) { precise(mut a,axis,s); return }
+    }
+    let escaping = m is .Escape && a.cell is .Some(_)
+    if escaping { a.h.rollback(mut a.w); a.typing = false; a.cell = .None; return }
+    let was = if a.cell is .Some(x) { Option<(u64, u64, u64)>.Some((x.bit, x.field, x.axis)) } else { Option<(u64, u64, u64)>.None }
+    if !is_passive(m) {
+        finish_typing(mut a)
+        a.hint = .None
+        if !(m is .OpenMenu(_, _, _)) && !(m is .NodeMenu(_, _, _)) && !(m is .Escape) { a.menu = .None }
+    }
+    match m {
+        .LocalAxes => a.local_axes=!a.local_axes
+        .CyclePivot => a.pivot=(a.pivot+1)%3
+        .Delta(_) => ()
+        .InspectFilter(text) => a.inspect_filter=text
+        .ChangedOnly => a.changed_only=!a.changed_only
+        .CopyOrigin(bit,f) => if a.main_pick() is .Some(e) {
+            let info = live_origin(a,"@${a.w.scene_id(e)}","${a.w.key(bit)}.${a.w.fields(bit)[f].name}")
+            if info!="" { a.todo.push(.Clipboard(info)) } else { a.tell(.Bad,"No field origin") }
+        }
+        .CopyField(bit,f,full) => { let line=property_command(a,bit,f,full); a.todo.push(.Clipboard(line)) }
+        .CopyComp(bit) => copy_component(mut a,bit)
+        .PasteComp(bit) => paste_component(mut a,bit)
+        .Pick(e) => { a.sel = [e]; a.tint = .None }
+        .PickAlso(e) => { toggle_pick(mut a, e); a.tint = .None }
+        .UseTool(t) => a.tool = t
+        .Play => { a.close_palette(); if a.mode == .Pause { a.mode = .Play } else { start_play(mut a) }; if a.gaming() { c.focus(view_id()) } }
+        .Step => if a.mode == .Pause { a.pending_steps += 1 }
+        .Pause => {
+            a.mode = if a.mode == .Play { .Pause } else if a.mode == .Pause { .Play } else { .Edit }
+            a.input.clear()
+            if a.gaming() { c.focus(view_id()) }
+        }
+        .Key(k, down) => if a.gaming() { a.input.set(k, down) }
+        .Look(phase, x, y) => {
+            let p = math.Vec2.new(x, y)
+            if phase == .Start { a.last = p; return }
+            if phase == .Move && a.gaming() { a.input.look = math.Vec2.add(a.input.look, math.Vec2.sub(p, a.last)) }
+            a.last = p
+        }
+        .Unfocus => a.input.clear()
+        .Lens => {
+            if a.mode == .Edit { return }
+            if a.lens { a.leave_lens() }
+            else if engine.first(a.w, engine.CAMERA) is .Some(_) { a.lens = true; a.input.clear(); if a.gaming() { c.focus(view_id()) } }
+            else { a.tell(.Info, "This scene has no camera") }
+        }
+        .Reload => match a.code {
+            .Ready => {
+                if a.agent.state == .Review || a.agent.state == .Building { a.tell(.Info, "Accept or reject the agent's change first") }
+                else { a.todo.push(.Reload) }
+            }
+            .Building => a.tell(.Info, "Still building the new game code")
+            .Broken => { a.dock_on = true; a.dock = .Console; a.tell(.Bad, "The game code has errors. See Console") }
+            .Current => a.tell(.Info, "The game code is up to date")
+        }
+        .Stop => stop_play(mut a)
+        .Undo => { let _ = undo(mut a) }
+        .Redo => if a.mode == .Edit && a.h.undone.len() > 0 {
+            let label = a.h.undone[a.h.undone.len() - 1].label.clone()
+            jump(mut a, a.h.done.len() + 1)
+            a.log("redo: $label")
+            a.tell(.Info, "Redid: ${clip(label, 60)}")
+        }
+        .Jump(n) => jump(mut a, n)
+        .Delete => if a.sel.len() > 0 { a.run_as("Delete ${about(a)}", "delete sel"); a.sel.clear(); a.tint = .None }
+        .Duplicate => duplicate(mut a,false)
+        .DuplicateBranch => duplicate(mut a,true)
+        .Focus => frame_selection(mut a)
+        .Escape => {
+            if a.menu is .Some(_) { a.menu = .None }
+            else if a.inspect_filter.len>0 || a.changed_only { a.inspect_filter=""; a.changed_only=false }
+            else if a.gaming() && a.closing is .None && !a.palette { a.mode = .Pause; a.input.clear() }
+            else if a.closing is .Some(_) { a.closing = .None }
+            else if a.palette { a.close_palette() }
+            else if a.tint is .Some(_) { a.tint = .None }
+            else if a.agent.state != .Idle { reject(mut a) }
+            else { a.sel.clear() }
+        }
+        .Touch(t) => {
+            if t is .Down { .. } { a.tint = .None }
+            let still = a.grab == .Pan && a.moved <= 3.0
+            touch(mut a, t)
+            // A right-click that did not pan opens the menu for what is under it.
+            if t is .Up { x, y, .. } && still && x >= 0.0 && pick_app(a, x, y) is .Some(e) {
+                c.send(.NodeMenu(e, x + GAP + (if a.left_on { a.lay.left + GAP } else { 0.0 }), y + TOP + TABS))
+            }
+        }
+        .Scrub(bit, field, axis, phase, ratio, dx) => {
+            // The toolkit drops the click of anything draggable, so a still press is a click here.
+            if phase != .Start { a.moved = std.f32.max(a.moved, std.f32.abs(dx)) } else { a.moved = 0.0 }
+            if phase == .Move && a.moved < 2.0 { return }
+            if phase == .End && a.moved < 2.0 { a.commit(); c.send(.Edit(bit, field, axis)); return }
+            scrub(mut a, bit, field, axis, phase, ratio, dx)
+        }
+        .Edit(bit, field, axis) => {
+            if a.main_pick() is .Some(e) && ecs.World.get(a.w, e, bit, field) is .Some(v) {
+                a.cell = .Some(Cell { bit, field, axis, text: if v is .Text { v: t } { t.clone() } else { trim_num(number(v, axis)) } })
+                c.focus(edit_id(bit, field))
+            }
+        }
+        .EditText(t) => edit_text(mut a, t)
+        .EditDone => c.focus(ui.Id.none())
+        .EditNext => if was is .Some((bit, field, axis)) {
+            let fs = a.w.fields(bit)
+            let wide = fs[field].kind == .Vec3 || fs[field].kind == .Color || fs[field].kind == .Angles
+            if wide && axis < 2 { c.send(.Edit(bit, field, axis + 1)) } else {
+                // On to the next one that takes typing, past settings of variants not in use.
+                for k in field + 1..fs.len() {
+                    if fs[k].kind == .Bool || fs[k].kind == .Pick || fs[k].kind == .Link || a.main_pick() is .Some(e) && ecs.World.get(a.w, e, bit, k) is .None { continue }
+                    c.send(.Edit(bit, k, 0))
+                    break
+                }
+            }
+        }
+        .Rename(t) => {
+            if !a.typing { begin_drag(mut a, "Rename ${about(a)}"); a.typing = true }
+            if a.main_pick() is .Some(e) { let _ = ecs.History.set(mut a.h, mut a.w, e, 0, 0, .Text { v: t }) }
+        }
+        .RenameStart => { a.right_on = true; a.side = .Inspector; c.focus(name_id()) }
+        .Flip(bit, field) => {
+            if a.main_pick() is .Some(e) && ecs.World.get(a.w, e, bit, field) is .Some(.Bool { v }) {
+                begin_drag(mut a, "Toggle")
+                for target in a.sel { let _ = ecs.History.set(mut a.h,mut a.w,target,bit,field,.Bool { v: !v }) }
+                a.commit()
+            }
+        }
+        .Choose(bit, f, n) => {
+            let field = a.w.fields(bit)[f].name.clone()
+            let comp = a.w.key(bit)
+            let name = engine.choices(a.w.fields(bit)[f])[n.to_u64()].clone()
+            a.run_as("${title_case(name)} $comp on ${about(a)}", "set sel $comp.$field=$name")
+        }
+        .Mask(bit, f, n) => {
+            let field = a.w.fields(bit)[f].name.clone()
+            a.run_as("${title_case(field)} of ${about(a)}", "set sel ${a.w.key(bit)}.$field=$n")
+        }
+        .JoinTo(ix) => if a.main_pick() is .Some(e) { a.run_as("Join ${engine.entity_name(a.w, e)}", "set #${e.ix} joint.to=#$ix") }
+        .Shape(s) => a.run_as("${title_case(engine.SHAPES[s.to_u64()])} mesh on ${about(a)}", "set sel mesh.shape=${engine.SHAPES[s.to_u64()]}")
+        .AddComp(bit) => { a.shut.put(bit,false); a.run_as("Add ${title_case(a.w.key(bit))} to ${about(a)}", "add sel ${a.w.key(bit)}") }
+        .DropComp(bit) => { a.tint = .None; a.run_as("Remove ${title_case(a.w.key(bit))} from ${about(a)}", "drop sel ${a.w.key(bit)}") }
+        .BindField(bit,field,mode) => bind_field(mut a,bit,field,mode)
+        .Reset(bit, field) => if a.w.document.source!="" { bind_field(mut a,bit,field,"~") } else {
+            begin_drag(mut a, "Reset ${a.w.fields(bit)[field].name} of ${about(a)}")
+            let v = engine.original(a.blank, bit, field, a.w.fields(bit)[field])
+            for e in a.sel.clone() { let _ = ecs.History.set(mut a.h, mut a.w, e, bit, field, v) }
+            a.commit()
+        }
+        .Tint(bit, field, y) => {
+            let open = if a.tint is .Some(t) { t.bit == bit && t.field == field } else { false }
+            if open { a.tint = .None }
+            else if a.main_pick() is .Some(e) && ecs.World.get(a.w, e, bit, field) is .Some(.Vec3 { v }) {
+                let (hue, sat, val) = to_hsv(v)
+                a.tint = .Some(Tinting { bit, field, y, hue, sat, val })
+            }
+        }
+        .TintArea(phase, x, y) => if a.tint is .Some(t) { tint_to(mut a, phase, Tinting { sat: std.f32.clamp(x, 0.0, 1.0), val: 1.0 - std.f32.clamp(y, 0.0, 1.0), ..t }) }
+        .TintHue(phase, x) => if a.tint is .Some(t) { tint_to(mut a, phase, Tinting { hue: std.f32.clamp(x, 0.0, 1.0), ..t }) }
+        .TintHex(s) => if a.tint is .Some(t) && parse_hex(s) is .Some(n) {
+            let (hue, sat, val) = to_hsv(linear_of(n))
+            tint_to(mut a, .Start, Tinting { hue, sat, val, ..t })
+            a.commit()
+        }
+        .Prompt(t) => a.agent.prompt = t
+        .Submit => {
+            let text = a.agent.prompt.trim().clone()
+            a.agent.prompt = ""
+            if text.len > 0 { ask(mut a, text) }
+        }
+        .Ask(t) => { a.close_palette(); ask(mut a, t) }
+        .Accept => { a.settle_agent(); a.log("agent changes accepted"); a.tell(.Good, "Changes accepted") }
+        .Reject => reject(mut a)
+        .Palette => { let on = !a.palette; a.close_palette(); a.palette = on; if on { c.focus(palette_id()) } }
+        .Find(t) => { a.find = t; a.find_at = 0 }
+        .FindMove(down) => {
+            let n = found(a).len()
+            if n > 0 { a.find_at = if down { (a.find_at + 1) % n } else { (a.find_at + n - 1) % n } }
+        }
+        .FindGo => {
+            let all = found(a)
+            if a.find_at < all.len() { let go = all[a.find_at].msg.clone(); a.close_palette(); c.focus(ui.Id.none()); c.send(go) }
+        }
+        .Filter(t) => a.filter = t
+        .Show(d) => { a.dock_on = true; a.dock = d }
+        .Turn(s) => a.side = s
+        .OpenMenu(kind, x, y) => a.menu = .Some(Menu { kind, x, y })
+        .CloseMenu => a.menu = .None
+        .Hint(text, keys, x, y) => {
+            let same = if a.hint is .Some(h) { h.text == text } else { false }
+            if !same { a.hint = .Some(Hover { text, keys, x, y, since: a.clock }) }
+        }
+        .Unhint => a.hint = .None
+        .NodeMenu(e, x, y) => {
+            let known = false
+            for s in a.sel { if s == e { known = true } }
+            if !known { a.sel = [e] }
+            a.menu = .Some(Menu { kind: .Node, x, y })
+        }
+        .Frame(e) => { a.sel = [e]; frame_selection(mut a) }
+        .Split(edge, phase, x, y) => split_edge(mut a, edge, phase, x, y)
+        .Cursor(k) => a.cursor = k
+        .Toggle(edge) => match edge { .Left | .Files => a.left_on = !a.left_on, .Right => a.right_on = !a.right_on, .Bottom => a.dock_on = !a.dock_on }
+        .Zen => { let on = !(a.left_on || a.right_on || a.dock_on); a.left_on = on; a.right_on = on; a.dock_on = on }
+        .Snap => a.snap = !a.snap
+        .Grid => a.grid = !a.grid
+        .Aim(i) => aim(mut a, i)
+        .Create(i) => {
+            let all = kinds(a)
+            if i < all.len() {
+                let (stem, _s, rest) = all[i]
+                let name = free_name(a.w, stem)
+                let f = a.goal.focus
+                let flat = engine.scene_rules(a.w).flat
+                if flat { f.z = 0.0 }
+                let y: f32 = if flat { f.y } else if stem == "Plane" { 0.01 } else { 0.5 }
+                // `@` becomes the point in view; an offset after it is added to that point.
+                let up: f32 = if rest.contains("(0, 2, 0)") { 2.0 } else if rest.contains("(0, 4, 0)") { 4.0 } else { 0.0 }
+                let head = rest.split(" transform.position+=")[0].clone()
+                a.run_as("Create $name", "spawn \"$name\" ".concat(head.replace("@", "(${fixed(f.x, 2)}, ${fixed(y + up, 2)}, ${fixed(f.z, 2)})")))
+            }
+        }
+        .Paint(i) => paint(mut a, i)
+        .AddModel(p) => { a.close_palette(); a.menu = .None; a.todo.push(.AddModel(p)) }
+        .ChooseModel => { a.close_palette(); a.menu = .None; a.todo.push(.ChooseModel) }
+        .Fold(ix) => {
+            let keep: Vec<u32> = []
+            for x in a.folded { if x != ix { keep.push(x) } }
+            if keep.len() == a.folded.len() { keep.push(ix) }
+            a.folded = keep
+            a.rows_at.1 = 0
+        }
+        .FoldComp(bit) => a.shut.put(bit,!a.shut.has(bit))
+        .Hide(e) => hide(mut a, e)
+        .Tab(i) => a.switch(i)
+        .CloseTab(i) => if a.tab_dirty(i) { a.switch(i); a.closing = .Some(i) } else { close_tab(mut a, i) }
+        .CloseSave => if a.closing is .Some(i) { let path = a.tab_path(i); queue_save(mut a,i,path,true); a.closing = .None }
+        .CloseDrop => if a.closing is .Some(i) { close_tab(mut a, i) }
+        .CloseKeep => a.closing = .None
+        .Command(t) => a.command = t
+        .RunCommand => { let line = a.command.trim().clone(); a.command = ""; if line.len > 0 { a.run_line(line) } }
+        .Run(line) => { a.close_palette(); a.run_line(line) }
+        .Backend => { a.agent.remote = !a.agent.remote; a.tell(.Info, if a.agent.remote { "Requests now go to your claude command" } else { "Using the offline planner" }) }
+        .Save => { a.settle_agent(); a.commit(); let path = a.path.clone(); let tab = a.tab; queue_save(mut a,tab,path,false) }
+        .SaveAll => {
+            a.settle_agent()
+            a.commit()
+            for i in 0..a.tabs.len() { if a.tab_dirty(i) { let path = a.tab_path(i); queue_save(mut a,i,path,false) } }
+        }
+        .SaveName(name) => a.save_name = name
+        .SaveAs => {
+            let name = a.save_name.trim().clone()
+            if name.len==0 || name.contains("/") || name.contains("..") || name.contains("\n") || name.contains("\r") { a.tell(.Bad,"Enter a scene name"); return }
+            a.settle_agent()
+            a.commit()
+            let tab = a.tab
+            queue_save(mut a,tab,"scenes/$name.bdsn",false)
+        }
+        .Locate(e) => if a.w.alive(e) {
+            a.only.clear()
+            a.sel=[e]
+            a.folded.clear()
+            a.filter="#${e.ix}"
+            frame_selection(mut a)
+        }
+        .ParentQuery(text) => a.parent_query=text
+        .Recover => recover_tabs(mut a)
+        .DiscardRecovery => { a.recover=""; a.checkpoint="!" }
+        .CheckScene => { a.dock = .Problems; a.dock_on=true; a.todo.push(.Validate) }
+        .Preferences(s) => {
+            a.step_text=s.clone()
+            if ecs.parse(.Vec3,"($s)") is .Some(.Vec3 { v }) && math.Vec3.is_finite(v) && v.x>0.0 && v.y>0.0 && v.z>0.0 { a.steps=v }
+        }
+        .ResetPrefs => { read_preferences(mut a,"256 316 198 198 true true true 0.5 15 0.25 false true"); a.step_text="" }
+        .Isolate => if a.mode==.Edit { if a.only.len()>0 { a.only.clear() } else { a.only=a.sel.clone() } }
+
+        .Open(p) => a.todo.push(.Open(p))
+        .New2D => {
+            a.close_palette()
+            a.fresh_tab(free_path(a))
+            a.open_text("2D", """
+                scene 2 starter2d
+                entity world "World" rules.flat=true rules.ground=false
+                entity camera "Camera" camera.height=14
+                entity floor "Floor" sprite.color=#536c96 collider transform.position=(0, -5, -1) transform.scale=(18, 0.5, 1)
+                """)
+        }
+        .New => {
+            a.close_palette()
+            starter(mut a, free_path(a))
+        }
+        .Stress => {
+            a.close_palette()
+            for i in 0..a.tabs.len() { if a.tab_path(i) == "scenes/stress.bdsn" { a.switch(i); return } }
+            a.fresh_tab("scenes/stress.bdsn")
+            engine.stress(mut a.w, 100000)
+            a.goal = Rig { focus: math.Vec3.new(0.0, 0.0, 0.0), yaw: 0.5, pitch: -0.32, dist: 70.0 }
+            start_play(mut a)
+            a.log("stress: 100,000 spinning instances")
+        }
+    }
+}
+
+/// Turns the camera to look at its focus from an axis, by the shorter way round.
+priv fn aim(mut a: App, i: u64) {
+    let half: f32 = 1.5707963
+    if i == 1 || i == 4 { a.goal.pitch = if i == 1 { -1.55 } else { 1.55 }; return }
+    let want = if i == 0 { half } else if i == 2 { 0.0 } else if i == 3 { -half } else { half * 2.0 }
+    let turn: f32 = half * 4.0
+    let off = (want - a.goal.yaw) / turn
+    a.goal.yaw += (off - std.f32.floor(off + 0.5)) * turn
+    a.goal.pitch = 0.0
+}
+/// Whether `text` is engine syntax rather than English: "drop #4 body", not "drop 60 balls".
+pub fn is_command(text: str) -> bool {
+    let words = engine.tokens(text)
+    if words.len() < 2 { return false }
+    let to = words[1]
+    let aimed = to.starts_with("@") || to == "sel" || to == "all" || to.starts_with("#") || to.starts_with("\"") || to.starts_with("with:") || to.starts_with("shape:")
+    match words[0] {
+        "spawn" => aimed || to.contains(".")
+        "set" | "add" | "drop" | "delete" | "select" | "reparent" => aimed
+        _ => false
+    }
+}
+
+/// Sends a request to the agent. Lines starting with a command verb run directly.
+pub fn ask(mut a: App, text: str) {
+    if is_command(text) { a.run_line(text); return }
+    if a.mode != .Edit { stop_play(mut a) }
+    a.settle_agent()
+    a.commit()
+    a.agent.request = text.clone()
+    if a.agent.remote {
+        a.agent.state = .Thinking
+        a.agent.summary = "Waiting for the model"
+        a.agent.lines.clear()
+        a.todo.push(.AskModel(text.clone()))
+        return
+    }
+    let focus = math.Vec3.new(a.goal.focus.x, 0.0, a.goal.focus.z)
+    let p = engine.plan(a.sel, focus, text)
+    a.agent.start(mut a.h, p)
+}
+
+priv fn reject(mut a: App) {
+    if a.agent.state != .Review && a.agent.state != .Building { a.agent.state = .Idle; return }
+    a.agent.reject(mut a.h, mut a.w)
+    a.log("agent changes rejected; scene restored")
+}
+
+fn toggle_pick(mut a: App, e: ecs.Entity) {
+    for i in 0..a.sel.len() {
+        if a.sel[i] == e {
+            let keep: Vec<ecs.Entity> = []
+            for x in a.sel { if x != e { keep.push(x) } }
+            a.sel = keep
+            return
+        }
+    }
+    a.sel.push(e)
+}
+
+priv fn duplicate(mut a: App, branch: bool) {
+    if a.sel.len() == 0 { return }
+    a.settle_agent()
+    a.h.begin("Duplicate ${about(a)}", .User)
+    a.sel = engine.duplicate(mut a.w,mut a.h,a.sel,branch)
+    a.commit()
+}
+
+/// `n` decimals, never "-0.00".
+pub fn fixed(x: f32, n: u64) -> str { std.text.fmt_f32_fixed(if std.f32.abs(x) < 0.0005 { 0.0 } else { x }, n) }
+
+/// Two or three decimals, without trailing zeros.
+pub fn trim_num(x: f32) -> str {
+    let s = std.text.fmt_f32_fixed(x, 3)
+    let n = s.len
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    let out = s[0..n].clone()
+    if out == "-0" { "0" } else { out }
+}
+
+priv fn edit_text(mut a: App, text: str) {
+    let .Some(cell) = a.cell else { return }
+    a.typing = true
+    let next = Cell { bit: cell.bit, field: cell.field, axis: cell.axis, text: text.clone() }
+    begin_drag(mut a, "Edit ${a.w.key(next.bit)}")
+    if a.w.fields(next.bit)[next.field].kind == .Text {
+        for e in a.sel { let _ = ecs.History.set(mut a.h, mut a.w, e, next.bit, next.field, .Text { v: text.clone() }) }
+    } else if ecs.parse(.Float, text) is .Some(.Float { v }) {
+        put_number(mut a, next.bit, next.field, next.axis, v)
+    }
+    a.cell = .Some(next)
+}
+
+priv fn scrub(mut a: App, bit: u64, field: u64, axis: u64, phase: Phase, ratio: f32, dx: f32) {
+    let info = a.w.fields(bit)[field].clone()
+    let .Some(e) = a.main_pick() else { return }
+    if phase == .Start {
+        begin_drag(mut a, "Edit ${a.w.key(bit)}.${info.name}")
+        if ecs.World.get(a.w, e, bit, field) is .Some(v) { a.scrub = number(v, axis) }
+        return
+    }
+    if phase == .End { a.commit(); return }
+    let x = if slides(info) { info.min + (info.max - info.min) * ratio }
+        else { a.scrub + dx * (if info.kind == .Angles { 0.5 } else { 0.02 }) }
+    put_number(mut a, bit, field, axis, x)
+}
+
+/// Whether a field has a range narrow enough to show as a slider.
+pub fn slides(f: ecs.Field) -> bool { f.max - f.min < 1000.0 && f.kind != .Text && f.kind != .Bool && f.kind != .Pick && f.kind != .Link }
+
+/// Advances cameras, the agent and the simulation by one displayed frame.
+pub fn tick(mut a: App, mut p: engine.Physics, dt: f32) needs { std.tasks.Tasks } {
+    provide { Sequential } { tick_project(editor_project(), mut a, mut p, dt) }
+}
+
+fn tick_project(project: Project, mut a: App, mut p: engine.Physics, dt: f32) needs { Scheduler, std.tasks.Tasks } {
+    a.clock += dt
+    if a.toast is .Some(t) && t.until < a.clock { a.toast = .None }
+    let k = 1.0 - std.f32.exp(-dt * 14.0)
+    a.rig = Rig {
+        focus: math.Vec3.lerp(a.rig.focus, a.goal.focus, k),
+        yaw: a.rig.yaw + (a.goal.yaw - a.rig.yaw) * k,
+        pitch: a.rig.pitch + (a.goal.pitch - a.rig.pitch) * k,
+        dist: a.rig.dist + (a.goal.dist - a.rig.dist) * k,
+    }
+    if a.agent.state == .Building {
+        let touched = a.agent.build(mut a.h, mut a.w, a.sel)
+        for e in touched.made { if a.agent.made.len() < 256 { a.agent.made.push(e) } }
+        for line in touched.errors { a.log("! $line") }
+        if a.agent.state == .Review && a.agent.made.len() > 0 { a.sel = a.agent.made.clone() }
+    }
+    let t0 = std.perf.now_ns()
+    teach(mut a.assets, mut p)
+    prepare_simulation(project, mut a, mut p)
+    if a.mode == .Play || a.mode == .Pause && a.pending_steps > 0 {
+        let n = if a.mode == .Pause { a.pending_steps } else { a.ticks.take(dt) }
+        a.pending_steps = 0
+        for _i in 0..n {
+            fixed_tick(project, mut a,mut p)
+            if a.watch && a.watch_tick >= 600 { break }
+        }
+        a.bodies = p.counts()
+        if a.watch && a.watch_tick >= 600 { restart(mut a) }
+    }
+    engine.propagate(mut a.w)
+    if a.mode != .Play && (a.wired.0 != a.w.tick || a.wired.1 != a.sel || a.wired.2 != a.only || a.mode == .Pause) {
+        a.wires = p.visible_wires(a.w,a.sel,a.only)
+        a.wired = (a.w.tick,a.sel.clone(),a.only.clone())
+    }
+    if a.rows_at.0 != a.w.tick || a.rows_at.1 != a.w.len() || a.rows_at.2 != a.filter {
+        a.rows = tree_rows(a.w, a.filter, a.folded)
+        a.rows_at = (a.w.tick, a.w.len(), a.filter.clone())
+    }
+    a.sim_us = (std.perf.now_ns() - t0) / 1000
+}
+
+/// The editor, paused stepper and headless replay use the same tick order.
+fn fixed_tick(project: Project, mut a: App, mut p: engine.Physics) needs { Scheduler, std.tasks.Tasks } {
+    prepare_simulation(project, mut a, mut p)
+    a.tick_id += 1
+    a.time = a.tick_id.to_f32() * engine.STEP
+    engine.drift(mut a.w,a.time,engine.STEP)
+    if a.builtin { a.game.update(mut a.w,p,a.input,engine.STEP) }
+    else { project.run_scheduled(.FixedUpdate, mut a.w, a.input, engine.STEP) }
+    let start = if a.watch { std.perf.now_ns() } else { 0u64 }
+    p.step(mut a.w,engine.STEP)
+    if a.watch {
+        a.watch_tick += 1
+        if a.watch_tick > 120 { a.watch_ns.push(std.perf.now_ns()-start) }
+    }
+    if a.builtin { a.game.after(mut a.w,engine.STEP) }
+    else { project.run_scheduled(.AfterPhysics, mut a.w, a.input, engine.STEP) }
+    for notice in a.game.notices {
+        match notice {
+            .Pickup(points) => a.log("tick ${a.tick_id} · pickup +$points")
+            .Victory => a.log("tick ${a.tick_id} · victory")
+            .Defeat => a.log("tick ${a.tick_id} · defeat")
+        }
+    }
+    a.input.settle()
+    if a.game.restart {
+        restart(mut a)
+        p.reset()
+        a.fresh=false
+    }
+    engine.propagate(mut a.w)
+}
+
+/// The UI stores only data. Keep registered functions outside its state and
+/// dispatch startup at the simulation boundary, including tick zero of a replay.
+fn prepare_simulation(project: Project, mut a: App, mut p: engine.Physics) needs { Scheduler, std.tasks.Tasks } {
+    if !a.fresh { return }
+    a.fresh = false
+    p.reset()
+    if !a.builtin && a.mode != .Edit { project.begin_scheduled(mut a.w) }
+}

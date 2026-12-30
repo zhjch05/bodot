@@ -1,0 +1,258 @@
+/// Entry point: the editor window, `bodot shot` and `bodot ctl`.
+namespace bodot
+
+fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$line\n")? } catch { _ => () } }
+
+/// The value after `--name`, or `fallback`.
+priv fn opt(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    fallback.clone()
+}
+
+fn num(s: str, fallback: u64) -> u64 { try { std.text.parse_u64(s)? } catch { _ => fallback } }
+
+pub fn run(project: Project) -> u8 needs { std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks } {
+    provide { Sequential } {
+        if project.parallel {
+            let copy = project.clone()
+            copy.parallel = false
+            return run_scheduled(copy)
+        }
+        return run_scheduled(project)
+    }
+}
+
+pub fn run_scheduled(project: Project) -> u8 needs { Scheduler, std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks } {
+    provide { render.Mtl, pad.Hid, dialog.Panel, ui.WindowHost, ui.MacUnsafeHost } {
+        let args = std.os.args()
+        let verb = if args.len() > 0 { args[0].clone() } else { "" }
+        if verb == "scene" { return scene_cli(project,args) }
+        if verb == "ctl" { return ctl(args) }
+        if verb=="check-play" {
+            try { return verify_play(opt(args,"--scene",project.scene), project)? } catch { render.GpuError { why } => { say(why); return 1 } }
+        }
+        if verb == "check-reload" {
+            try { return verify_reload()? } catch { render.GpuError { why } => { say(why); return 1 } }
+        }
+        if verb == "pack" { return pack_files(args) }
+        if verb == "shot" || verb == "check" { return shot(args, project) }
+        if verb == "help" || verb == "--help" || verb == "-h" {
+            say("bodot [--scene FILE] [--watch-scenes] [--watch | --play] [--width N --height N]   open the editor\nbodot scene help   headless scene operations\nbodot check --scene FILE   validate without Metal\nbodot check-play --scene FILE   verify replay and isolation\nbodot check-reload   verify Blender assets\nbodot shot --scene FILE [--set TARGET_AND_ASSIGNMENT] [--ticks 0,120 --input FILE] --out PNG [--stress N] [--frames N] [--eye \"x y z\" --at \"x y z\"]   render without a window\nbodot pack OUTPUT.png MAX_WIDTH INPUT[#x,y,w,h] ...   build an atlas\nbodot ctl help   drive the open editor from a shell")
+            return 0
+        }
+        let code = try { edit(args, project)? } catch { render.GpuError { why } => { say("gpu: $why"); 1 } }
+        if code == RESTART { return become_new() }
+        code
+    }
+}
+
+/// Renders a scene without a window.
+priv fn shot(args: Vec<str>, project: Project) -> u8 needs { Scheduler, render.Mtl, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let w = project.world()
+    let h = ecs.History.new()
+    let n = num(opt(args, "--stress", "0"), 0)
+    let view = render.View { eye: math.Vec3.new(0.0, 4.6, 12.5), rot: math.Quat.from_rotation_x(-0.23), fov: 50.0, grid: 0.0 }
+    // `--eye "x y z" --at "x y z"` aims the camera.
+    if ecs.parse(.Vec3, opt(args, "--eye", "")) is .Some(.Vec3 { v: eye }) && ecs.parse(.Vec3, opt(args, "--at", "0 0 0")) is .Some(.Vec3 { v: at }) {
+        let f = math.Vec3.normalize_or_zero(math.Vec3.sub(at, eye))
+        view.eye = eye
+        view.rot = math.Quat.mul(math.Quat.from_rotation_y(std.f32.atan2(-f.x, -f.z)), math.Quat.from_rotation_x(std.f32.asin(std.f32.clamp(f.y, -1.0, 1.0))))
+    }
+    let file = opt(args, "--scene", project.scene)
+    if n > 0 {
+        engine.stress(mut w, n)
+        view.eye = math.Vec3.new(0.0, 26.0, 60.0)
+        view.rot = math.Quat.from_rotation_x(-0.3)
+    } else {
+        let text = if file == "" { engine.showcase() } else { scene_source(w,file) }
+        if text=="" { say("cannot read $file"); return 1 }
+        let error = dependencies(mut w,text)
+        if error!="" { say(error); return 1 }
+        let r = engine.load(mut w, text)
+        if !r.ok { say(r.text); return 1 }
+    }
+    if opt(args, "--ask", "") != "" {
+        for line in engine.plan([], math.Vec3.ZERO, opt(args, "--ask", "")).lines { let _ = engine.run(mut w, mut h, [], line) }
+    }
+    h.commit()
+    for i in 0..args.len() {
+        if args[i] != "--set" { continue }
+        if i+1 >= args.len() { say("missing override"); return 1 }
+        let change=engine.override_field(mut w,mut h,args[i+1])
+        if !change.ok { say(change.text); return 1 }
+    }
+    if args[0]=="check" || has(args,"--set") {
+        let problems = inspect_scene(w)
+        let errors = false
+        for problem in problems { say(report(problem)); if !problem.warning { errors = true } }
+        if errors { return 1 }
+        if args[0]=="check" { say("ok $file"); return 0 }
+    }
+    if engine.scene_rules(w).flat { view = flat_view(w) }
+    if has(args,"--input") && (!has(args,"--ticks") || opt(args,"--input","")=="") { say("--input requires a file and --ticks"); return 1 }
+    if has(args,"--ticks") {
+        let width = num(opt(args,"--width",""),1600)
+        let height = num(opt(args,"--height",""),900)
+        if width < 16 || height < 16 || width > 16384 || height > 16384 { say("invalid capture size"); return 1 }
+        try {
+            say(capture_ticks(project, move w,view,opt(args,"--out","out/shot.png"),width,height,opt(args,"--ticks",""),opt(args,"--input",""))?)
+            return 0
+        } catch { render.GpuError { why } => { say(why); return 1 }, _ => { say("capture I/O failed"); return 1 } }
+    }
+    try {
+        say(shoot(mut w, view, opt(args, "--out", "out/shot.png"), num(opt(args, "--width", ""), 1600), num(opt(args, "--height", ""), 900), std.num.max(num(opt(args, "--frames", ""), 120), 1))?)
+        0
+    } catch {
+        render.GpuError { why } => { say("gpu: $why"); 1 }
+        _ => { say("could not write the image"); 1 }
+    }
+}
+
+/// Talks to a running editor.
+priv fn ctl(args: Vec<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let words: Vec<str> = []
+    let stdin = false
+    for i in 1..args.len() { if args[i] == "-" { stdin = true } else { words.push(args[i].clone()) } }
+    if words.len() == 0 { words.push("help") }
+    if words[0] == "help" { say(HELP); return 0 }
+    let request = join(words, " ")
+    if stdin {
+        let buf = std.bytes.Bytes.new()
+        try { loop { if std.sys.Stdio.read_in(mut buf)? == 0 { break } } } catch { _ => () }
+        request = request.concat("\n").concat(text_of(buf))
+    }
+    if ask_socket(request.concat("\n.\n")) is .Some(reply) { try { std.sys.Stdio.write_out(reply)? } catch { _ => () }; if words[0]=="atomic" && !reply.starts_with("ok ") { return 1 }; return 0 }
+    say("no editor is running in this folder")
+    1
+}
+
+priv fn window(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) { sh.window_with(ui.app.MAIN, "Bodot", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: a.start.x, h: a.start.y }, min: .Some(ui.Size { w: 1080.0, h: 680.0 }), toolbar: .Unified {} } }); sh.frame() }
+
+fn scenes() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try { for e in std.sys.Fs.list("scenes")? { if e.name.ends_with(".bdsn") { out.push("scenes/${e.name}") } } } catch { _ => () }
+    out.sort()
+    out
+}
+
+/// The editor loop: input and layout, then simulation, then the viewport, once per display frame.
+priv fn edit(args: Vec<str>, project: Project) -> u8 needs { Scheduler, render.Mtl, pad.Hid, dialog.Panel, std.Unsafe, std.sys.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, ui.WindowHost, ui.MacUnsafeHost } fails { render.GpuError } {
+    let gpu = render.Renderer.new()?
+    let a = App.new()
+    a.w = project.world()
+    a.builtin = project.builtin
+    a.gpu = gpu.gpu.clone()
+    a.files = scenes()
+    a.models = model_files()
+    a.start = math.Vec2.new(num(opt(args, "--width", ""), 1440).to_f32(), num(opt(args, "--height", ""), 900).to_f32())
+    let first = opt(args, "--scene", if project.builtin { "scenes/showcase.bdsn" } else { project.scene.clone() })
+    let resumed=has(args,"--resume") && resume(mut a)
+    if !resumed {
+        open(mut a, first)
+        if a.w.len() == 0 { a.showcase() }
+    }
+    if has(args, "--watch") || has(args, "--play") {
+        a.watch = has(args, "--watch")
+        a.left_on = false
+        a.right_on = false
+        start_play(mut a)
+        a.lens = true
+    }
+    let forge = Forge.open()
+    let play = Script.parse(opt(args, "--do", ""))
+    let scripted = play.steps.len() > 0
+    let live_scenes = has(args,"--watch-scenes")
+    let physics = engine.Physics.new()
+    let link = Link.open()
+    let persistent = project.builtin && link.owns_workspace() && !scripted && !has(args,"--watch") && !has(args,"--play")
+    if persistent {
+        if resumed { a.checkpoint="!" } else { load_workspace(mut a) }
+    }
+    defer Link.close(move link)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let was = std.perf.now_ns()
+    let known: Vec<SheetStamp> = []
+    let frame: u64 = 0
+    while r.next(mut a, window, { _w, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => update(mut s, move m, mut c) }) {
+        frame += 1
+        let now = std.perf.now_ns()
+        let us = (now - was) / 1000
+        was = now
+        keep(mut a.frame_us, us)
+        // A scripted run advances by exact frames so that it repeats; a live one follows the clock.
+        let dt = if scripted { 0.016667 } else { std.f32.min(us.to_f32() / 1000000.0, 0.05) }
+        let scale: f32 = 2.0
+        if r.window(ui.app.MAIN) is .Some(info) { a.win = math.Vec2.new(info.w, info.h); a.stage = stage_size(a); scale = info.scale }
+        for t in std.mem.replace(mut a.todo, []) {
+            match t {
+                .AddModel(p) => import_model(mut a, mut gpu, p)
+                .Clipboard(text) => if dialog.copy_text(text) { a.tell(.Good,"Copied to clipboard") } else { a.tell(.Bad,"Clipboard unavailable") }
+                .Validate => a.problems=inspect_scene(a.w)
+                .ChooseModel => if dialog.choose("glb,gltf", "Choose a glTF model to copy into this project", "Import") is .Some(p) { import_model(mut a, mut gpu, p) }
+                _ => chore(mut a, mut link, t.clone())
+            }
+        }
+        if persistent && (frame%90==0 || a.checkpoint=="!" || a.restarting) { checkpoint(mut a) }
+        if live_scenes && frame%60==0 { poll_scene(project,mut a) }
+        link.serve(mut a)
+        link.poll_model(mut a)
+        if project.builtin && (!scripted || has(args, "--watch")) { forge.poll(mut a) }
+        a.pad = a.mode == .Play && pad.poll(mut a.input)
+        if a.code == .Current && a.restarting { r.request_quit() }
+        tick_project(project, mut a, mut physics, dt)
+        sync_models(mut a, mut gpu, frame)
+        let scene = render.Scene { only:a.only.clone(), view: render.View { grid: if a.grid && !(a.mode != .Edit && a.lens) { 1.0 } else { 0.0 }, ..a.view() }, time: a.time, selected: if a.mode == .Play { [] } else { a.sel.clone() }, strokes: strokes(a, scale) }
+        if scene.view.height > 0.0 { for line in sync_atlases(a.w, mut gpu, mut known, mut a.sheets, frame) { a.log(line) } }
+        sync_preview(mut a,mut gpu,frame)
+        let tex = gpu.render(a.w, scene, (a.stage.x * scale).to_u64(), (a.stage.y * scale).to_u64())
+        a.stats = gpu.stats
+        keep(mut a.gpu_us, gpu.stats.gpu_us)
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            if a.dock==.Sprites && a.preview_ratio>0.0 && ui.ExternalSlot.new(2) is .Some(slot) && gpu.sheet_address("/preview") is .Some(addr) { let _ = w.bind_external(slot,.MetalTexture,addr,true) }
+            if ui.ExternalSlot.new(1) is .Some(slot) { let _ = w.bind_external(slot, .MetalTexture, render.Obj.address(tex), true) }
+            let _ = w.set_cursor(a.cursor)
+            play.post(w, frame)
+        }
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+        if play.quits(frame) { r.request_quit() }
+    }
+    if persistent && !a.restarting { checkpoint(mut a) }
+    if a.restarting { RESTART } else { 0 }
+}
+
+priv fn has(args: Vec<str>, flag: str) -> bool { for x in args { if x == flag { return true } }; false }
+
+priv fn keep(mut xs: Vec<u64>, x: u64) {
+    xs.push(x)
+    cap(mut xs, SAMPLES)
+}
+
+fn open(mut a: App, path: str) needs { std.sys.Fs } {
+    for i in 0..a.tabs.len() {
+        if a.tab_path(i)==path && (i!=a.tab || a.w.len()>0 || a.dirty()) { a.switch(i); return }
+    }
+    let fresh = a.w.empty_like()
+    let text = scene_source(fresh,path)
+    if text=="" { a.log("! cannot read $path"); return }
+    let error = dependencies(mut fresh,text)
+    if error!="" { a.log("! $error"); return }
+    let r = engine.load(mut fresh,text)
+    if !r.ok { a.log("! $path: ${r.text}"); return }
+    fresh.document.revision = revision_of(scene_guard(fresh),text)
+    a.fresh_tab(path)
+    a.w = move fresh
+    frame_flat(mut a)
+    a.log("$path: ${r.text}")
+}
+
+priv fn chore(mut a: App, mut k: Link, move t: Todo) needs { std.sys.Fs, std.sys.Process } {
+    match t {
+        .Open(p) => open(mut a, p)
+        .Write(job) => write_scene(mut a,job)
+        .AskModel(q) => k.ask_model(mut a,q)
+        .Reload => prepare_restart(mut a)
+        _ => ()
+    }
+}

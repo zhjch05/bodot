@@ -1,0 +1,69 @@
+/// A game owns its entry point and registers systems in execution order.
+namespace bodot
+
+pub struct Project {
+    pub scene: str,
+    priv setup_error: str = "",
+    priv asset_types: Vec<ecs.Description> = [],
+    priv library: Map<str,str> = Map.new<str,str>(),
+    priv schema: Vec<ecs.Description> = [],
+    pub startup: Vec<fn(mut ecs.World<engine.Table>) -> ()> = [],
+    pub before: Vec<fn(mut ecs.World<engine.Table>, engine.Input, f32) -> ()> = [],
+    pub after: Vec<fn(mut ecs.World<engine.Table>, engine.Input, f32) -> ()> = [],
+    pub systems: Vec<System> = [],
+    pub batches: Vec<Batch> = [],
+    pub order: Vec<u64> = [],
+    pub parallel: bool = false,
+    /// Only the built-in editor runs the original Roll rules.
+    pub builtin: bool = false,
+}
+
+pub fn Project.new(scene: str) -> Project { Project { scene: scene.clone() } }
+
+pub fn editor_project() -> Project { Project { scene: "", builtin: true } }
+
+pub fn Project.add_startup(mut p: Project, system: fn(mut ecs.World<engine.Table>) -> ()) {
+    p.startup.push(system)
+}
+
+@derive(Copy, Eq)
+pub enum Stage { FixedUpdate, AfterPhysics }
+
+pub fn Project.add_system(mut p: Project, stage: Stage, system: fn(mut ecs.World<engine.Table>, engine.Input, f32) -> ()) {
+    match stage {
+        .FixedUpdate => p.before.push(system)
+        .AfterPhysics => p.after.push(system)
+    }
+}
+
+fn Project.reset(p: Project, mut w: ecs.World<engine.Table>) {
+    for d in p.schema { assert w.register(d) == "" }
+    w.reset_queries()
+    w.state = ecs.GameState {}
+    for system in p.startup { system(mut w) }
+}
+
+fn Project.manual(p: Project, stage: Stage, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32) {
+    match stage {
+        .FixedUpdate => for system in p.before { system(mut w, input, dt) }
+        .AfterPhysics => for system in p.after { system(mut w, input, dt) }
+    }
+}
+
+pub fn Project.start(p: Project, mut w: ecs.World<engine.Table>) {
+    p.reset(mut w)
+    serial(p, .Startup, mut w, engine.Input.none(), 0.0)
+}
+
+pub fn Project.run_stage(p: Project, stage: Stage, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32) {
+    p.manual(stage, mut w, input, dt)
+    serial(p, schedule_phase(stage), mut w, input, dt)
+}
+
+/// Construct a load-ready world before the first system runs.
+pub fn Project.world(p: Project) -> ecs.World<engine.Table> {
+    let w = ecs.World.new<engine.Table>()
+    w.library = p.library.clone()
+    for d in p.schema { assert w.register(d) == "" }
+    w
+}

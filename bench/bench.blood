@@ -1,0 +1,102 @@
+/// ECS throughput report. Run with `blood run bench`.
+namespace bench
+
+@derive(Copy, ecs.Reflect)
+priv struct Pos { p: math.Vec3 = math.Vec3.ZERO }
+@derive(Copy, ecs.Reflect)
+priv struct Vel { v: math.Vec3 = math.Vec3.ONE }
+@derive(Copy, ecs.Reflect)
+priv struct Tag { n: u32 = 0 }
+impl std.Default for Pos { fn default() -> Pos { Pos {} } }
+impl std.Default for Vel { fn default() -> Vel { Vel {} } }
+impl std.Default for Tag { fn default() -> Tag { Tag {} } }
+
+@derive(ecs.Table)
+priv struct Tab { head: ecs.Head, pos: ecs.Col<Pos>, vel: ecs.Col<Vel>, tag: ecs.Col<Tag> }
+
+priv const N: u64 = 1000000
+
+priv fn filled() -> ecs.World<Tab> {
+    let w = ecs.World.new<Tab>()
+    for i in 0..N { let _ = w.spawn(if i % 4 == 0 { 7 } else { 3 }) }
+    w
+}
+
+@inline priv fn step(mut p: [Pos], v: [Vel]) {
+    for i in 0..p.len() { p[i].p = math.Vec3.add(p[i].p, math.Vec3.scale(v[i].v, 0.016)) }
+}
+
+/// Runs one system over every matching table, on `chunk`-sized pieces across the pool.
+priv fn integrate_par(mut w: ecs.World<Tab>, chunk: u64) needs { std.tasks.Tasks } {
+    for i in 0..w.tables.len() {
+        // Lift the table out so its columns can be borrowed separately from the world.
+        let t = std.mem.replace(mut w.tables[i], ecs.Table.make<Tab>(0))
+        if ecs.matches(t, 3, 0) {
+            let vel = t.vel.all()
+            std.tasks.par_for_chunks_mut(mut t.pos.edit(), chunk, { c, mut p =>
+                let at = c * chunk
+                step(mut p, vel[at..at + p.len()])
+            })
+        }
+        w.tables[i] = t
+    }
+}
+
+priv fn integrate(mut w: ecs.World<Tab>) {
+    for i in 0..w.tables.len() {
+        let t = std.mem.replace(mut w.tables[i], ecs.Table.make<Tab>(0))
+        if ecs.matches(t, 3, 0) { step(mut t.pos.edit(), t.vel.all()) }
+        w.tables[i] = t
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { _ => () }
+}
+
+/// Right-aligns `v` in `w` columns.
+priv fn pad(v: u64, w: u64, fill: str) -> str {
+    let s = "$v"
+    while s.len < w { s = fill.concat(s) }
+    s
+}
+
+/// Median of `n` timed runs after a warm-up, printed as total and per-item time.
+priv fn report(name: str, items: u64, mut ns: Vec<u64>) needs { std.sys.Stdio } {
+    ns.sort()
+    let mid = ns[ns.len() / 2]
+    let per = mid * 1000 / items
+    say("${pad(mid / 1000, 8, " ")} us  ${pad(per / 1000, 4, " ")}.${pad(per % 1000, 3, "0")} ns/item  $name")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--physics" { return physics(args[1]) }
+        let t0 = std.perf.now_ns()
+        let w = filled()
+        report("spawn 1M", N, mut [std.perf.now_ns() - t0])
+
+        let ns: Vec<u64> = []
+        for _i in 0..60 { let t = std.perf.now_ns(); integrate(mut w); ns.push(std.perf.now_ns() - t) }
+        report("integrate 1M, one core", N, mut ns)
+
+        ns = []
+        for _i in 0..60 { let t = std.perf.now_ns(); integrate_par(mut w, 16384); ns.push(std.perf.now_ns() - t) }
+        report("integrate 1M, all cores", N, mut ns)
+
+        ns = []
+        let ids: Vec<ecs.Entity> = Vec.with_capacity(10000)
+        for _i in 0..40 {
+            for _k in 0..10000 { ids.push(w.spawn(3)) }
+            let t = std.perf.now_ns()
+            for e in ids { let _ = w.insert(e, 4) }
+            ns.push(std.perf.now_ns() - t)
+            for e in ids { let _ = w.despawn(e) }
+            ids.clear()
+        }
+        report("add a component, 10k", 10000, mut ns)
+        say("check ${w.tables[0].pos.all()[0].p.x}")
+        0
+    }
+}

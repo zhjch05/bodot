@@ -1,0 +1,141 @@
+/// A bounding volume tree over boxes. It is rebuilt whole rather than edited: splitting at the
+/// middle of the widest axis is so cheap that keeping a tree in shape by hand is not worth it.
+namespace rigid
+
+/// `n == 0`: an inner node whose children are `at` and `at + 1`. Otherwise a leaf holding items
+/// `at..at + n`.
+@derive(Copy)
+priv struct Node { priv lo: math.Vec3, priv at: u32, priv hi: math.Vec3, priv n: u32 }
+
+@derive(Copy)
+pub struct Item { pub box: Bounds, pub id: u32 }
+
+pub struct Tree { priv nodes: Vec<Node> = [], pub items: Vec<Item> = [] }
+
+priv const LEAF: u64 = 4
+
+priv fn bound(items: [Item]) -> Bounds {
+    let b = NOWHERE
+    for i in items { b = join(b, i.box) }
+    b
+}
+
+/// Replaces the tree with one over `t.items`, which it reorders.
+pub fn Tree.build(mut t: Tree) {
+    t.nodes.clear()
+    let n = t.items.len()
+    if n == 0 { return }
+    let b = bound(t.items.view_of())
+    t.nodes.push(Node { lo: b.lo, at: 0, hi: b.hi, n: n.to_u32() })
+    let next: u64 = 0
+    // Children go to the end of the list, so walking it once visits every node.
+    while next < t.nodes.len() {
+        let k = next
+        next += 1
+        let nd = t.nodes[k]
+        let count = nd.n.to_u64()
+        if count <= LEAF { continue }
+        let from = nd.at.to_u64()
+        let to = from + count
+        let c = NOWHERE
+        for i in from..to { let m = add(t.items[i].box.lo, t.items[i].box.hi); c = Bounds { lo: low(c.lo, m), hi: high(c.hi, m) } }
+        let w = sub(c.hi, c.lo)
+        let axis: u8 = if w.x >= w.y && w.x >= w.z { 0 } else if w.y >= w.z { 1 } else { 2 }
+        let cut = 0.5 * (if axis == 0 { c.lo.x + c.hi.x } else if axis == 1 { c.lo.y + c.hi.y } else { c.lo.z + c.hi.z })
+        let mid = from
+        let end = to
+        while mid < end {
+            let x = t.items[mid].box
+            let at = if axis == 0 { x.lo.x + x.hi.x } else if axis == 1 { x.lo.y + x.hi.y } else { x.lo.z + x.hi.z }
+            if at < cut { mid += 1 } else {
+                end -= 1
+                let y = t.items[end]
+                t.items[end] = t.items[mid]
+                t.items[mid] = y
+            }
+        }
+        // Everything in one place: any split will do.
+        if mid == from || mid == to { mid = from + count / 2 }
+        let a = bound(t.items[from..mid])
+        let b2 = bound(t.items[mid..to])
+        t.nodes[k].at = t.nodes.len().to_u32()
+        t.nodes[k].n = 0
+        t.nodes.push(Node { lo: a.lo, at: from.to_u32(), hi: a.hi, n: (mid - from).to_u32() })
+        t.nodes.push(Node { lo: b2.lo, at: mid.to_u32(), hi: b2.hi, n: (to - mid).to_u32() })
+    }
+}
+
+/// Recomputes every box after items moved a little. Children always follow their parent.
+pub fn Tree.refit(mut t: Tree) {
+    let k = t.nodes.len()
+    while k > 0 {
+        k -= 1
+        let nd = t.nodes[k]
+        let b = if nd.n > 0 { bound(t.items[nd.at.to_u64()..(nd.at + nd.n).to_u64()]) } else {
+            let p = t.nodes[nd.at.to_u64()]
+            let q = t.nodes[nd.at.to_u64() + 1]
+            Bounds { lo: low(p.lo, q.lo), hi: high(p.hi, q.hi) }
+        }
+        t.nodes[k].lo = b.lo
+        t.nodes[k].hi = b.hi
+    }
+}
+
+/// Calls `f` with the id of every item whose box touches `b`.
+@inline pub fn Tree.each(t: Tree, b: Bounds, f: |u32| -> ()) {
+    if t.nodes.len() == 0 { return }
+    let stack: [u32; 64] = [0; 64]
+    let n: u64 = 1
+    while n > 0 {
+        n -= 1
+        let nd = t.nodes[stack[n].to_u64()]
+        if !touch(Bounds { lo: nd.lo, hi: nd.hi }, b) { continue }
+        if nd.n > 0 {
+            for i in nd.at.to_u64()..(nd.at + nd.n).to_u64() { if touch(t.items[i].box, b) { f(t.items[i].id) } }
+        } else if n + 2 <= 64 {
+            stack[n] = nd.at
+            stack[n + 1] = nd.at + 1
+            n += 2
+        }
+    }
+}
+
+/// Where a swept point enters `b`, or a huge number.
+@inline fn enter(b: Bounds, o: math.Vec3, inv: math.Vec3, most: f32) -> f32 {
+    let t1 = v3((b.lo.x - o.x) * inv.x, (b.lo.y - o.y) * inv.y, (b.lo.z - o.z) * inv.z)
+    let t2 = v3((b.hi.x - o.x) * inv.x, (b.hi.y - o.y) * inv.y, (b.hi.z - o.z) * inv.z)
+    let near = fmax(fmax(fmin(t1.x, t2.x), fmin(t1.y, t2.y)), fmax(fmin(t1.z, t2.z), 0.0))
+    let far = fmin(fmin(fmax(t1.x, t2.x), fmax(t1.y, t2.y)), fmin(fmax(t1.z, t2.z), most))
+    if near <= far { near } else { 1.0e30 }
+}
+
+@inline fn safe_inv(d: math.Vec3) -> math.Vec3 {
+    v3(1.0 / (if std.f32.abs(d.x) < 1.0e-12 { 1.0e-12 } else { d.x }), 1.0 / (if std.f32.abs(d.y) < 1.0e-12 { 1.0e-12 } else { d.y }), 1.0 / (if std.f32.abs(d.z) < 1.0e-12 { 1.0e-12 } else { d.z }))
+}
+
+/// Walks the items a ball of radius `r` moving from `o` along `d` may meet before `most`. `f` takes
+/// an item and the nearest hit so far and returns the new nearest.
+@inline pub fn Tree.sweep(t: Tree, o: math.Vec3, d: math.Vec3, r: f32, most: f32, f: |u32, f32| -> f32) -> f32 {
+    let best = most
+    if t.nodes.len() == 0 { return best }
+    let inv = safe_inv(d)
+    let stack: [u32; 64] = [0; 64]
+    let n: u64 = 1
+    while n > 0 {
+        n -= 1
+        let nd = t.nodes[stack[n].to_u64()]
+        if enter(grow(Bounds { lo: nd.lo, hi: nd.hi }, r), o, inv, best) > best { continue }
+        if nd.n > 0 {
+            for i in nd.at.to_u64()..(nd.at + nd.n).to_u64() { if enter(grow(t.items[i].box, r), o, inv, best) <= best { best = f(t.items[i].id, best) } }
+        } else if n + 2 <= 64 {
+            // The nearer child is looked at first.
+            let p = t.nodes[nd.at.to_u64()]
+            let q = t.nodes[nd.at.to_u64() + 1]
+            let first = enter(grow(Bounds { lo: p.lo, hi: p.hi }, r), o, inv, best) <= enter(grow(Bounds { lo: q.lo, hi: q.hi }, r), o, inv, best)
+            stack[n] = if first { nd.at + 1 } else { nd.at }
+            stack[n + 1] = if first { nd.at } else { nd.at + 1 }
+            n += 2
+        }
+    }
+    best
+}

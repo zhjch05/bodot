@@ -1,0 +1,777 @@
+/// The renderer. The CPU packs visible-or-not instances into shared memory in parallel; the GPU
+/// culls, picks levels of detail and draws.
+namespace render
+
+priv const RING: u64 = 4
+priv const VIEWS: u64 = 4
+/// Draws per view that belong to the built-in shapes.
+priv const BUCKETS: u64 = 18
+priv const MAX_LAMPS: u64 = 256
+priv const MAX_STROKES: u64 = 2048
+priv const BLOOM: u64 = 5
+/// Bytes of one indirect draw record.
+priv const ARG: u64 = 20
+
+priv const R8: u64 = 10
+pub const BGRA_SRGB: u64 = 81
+priv const HDR: u64 = 115
+priv const DEPTH: u64 = 252
+
+/// Timings and counts of the newest finished frame.
+@derive(Copy)
+pub struct Stats {
+    pub gpu_us: u64 = 0,
+    pub pack_us: u64 = 0,
+    pub encode_us: u64 = 0,
+    pub instances: u64 = 0,
+    pub drawn: u64 = 0,
+    pub triangles: u64 = 0,
+    pub lamps: u64 = 0,
+}
+
+/// Buffers one in-flight frame owns.
+@derive(Copy)
+priv struct Slot { sprites: Option<u64> = .None, inst: Obj, visible: Obj, args: Obj, frame: Obj, lamps: Obj, strokes: Obj, out: Obj, cmd: Option<Obj> = .None }
+
+/// Instances `[at, at + len)` as they were when the columns they come from had these stamps.
+@derive(Eq)
+priv struct Held { marks: Vec<u64>, at: u64, len: u64, per: Vec<u32> }
+
+priv fn same(a: Vec<Held>, i: u64, marks: Vec<u64>, at: u64, len: u64) -> bool { i < a.len() && a[i].at == at && a[i].len == len && a[i].marks == marks }
+
+/// Size-dependent targets.
+priv struct Targets { depth: Obj, color: Obj, depth4: Obj, hdr: Obj, ao: Obj, ao2: Obj, mask: Obj, down: Vec<Obj>, up: Vec<Obj> }
+
+@derive(Copy)
+priv struct Pipes {
+    cull: Obj, ssao: Obj, blur: Obj, bdown: Obj, bup: Obj,
+    shadow: Obj, pre: Obj, mesh: Obj, sky: Obj, grid: Obj, mask: Obj, composite: Obj, stroke: Obj, paper: Obj, sprite: Obj,
+    model: Obj, cut: Obj, glass: Obj, holed: Obj,
+}
+
+pub struct Renderer {
+    sheets: Vec<Sheet> = [],
+    sheet_textures: Vec<Obj> = [],
+    fallback: Option<Obj> = .None,
+    pub gpu: str,
+    pub stats: Stats,
+    pub w: u64,
+    pub h: u64,
+    dev: Obj,
+    queue: Obj,
+    pipes: Pipes,
+    ds_less: Obj,
+    ds_greater: Obj,
+    ds_sky: Obj,
+    verts: Obj,
+    index: Obj,
+    ranges: Vec<Range>,
+    shadows: Obj,
+    slots: Vec<Slot>,
+    targets: Option<Targets>,
+    capacity: u64,
+    n: u64,
+    /// Instances packed on the CPU, kept from frame to frame.
+    stage: Vec<Inst>,
+    /// What `stage` holds, and what each slot's buffer does.
+    packed: Vec<Held>,
+    sent: Vec<Vec<Held>>,
+    /// The parts models draw, worked out when `model_marks` last changed.
+    extra: Vec<Piece>,
+    rows: Vec<u64>,
+    row_base: Vec<u64>,
+    model_marks: Vec<u64>,
+    models: Library,
+    /// No frame has been drawn into the current slots yet.
+    fresh: bool,
+    /// Instances of each mesh this frame, shapes first.
+    per: Vec<u32>,
+}
+
+/// Why start-up failed: no Metal device, or a shader error with the compiler's text.
+pub struct GpuError { pub why: str }
+
+priv fn error_text(err: u64) -> str needs { Mtl } {
+    if err == 0 { return "unknown Metal error" }
+    try { std.ffi.CStr.to_str(Mtl.utf8(Mtl.describe(Obj { raw: err })))? } catch { _ => "Metal error" }
+}
+
+priv fn func(lib: Obj, name: str) -> Obj needs { Mtl } fails { GpuError } {
+    let s = ns(name)
+    defer Mtl.release(s)
+    let .Some(f) = Mtl.function(lib, s) else { fail GpuError { why: "shader function '$name' is missing" } }
+    f
+}
+
+priv fn compute_pipe(dev: Obj, lib: Obj, name: str) -> Obj needs { Mtl } fails { GpuError } {
+    let err: u64 = 0
+    let .Some(p) = Mtl.compute_state(dev, func(lib, name)?, mut err) else { fail GpuError { why: "$name: ${error_text(err)}" } }
+    p
+}
+
+/// Fixed-function state of a render pipeline. Format 0 means no attachment.
+@derive(Copy)
+priv struct PipeDesc { color: u64 = 0, depth: u64 = 0, samples: u64 = 1, blend: bool = false }
+
+priv fn render_pipe(dev: Obj, lib: Obj, vs: str, fs: str, d: PipeDesc) -> Obj needs { Mtl } fails { GpuError } {
+    let p = Mtl.new(Mtl.pipe_class())
+    defer Mtl.release(p)
+    Mtl.set_vs(p, func(lib, vs)?)
+    if fs != "" { Mtl.set_fs(p, .Some(func(lib, fs)?)) }
+    Mtl.set_samples(p, d.samples)
+    if d.depth != 0 { Mtl.set_depth_format(p, d.depth) }
+    if d.color != 0 {
+        let a = Mtl.at(Mtl.colors(p), 0)
+        Mtl.set_format(a, d.color)
+        if d.blend {
+            Mtl.set_blend(a, true)
+            Mtl.set_blend_src(a, 4)
+            Mtl.set_blend_dst(a, 5)
+            // The target stays opaque: whoever composites it reads alpha as coverage.
+            Mtl.set_blend_src_a(a, 0)
+            Mtl.set_blend_dst_a(a, 1)
+        }
+    }
+    let err: u64 = 0
+    let .Some(s) = Mtl.render_state(dev, p, mut err) else { fail GpuError { why: "$vs/$fs: ${error_text(err)}" } }
+    s
+}
+
+priv fn depth_state(dev: Obj, compare: u64, write: bool) -> Obj needs { Mtl } {
+    let d = Mtl.new(Mtl.depth_class())
+    defer Mtl.release(d)
+    Mtl.set_compare(d, compare)
+    Mtl.set_depth_write(d, write)
+    Mtl.depth_state(dev, d)
+}
+
+@derive(Copy)
+priv struct TexDesc { format: u64, w: u64, h: u64, usage: u64 = 5, storage: u64 = 2, samples: u64 = 1, layers: u64 = 1 }
+
+priv fn texture(dev: Obj, t: TexDesc) -> Obj needs { Mtl } {
+    let d = Mtl.tex_desc(Mtl.tex_class(), t.format, std.num.max(t.w, 1), std.num.max(t.h, 1), false)
+    if t.samples > 1 { Mtl.set_tex_type(d, 4); Mtl.set_tex_samples(d, t.samples) }
+    if t.layers > 1 { Mtl.set_tex_type(d, 3); Mtl.set_array(d, t.layers) }
+    Mtl.set_usage(d, t.usage)
+    Mtl.set_storage(d, t.storage)
+    Mtl.texture(dev, d)
+}
+
+priv fn poke<T: Copy>(b: Obj, at: u64, move v: T) needs { Mtl, std.Unsafe } {
+    std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<T>(Mtl.contents(b).raw() + at), move v)
+}
+
+priv fn peek_u32(b: Obj, at: u64) -> u32 needs { Mtl, std.Unsafe } {
+    std.ffi.MutPtr.read(std.ffi.MutPtr.from_raw<u32>(Mtl.contents(b).raw() + at))
+}
+
+pub fn Renderer.new() -> Renderer needs { Mtl, std.Unsafe } fails { GpuError } {
+    let .Some(dev) = Mtl.device() else { fail GpuError { why: "no Metal device" } }
+    let pool = Mtl.pool_push()
+    defer if pool is .Some(p) { Mtl.pool_pop(p) }
+    let src = ns(library())
+    defer Mtl.release(src)
+    let err: u64 = 0
+    let .Some(lib) = Mtl.library(dev, src, .None, mut err) else { fail GpuError { why: error_text(err) } }
+    let scene = PipeDesc { color: HDR, depth: DEPTH, samples: 4 }
+    let pipes = Pipes {
+        cull: compute_pipe(dev, lib, "cull")?,
+        ssao: compute_pipe(dev, lib, "ssao")?,
+        blur: compute_pipe(dev, lib, "ssao_blur")?,
+        bdown: compute_pipe(dev, lib, "bloom_down")?,
+        bup: compute_pipe(dev, lib, "bloom_up")?,
+        shadow: render_pipe(dev, lib, "depth_vs", "", PipeDesc { depth: DEPTH })?,
+        pre: render_pipe(dev, lib, "depth_vs", "", PipeDesc { depth: DEPTH })?,
+        mesh: render_pipe(dev, lib, "mesh_vs", "mesh_fs", scene)?,
+        sky: render_pipe(dev, lib, "sky_vs", "sky_fs", scene)?,
+        grid: render_pipe(dev, lib, "sky_vs", "grid_fs", PipeDesc { blend: true, ..scene })?,
+        mask: render_pipe(dev, lib, "mask_vs", "mask_fs", PipeDesc { color: R8 })?,
+        composite: render_pipe(dev, lib, "full_vs", "composite_fs", PipeDesc { color: BGRA_SRGB })?,
+        model: render_pipe(dev, lib, "model_vs", "model_fs", scene)?,
+        cut: render_pipe(dev, lib, "model_vs", "cut_fs", scene)?,
+        glass: render_pipe(dev, lib, "model_vs", "model_fs", PipeDesc { blend: true, ..scene })?,
+        holed: render_pipe(dev, lib, "holed_vs", "holed_fs", PipeDesc { depth: DEPTH })?,
+        paper: render_pipe(dev, lib, "full_vs", "paper_fs", PipeDesc { color: BGRA_SRGB })?,
+        sprite: render_pipe(dev, lib, "sprite_vs", "sprite_fs", PipeDesc { color: BGRA_SRGB, blend: true })?,
+        stroke: render_pipe(dev, lib, "stroke_vs", "stroke_fs", PipeDesc { color: BGRA_SRGB, blend: true })?,
+    }
+    let g = build()
+    let verts = Mtl.buffer(dev, g.verts.len() * 4, 0)
+    for i in 0..g.verts.len() { poke(verts, i * 4, g.verts[i]) }
+    let index = Mtl.buffer(dev, g.index.len() * 4, 0)
+    for i in 0..g.index.len() { poke(index, i * 4, g.index[i]) }
+    let gpu = try { std.ffi.CStr.to_str(Mtl.utf8(Mtl.name(dev)))? } catch { _ => "GPU" }
+    Renderer {
+        gpu, stats: Stats {}, w: 0, h: 0, dev, queue: Mtl.queue(dev), pipes,
+        ds_less: depth_state(dev, 1, true), ds_greater: depth_state(dev, 4, true), ds_sky: depth_state(dev, 6, false),
+        verts, index, ranges: g.ranges,
+        shadows: texture(dev, TexDesc { format: DEPTH, w: 2048, h: 2048, layers: 3 }),
+        slots: [], targets: .None, capacity: 0, n: 0, stage: [], packed: [], sent: [], extra: [], rows: [], row_base: [], model_marks: [], models: Library.new(), fresh: true, per: [],
+    }
+}
+
+priv fn drop_slot(s: Slot) needs { Mtl } {
+    for o in [s.inst, s.visible, s.args, s.frame, s.lamps, s.strokes, s.out] { Mtl.release(o) }
+}
+
+priv fn drain(mut r: Renderer) needs { Mtl } {
+    for i in 0..r.slots.len() {
+        if r.slots[i].cmd is .Some(c) { Mtl.wait(c); Mtl.release(c); r.slots[i].cmd = .None }
+    }
+}
+
+/// Grows per-frame buffers to `need` instances and rebuilds targets for a new size.
+priv fn prepare(mut r: Renderer, w: u64, h: u64, need: u64) needs { Mtl } {
+    let grow = need > r.capacity || r.slots.len() == 0
+    let resize = w != r.w || h != r.h
+    if !grow && !resize { return }
+    drain(mut r)
+    let dev = r.dev
+    let meshes = SHAPE_COUNT + r.models.parts.len()
+    if need > r.capacity || r.capacity == 0 { r.capacity = std.num.max(need + need / 2, 4096) }
+    r.w = w
+    r.h = h
+    for s in r.slots { drop_slot(s) }
+    r.slots.clear()
+    r.sent.clear()
+    r.fresh = true
+    for _i in 0..RING {
+        r.slots.push(Slot {
+            inst: Mtl.buffer(dev, r.capacity * 64, 0),
+            // Each instance can appear once per view, in any one of its shape's levels.
+            visible: Mtl.buffer(dev, r.capacity * 4 * VIEWS * LODS, 32),
+            args: Mtl.buffer(dev, VIEWS * meshes * LODS * ARG, 0),
+            frame: Mtl.buffer(dev, std.mem.size_of<Frame>(), 0),
+            lamps: Mtl.buffer(dev, MAX_LAMPS * 32, 0),
+            strokes: Mtl.buffer(dev, MAX_STROKES * 48, 0),
+            // Shared storage lets the headless path read pixels back.
+            out: texture(dev, TexDesc { format: BGRA_SRGB, w, h, storage: 0 }),
+        })
+    }
+    if !resize { return }
+    if r.targets is .Some(t) {
+        for o in [t.depth, t.color, t.depth4, t.hdr, t.ao, t.ao2, t.mask] { Mtl.release(o) }
+        for o in t.down { Mtl.release(o) }
+        for o in t.up { Mtl.release(o) }
+    }
+    let half = TexDesc { format: R8, w: w / 2, h: h / 2, usage: 3 }
+    let down: Vec<Obj> = []
+    let up: Vec<Obj> = []
+    for i in 0..BLOOM {
+        let d = TexDesc { format: HDR, w: w >> (i + 1), h: h >> (i + 1), usage: 3 }
+        down.push(texture(dev, d))
+        if i + 1 < BLOOM { up.push(texture(dev, d)) }
+    }
+    r.targets = .Some(Targets {
+        depth: texture(dev, TexDesc { format: DEPTH, w, h }),
+        // Multisampled targets live only in tile memory.
+        color: texture(dev, TexDesc { format: HDR, w, h, usage: 4, storage: 3, samples: 4 }),
+        depth4: texture(dev, TexDesc { format: DEPTH, w, h, usage: 4, storage: 3, samples: 4 }),
+        hdr: texture(dev, TexDesc { format: HDR, w, h }),
+        ao: texture(dev, half), ao2: texture(dev, half),
+        mask: texture(dev, TexDesc { format: R8, w, h }),
+        down, up,
+    })
+}
+
+/// Rows of one table inside the packed array: `[at, at + len)`.
+@derive(Copy)
+priv struct Run { table: u64, at: u64, len: u64 }
+
+priv const CHUNK: u64 = 4096
+
+@inline priv fn unit8(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Packs instances `[at, at + out.len())`, walking the tables that cover that span.
+priv fn pack(w: ecs.World<engine.Table>, only: Vec<ecs.Entity>, runs: [Run], at: u64, mut out: [Inst]) {
+    for run in runs {
+        let lo = std.num.max(run.at, at)
+        let hi = std.num.min(run.at + run.len, at + out.len())
+        if lo >= hi { continue }
+        let t = w.tables[run.table]
+        let parented = t.global.len() > 0
+        for i in lo..hi {
+            let r = i - run.at
+            if !engine.visible(t,r,only) {
+                out[i-at] = Inst { pos: std.simd.f32x4.splat(-1.0), ..BLANK }
+                continue
+            }
+            let x = if parented { let g = t.global.all()[r]; engine.Transform { position: g.position, rotation: g.rotation, scale: g.scale } } else { t.transform.all()[r] }
+            let m = t.material.all()[r]
+            let shape = std.num.min(t.mesh.all()[r].shape, 5)
+            let big = std.f32.max(std.f32.abs(x.scale.x), std.f32.max(std.f32.abs(x.scale.y), std.f32.abs(x.scale.z)))
+            out[i - at] = Inst {
+                pos: v4(x.position, big * RADIUS[shape.to_u64()]),
+                rot: std.simd.f32x4.from_array([x.rotation.x, x.rotation.y, x.rotation.z, x.rotation.w]),
+                scale: v4(x.scale, m.emissive),
+                mat: std.simd.u32x4.from_array([m.color.x.to_bits(), m.color.y.to_bits(), m.color.z.to_bits(), unit8(m.metallic) | unit8(m.roughness) << 8 | shape << 16]),
+            }
+        }
+    }
+}
+
+priv const BLANK: Inst = Inst { pos: std.simd.f32x4.splat(0.0), rot: std.simd.f32x4.splat(0.0), scale: std.simd.f32x4.splat(0.0), mat: std.simd.u32x4.splat(0) }
+
+/// Everything besides the world that shapes a frame.
+pub struct Scene { pub only: Vec<ecs.Entity> = [], pub view: View, pub time: f32, pub selected: Vec<ecs.Entity>, pub strokes: Vec<Stroke> }
+
+/// Encodes and submits a frame, returning the texture of the newest *finished* one. The GPU stays a
+/// frame behind, so the two never wait on each other in steady state.
+pub fn Renderer.render(mut r: Renderer, w: ecs.World<engine.Table>, s: Scene, width: u64, height: u64) -> Obj needs { Mtl, std.Unsafe, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    if s.view.height > 0.0 { return draw_sprites(mut r, w, s, width, height, t0) }
+    let held: Vec<Held> = []
+    let runs: Vec<Run> = []
+    let starts: Vec<u64> = []
+    let shapes: u64 = 0
+    r.per.clear()
+    for _i in 0..SHAPE_COUNT + r.models.parts.len() { r.per.push(0) }
+    for i in 0..w.tables.len() {
+        starts.push(shapes)
+        let t = w.tables[i]
+        if !ecs.matches(t, engine.DRAWN, engine.HIDDEN | engine.MODEL) { continue }
+        let n = t.head.ids.len()
+        let marks: Vec<u64> = [t.head.ids.stamp(), t.transform.stamp(), t.global.stamp(), t.mesh.stamp(), t.material.stamp()]
+        filter_marks(mut marks,s.only)
+        let k = held.len()
+        let per: Vec<u32> = []
+        if same(r.packed, k, marks, shapes, n) { per = r.packed[k].per.clone() } else {
+            for _i in 0..SHAPE_COUNT { per.push(0) }
+            for m in t.mesh.all() { per[std.num.min(m.shape, 5).to_u64()] += 1 }
+            runs.push(Run { table: i, at: shapes, len: n })
+        }
+        for q in 0..SHAPE_COUNT { r.per[q] += per[q] }
+        held.push(Held { marks, at: shapes, len: n, per })
+        shapes += n
+    }
+    // Models follow the shapes, one instance for each part.
+    let marks = model_marks(w, r.models)
+    filter_marks(mut marks,s.only)
+    if marks != r.model_marks {
+        r.rows.clear()
+        r.row_base.clear()
+        let found = pieces(w, r.models, s.only, mut r.rows, mut r.row_base)
+        r.extra = found
+        r.model_marks = marks.clone()
+    }
+    for p in r.extra { r.per[if p.mesh == MARKER { 0 } else { p.mesh.to_u64() }] += 1 }
+    let total = shapes + r.extra.len()
+    prepare(mut r, std.num.max(width, 16), std.num.max(height, 16), total)
+    let k = r.n % RING
+    r.n += 1
+    if r.slots[k].cmd is .Some(c) { finish(mut r, k, c) }
+    let slot = r.slots[k]
+    if r.stage.len() > total { r.stage.truncate(total) }
+    while r.stage.len() < total { r.stage.push(BLANK) }
+    if runs.len() > 0 {
+        let spans = runs.view_of()
+        std.tasks.par_for_chunks_mut(mut r.stage[0..shapes], CHUNK, { c, mut out => pack(w, s.only, spans, c * CHUNK, mut out) })
+    }
+    if r.extra.len() > 0 {
+        if !same(r.packed, held.len(), marks, shapes, r.extra.len()) {
+            let list = r.extra.view_of()
+            let lib = r.models
+            std.tasks.par_for_chunks_mut(mut r.stage[shapes..total], CHUNK, { c, mut out => pack_pieces(w, lib, list, c * CHUNK, mut out) })
+        }
+        held.push(Held { marks, at: shapes, len: r.extra.len(), per: [] })
+    }
+    // Each slot's buffer lags behind by its own number of frames, so each has its own list.
+    while r.sent.len() < RING { r.sent.push([]) }
+    for i in 0..held.len() {
+        let h = held[i]
+        if same(r.sent[k], i, h.marks, h.at, h.len) { continue }
+        let to = std.ffi.MutPtr.from_raw<u8>(Mtl.contents(slot.inst).raw() + h.at * 64)
+        Mtl.copy(to, r.stage[h.at..h.at + h.len], std.ffi.CSize.from_u64(h.len * 64))
+    }
+    r.sent[k] = held.clone()
+    r.packed = held
+    let t1 = std.perf.now_ns()
+
+    write_args(r, slot)
+    let chosen: Vec<(u32, u64)> = []
+    for e in s.selected {
+        if chosen.len() >= 256 { break }
+        if w.find(e) is .Some(l) {
+            let t = l.table.to_u64()
+            if !engine.visible(w.tables[t],l.row.to_u64(),s.only) { continue }
+            if ecs.matches(w.tables[t], engine.MODEL | engine.TRANSFORM, engine.HIDDEN) {
+                let k = r.row_base[t] + l.row.to_u64()
+                for q in r.rows[k]..r.rows[k + 1] { chosen.push(((shapes + q).to_u32(), if r.extra[q].mesh == MARKER { 0 } else { r.extra[q].mesh.to_u64() })) }
+            } else if ecs.matches(w.tables[t], engine.DRAWN, engine.HIDDEN) {
+                chosen.push(((starts[t] + l.row.to_u64()).to_u32(), std.num.min(w.tables[t].mesh.all()[l.row.to_u64()].shape, 5).to_u64()))
+            }
+        }
+    }
+    let lamps = write_lamps(w, slot)
+    let strokes = std.num.min(s.strokes.len(), MAX_STROKES)
+    for i in 0..strokes { poke(slot.strokes, i * 48, s.strokes[i]) }
+    let aspect = r.w.to_f32() / r.h.to_f32()
+    poke(slot.frame, 0, frame_of(w, s, aspect, r.w.to_f32(), r.h.to_f32(), total, lamps, chosen.len(), r.per.len() * LODS))
+
+    let pool = Mtl.pool_push()
+    encode(mut r, k, total, chosen, strokes)
+    if pool is .Some(p) { Mtl.pool_pop(p) }
+    let t2 = std.perf.now_ns()
+    r.stats.pack_us = (t1 - t0) / 1000
+    r.stats.encode_us = (t2 - t1) / 1000
+    r.stats.instances = total
+    r.stats.lamps = lamps
+    // The previous frame is what gets shown; make sure it has landed.
+    let prev = (k + RING - 1) % RING
+    if r.slots[prev].cmd is .Some(c) { finish(mut r, prev, c) }
+    if !r.fresh { return r.slots[prev].out }
+    // The first frame, or the first after a rebuild, has no previous one to show.
+    r.fresh = false
+    finish_all(mut r)
+    r.slots[k].out
+}
+
+/// Waits for every submitted frame, so the newest one can be shown or read.
+pub fn Renderer.latest(mut r: Renderer) -> Obj needs { Mtl, std.Unsafe } {
+    finish_all(mut r)
+    r.slots[(r.n + RING - 1) % RING].out
+}
+
+priv fn finish_all(mut r: Renderer) needs { Mtl, std.Unsafe } {
+    for i in 0..r.slots.len() { if r.slots[i].cmd is .Some(c) { finish(mut r, i, c) } }
+}
+
+/// Retires a finished command buffer and reads its timings and visibility counts.
+priv fn finish(mut r: Renderer, k: u64, c: Obj) needs { Mtl, std.Unsafe } {
+    Mtl.wait(c)
+    r.stats.gpu_us = ((Mtl.gpu_end(c) - Mtl.gpu_start(c)) * 1000000.0).to_u64()
+    Mtl.release(c)
+    r.slots[k].cmd = .None
+    if r.slots[k].sprites is .Some(n) {
+        r.stats.drawn = n
+        r.stats.triangles = 2 * n
+        r.slots[k].sprites = .None
+        return
+    }
+    let drawn: u64 = 0
+    let tris: u64 = 0
+    for b in 0..BUCKETS + r.models.parts.len() {
+        let model = b >= BUCKETS
+        let n = peek_u32(r.slots[k].args, (if model { BUCKETS + (b - BUCKETS) * LODS } else { b }) * ARG + 4).to_u64()
+        drawn += n
+        tris += n * ((if model { r.models.parts[b - BUCKETS].count } else { r.ranges[b].count }) / 3).to_u64()
+    }
+    r.stats.drawn = drawn
+    r.stats.triangles = tris
+}
+
+/// Resets the indirect draws. Each bucket gets room for every instance of its mesh.
+priv fn write_args(r: Renderer, s: Slot) needs { Mtl, std.Unsafe } {
+    let base: u32 = 0
+    let buckets = r.per.len() * LODS
+    for v in 0..VIEWS { for b in 0..buckets {
+        let g = if b < BUCKETS { r.ranges[b] } else { let p = r.models.parts[b / LODS - SHAPE_COUNT]; Range { start: p.start, count: p.count, base: p.base } }
+        let at = (v * buckets + b) * ARG
+        poke(s.args, at, g.count)
+        poke(s.args, at + 4, 0u32)
+        poke(s.args, at + 8, g.start)
+        poke(s.args, at + 12, g.base)
+        poke(s.args, at + 16, base)
+        base += r.per[b / LODS]
+    } }
+}
+
+priv fn write_lamps(w: ecs.World<engine.Table>, s: Slot) -> u64 needs { Mtl, std.Unsafe } {
+    let n: u64 = 0
+    for t in w.tables {
+        if !ecs.matches(t, engine.LIGHT | engine.TRANSFORM, engine.HIDDEN) { continue }
+        for i in 0..t.light.len() {
+            if n == MAX_LAMPS { return n }
+            if t.global.len() > 0 && t.global.all()[i].concealed { continue }
+            let l = t.light.all()[i]
+            let p = if t.global.len() > 0 { t.global.all()[i].position } else { t.transform.all()[i].position }
+            poke(s.lamps, n * 32, Lamp { pos: v4(p, l.range), color: v4(math.Vec3.scale(l.color, l.intensity), 0.0) })
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn frame_of(w: ecs.World<engine.Table>, s: Scene, aspect: f32, pw: f32, ph: f32, n: u64, lamps: u64, picked: u64, buckets: u64) -> Frame {
+    let sun = engine.Sun { intensity: 0.0 }
+    let sun_dir = math.Vec3.Y
+    let env = engine.Environment {}
+    for t in w.tables {
+        if ecs.matches(t, engine.SUN | engine.TRANSFORM, 0) {
+            sun = t.sun.all()[0]
+            sun_dir = math.Quat.mul_vec3(t.transform.all()[0].rotation, math.Vec3.Z)
+        }
+        if ecs.matches(t, engine.ENV, 0) { env = t.env.all()[0] }
+    }
+    let v = s.view
+    let look = math.Mat4.look_to_rh(v.eye, v.fwd(), v.up())
+    let vp = math.Mat4.mul(math.Mat4.perspective_infinite_reverse_rh(v.fov * 0.017453292, aspect, NEAR), look)
+    let zero = std.simd.f32x4.splat(0.0)
+    let shadow = [zero; 12]
+    let all = [zero; 24]
+    let texels: [f32; 3] = [0.0; 3]
+    let cam = planes(vp)
+    for i in 0..6 { all[i] = cam[i] }
+    let cuts: [f32; 4] = [NEAR, 14.0, 45.0, 150.0]
+    for c in 0..3 {
+        let cs = cascade(v, aspect, cuts[c], cuts[c + 1], sun_dir)
+        let m = cols(cs.m)
+        let ps = planes(cs.m)
+        for i in 0..4 { shadow[c * 4 + i] = m[i] }
+        for i in 0..6 { all[(c + 1) * 6 + i] = ps[i] }
+        texels[c] = cs.texel
+    }
+    let t = std.f32.tan(v.fov * 0.008726646)
+    Frame {
+        view_proj: cols(vp), shadow, planes: all,
+        splits: std.simd.f32x4.from_array([texels[0], texels[1], texels[2], 0.0]),
+        eye: v4(v.eye, NEAR), right: v4(v.right(), t * aspect), up: v4(v.up(), t), fwd: v4(v.fwd(), 0.0),
+        sun: v4(sun_dir, sun.intensity), sun_color: v4(sun.color, 0.0),
+        zenith: v4(env.zenith, env.ambient), horizon: v4(env.horizon, env.exposure), ground: v4(env.ground, env.fog),
+        post: std.simd.f32x4.from_array([env.bloom, env.stars, v.grid, s.time]),
+        size: std.simd.f32x4.from_array([pw, ph, 1.0 / pw, 1.0 / ph]),
+        counts: std.simd.u32x4.from_array([n.to_u32(), lamps.to_u32(), picked.to_u32(), buckets.to_u32()]),
+    }
+}
+
+priv fn groups(e: Obj, p: Obj, w: u64, h: u64) needs { Mtl } {
+    Mtl.use_compute(e, p)
+    Mtl.dispatch(e, Size3 { w: std.num.max(w, 1), h: std.num.max(h, 1), d: 1 }, Size3 { w: 8, h: 8, d: 1 })
+}
+
+/// Draws one view's buckets indirectly.
+priv fn draw_view(r: Renderer, e: Obj, s: Slot, view: u64) needs { Mtl } {
+    Mtl.winding(e, 1)
+    Mtl.cull(e, 2)
+    Mtl.vs_buffer(e, s.frame, 0, 0)
+    Mtl.vs_buffer(e, s.inst, 0, 1)
+    Mtl.vs_buffer(e, s.visible, 0, 3)
+    Mtl.vs_buffer(e, r.verts, 0, 4)
+    for b in 0..BUCKETS { Mtl.draw_indirect(e, 3, 1, r.index, 0, s.args, (view * r.per.len() * LODS + b) * ARG) }
+}
+
+priv fn color_pass(target: Obj, load: u64) -> Obj needs { Mtl } {
+    let p = Mtl.pass(Mtl.pass_class())
+    let a = Mtl.at(Mtl.colors(p), 0)
+    Mtl.set_target(a, target)
+    Mtl.set_load(a, load)
+    Mtl.set_store(a, 1)
+    p
+}
+
+priv fn encode(mut r: Renderer, k: u64, total: u64, chosen: Vec<(u32, u64)>, strokes: u64) needs { Mtl } {
+    let .Some(t) = r.targets else { return }
+    let s = r.slots[k]
+    let c = Mtl.retain(Mtl.commands(r.queue))
+
+    let e = Mtl.compute(c)
+    Mtl.use_compute(e, r.pipes.cull)
+    Mtl.cs_buffer(e, s.frame, 0, 0)
+    Mtl.cs_buffer(e, s.inst, 0, 1)
+    Mtl.cs_buffer(e, s.args, 0, 2)
+    Mtl.cs_buffer(e, s.visible, 0, 3)
+    Mtl.dispatch(e, Size3 { w: std.num.max(total, 1), h: 1, d: 1 }, Size3 { w: 64, h: 1, d: 1 })
+    Mtl.end(e)
+
+    for i in 0..3 {
+        let p = Mtl.pass(Mtl.pass_class())
+        let d = Mtl.depth(p)
+        Mtl.set_target(d, r.shadows)
+        Mtl.set_slice(d, i)
+        Mtl.set_load(d, 2)
+        Mtl.set_store(d, 1)
+        Mtl.set_clear_depth(d, 1.0)
+        let e = Mtl.render(c, p)
+        Mtl.use_render(e, r.pipes.shadow)
+        Mtl.use_depth(e, r.ds_less)
+        Mtl.depth_clip(e, 1)
+        Mtl.depth_bias(e, 1.0, 1.6, 0.01)
+        Mtl.vs_bytes(e, [i.to_u32()], 4, 5)
+        draw_view(r, e, s, i + 1)
+        draw_models(r, e, s, i + 1, .Opaque, false)
+        if any_model(r, .Cut) { Mtl.use_render(e, r.pipes.holed); draw_models(r, e, s, i + 1, .Cut, false) }
+        Mtl.end(e)
+    }
+
+    let p = Mtl.pass(Mtl.pass_class())
+    let d = Mtl.depth(p)
+    Mtl.set_target(d, t.depth)
+    Mtl.set_load(d, 2)
+    Mtl.set_store(d, 1)
+    Mtl.set_clear_depth(d, 0.0)
+    let e = Mtl.render(c, p)
+    Mtl.use_render(e, r.pipes.pre)
+    Mtl.use_depth(e, r.ds_greater)
+    Mtl.vs_bytes(e, [9], 4, 5)
+    draw_view(r, e, s, 0)
+    draw_models(r, e, s, 0, .Opaque, false)
+    if any_model(r, .Cut) { Mtl.use_render(e, r.pipes.holed); draw_models(r, e, s, 0, .Cut, false) }
+    Mtl.end(e)
+
+    let e = Mtl.compute(c)
+    Mtl.cs_buffer(e, s.frame, 0, 0)
+    Mtl.cs_texture(e, t.depth, 0)
+    Mtl.cs_texture(e, t.ao, 1)
+    groups(e, r.pipes.ssao, r.w / 2, r.h / 2)
+    Mtl.cs_texture(e, t.ao2, 1)
+    Mtl.cs_texture(e, t.ao, 2)
+    groups(e, r.pipes.blur, r.w / 2, r.h / 2)
+    Mtl.end(e)
+
+    let p = color_pass(t.color, 0)
+    let a = Mtl.at(Mtl.colors(p), 0)
+    Mtl.set_resolve(a, t.hdr)
+    Mtl.set_store(a, 2)
+    let d = Mtl.depth(p)
+    Mtl.set_target(d, t.depth4)
+    Mtl.set_load(d, 2)
+    Mtl.set_store(d, 0)
+    Mtl.set_clear_depth(d, 0.0)
+    let e = Mtl.render(c, p)
+    Mtl.fs_buffer(e, s.frame, 0, 0)
+    Mtl.fs_buffer(e, s.lamps, 0, 6)
+    Mtl.fs_texture(e, r.shadows, 0)
+    Mtl.fs_texture(e, t.ao2, 1)
+    Mtl.use_render(e, r.pipes.mesh)
+    Mtl.use_depth(e, r.ds_greater)
+    draw_view(r, e, s, 0)
+    if any_model(r, .Opaque) { Mtl.use_render(e, r.pipes.model); draw_models(r, e, s, 0, .Opaque, true) }
+    if any_model(r, .Cut) { Mtl.use_render(e, r.pipes.cut); draw_models(r, e, s, 0, .Cut, true) }
+    Mtl.cull(e, 0)
+    Mtl.use_render(e, r.pipes.sky)
+    Mtl.use_depth(e, r.ds_sky)
+    Mtl.draw(e, 3, 0, 3, 1)
+    Mtl.use_render(e, r.pipes.grid)
+    Mtl.draw(e, 3, 0, 3, 1)
+    // Glass goes last, over everything solid, and leaves depth alone.
+    if any_model(r, .Glass) { Mtl.use_render(e, r.pipes.glass); draw_models(r, e, s, 0, .Glass, true) }
+    Mtl.end(e)
+
+    let e = Mtl.compute(c)
+    for i in 0..BLOOM {
+        Mtl.cs_texture(e, if i == 0 { t.hdr } else { t.down[i - 1] }, 0)
+        Mtl.cs_texture(e, t.down[i], 1)
+        Mtl.cs_bytes(e, [if i == 0 { 1 } else { 0 }], 4, 0)
+        groups(e, r.pipes.bdown, r.w >> (i + 1), r.h >> (i + 1))
+    }
+    for j in 0..BLOOM - 1 {
+        let i = BLOOM - 2 - j
+        Mtl.cs_texture(e, if j == 0 { t.down[BLOOM - 1] } else { t.up[i + 1] }, 0)
+        Mtl.cs_texture(e, t.up[i], 1)
+        Mtl.cs_texture(e, t.down[i], 2)
+        groups(e, r.pipes.bup, r.w >> (i + 1), r.h >> (i + 1))
+    }
+    Mtl.end(e)
+
+    if chosen.len() > 0 {
+        let e = Mtl.render(c, color_pass(t.mask, 2))
+        Mtl.use_render(e, r.pipes.mask)
+        Mtl.vs_buffer(e, s.frame, 0, 0)
+        Mtl.vs_buffer(e, s.inst, 0, 1)
+        Mtl.vs_buffer(e, r.verts, 0, 4)
+        for (ix, shape) in chosen {
+            Mtl.vs_bytes(e, [ix], 4, 5)
+            if shape < SHAPE_COUNT {
+                let g = r.ranges[shape * LODS]
+                Mtl.vs_buffer(e, r.verts, 0, 4)
+                Mtl.draw_indexed(e, 3, g.count.to_u64(), 1, r.index, g.start.to_u64() * 4, 1, g.base.to_i64(), 0)
+            } else {
+                let p = r.models.parts[shape - SHAPE_COUNT]
+                let l = r.models.loaded[r.models.owner[shape - SHAPE_COUNT]]
+                Mtl.vs_buffer(e, l.verts, 0, 4)
+                Mtl.draw_indexed(e, 3, p.count.to_u64(), 1, l.index, p.start.to_u64() * 4, 1, p.base.to_i64(), 0)
+            }
+        }
+        Mtl.end(e)
+    }
+
+    let e = Mtl.render(c, color_pass(s.out, 0))
+    Mtl.use_render(e, r.pipes.composite)
+    Mtl.vs_buffer(e, s.frame, 0, 0)
+    Mtl.fs_buffer(e, s.frame, 0, 0)
+    Mtl.fs_texture(e, t.hdr, 0)
+    Mtl.fs_texture(e, t.up[0], 1)
+    Mtl.fs_texture(e, t.mask, 2)
+    Mtl.draw(e, 3, 0, 3, 1)
+    if strokes > 0 {
+        Mtl.use_render(e, r.pipes.stroke)
+        Mtl.vs_buffer(e, s.strokes, 0, 1)
+        Mtl.draw(e, 4, 0, 4, strokes)
+    }
+    Mtl.end(e)
+    Mtl.commit(c)
+    r.slots[k].cmd = .Some(c)
+}
+
+/// The newest frame as tightly packed RGBA rows.
+pub fn Renderer.pixels(mut r: Renderer) -> Vec<u8> needs { Mtl, std.Unsafe } {
+    let t = r.latest()
+    let out: Vec<u8> = []
+    out.resize_u8(r.w * r.h * 4, 0)
+    Mtl.read_pixels(t, mut out.view_of_mut(), r.w * 4, Region { x: 0, y: 0, z: 0, w: r.w, h: r.h, d: 1 }, 0)
+    for i in 0..r.w * r.h {
+        let b = out[i * 4]
+        out[i * 4] = out[i * 4 + 2]
+        out[i * 4 + 2] = b
+        out[i * 4 + 3] = 255
+    }
+    out
+}
+
+/// One ordered instanced draw, bypassing geometry, lighting and postprocessing.
+priv fn draw_sprites(mut r: Renderer, w: ecs.World<engine.Table>, s: Scene, width: u64, height: u64, start: u64) -> Obj needs { Mtl, std.Unsafe } {
+    let batches: Vec<Batch> = []
+    let list = pack_sprites(w, s, std.num.max(width, 16).to_f32() / std.num.max(height, 16).to_f32(), r.sheets, mut batches)
+    prepare(mut r, std.num.max(width, 16), std.num.max(height, 16), list.len())
+    let k = r.n % RING
+    r.n += 1
+    if r.slots[k].cmd is .Some(old) { finish(mut r, k, old) }
+    if k < r.sent.len() { r.sent[k].clear() }
+    let slot = r.slots[k]
+    if list.len() > 0 { Mtl.copy(Mtl.contents(slot.inst), list.view_of(), std.ffi.CSize.from_u64(list.len() * 64)) }
+    let strokes = std.num.min(s.strokes.len(), MAX_STROKES)
+    for i in 0..strokes { poke(slot.strokes, i * 48, s.strokes[i]) }
+    let packed = std.perf.now_ns()
+    let pool = Mtl.pool_push()
+    let c = Mtl.retain(Mtl.commands(r.queue))
+    let e = Mtl.render(c, color_pass(slot.out, 0))
+    Mtl.use_render(e, r.pipes.paper)
+    Mtl.draw(e, 3, 0, 3, 1)
+    if list.len() > 0 {
+        Mtl.use_render(e, r.pipes.sprite)
+        if r.fallback is .None { r.fallback = .Some(sheet_texture(r.dev, 1, 1, [255u8, 0, 255, 255])) }
+        if r.fallback is .Some(missing) {
+            for b in batches {
+                Mtl.vs_buffer(e, slot.inst, b.start * 64, 1)
+                Mtl.fs_texture(e, if b.sheet == 0 { missing } else { r.sheet_textures[b.sheet - 1] }, 0)
+                Mtl.draw(e, 4, 0, 4, b.count)
+            }
+        }
+    }
+    if strokes > 0 {
+        Mtl.use_render(e, r.pipes.stroke)
+        Mtl.vs_buffer(e, slot.strokes, 0, 1)
+        Mtl.draw(e, 4, 0, 4, strokes)
+    }
+    Mtl.end(e)
+    Mtl.commit(c)
+    r.slots[k].cmd = .Some(c)
+    r.slots[k].sprites = .Some(list.len())
+    if pool is .Some(p) { Mtl.pool_pop(p) }
+    r.stats.pack_us = (packed - start) / 1000
+    r.stats.encode_us = (std.perf.now_ns() - packed) / 1000
+    r.stats.instances = list.len()
+    r.stats.lamps = 0
+    let prev = (k + RING - 1) % RING
+    if r.slots[prev].cmd is .Some(last) { finish(mut r, prev, last) }
+    if !r.fresh { return r.slots[prev].out }
+    r.fresh = false
+    finish_all(mut r)
+    slot.out
+}
+
+priv fn filter_marks(mut marks: Vec<u64>, only: Vec<ecs.Entity>) {
+    if only.len() == 0 { return }
+    for e in only { marks.push(e.gen.to_u64()<<32 | e.ix.to_u64()) }
+    marks.push(only.len())
+}

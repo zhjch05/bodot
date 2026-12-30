@@ -1,0 +1,506 @@
+/// The renderer's Metal source. Struct layouts are not repeated here: `library` prepends the
+/// declarations generated from the Blood structs in `layout.blood`.
+namespace render
+
+/// The complete Metal library source.
+pub fn library() -> str {
+    let i: Option<Inst> = .None
+    let f: Option<Frame> = .None
+    let l: Option<Lamp> = .None
+    let s: Option<Stroke> = .None
+    let k: Option<Skin> = .None
+    let out = "#include <metal_stdlib>\nusing namespace metal;\n"
+    out.push(abi.metal_header([abi.Metal.metal_decl(i), abi.Metal.metal_decl(f), abi.Metal.metal_decl(l), abi.Metal.metal_decl(s), abi.Metal.metal_decl(k)]))
+    out.push(COMMON)
+    out.push(SPRITES)
+    out.push(GEOMETRY)
+    out.push(SHADE)
+    out.push(MODEL)
+    out.push(POST)
+    out
+}
+
+priv const COMMON: str = r#"
+constant int LODS = 3;
+constant int SHAPES = 6;     // meshes from here on are model parts
+
+struct Vertex { packed_float3 p; packed_float3 n; };
+struct DrawArgs { uint indexCount; atomic_uint instanceCount; uint indexStart; int baseVertex; uint baseInstance; };
+
+static float4x4 mat(constant float4 *c) { return float4x4(c[0], c[1], c[2], c[3]); }
+static float3 qrot(float4 q, float3 v) { float3 t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+static float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+static float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))); }
+
+// Fullscreen triangle.
+struct Full { float4 pos [[position]]; float2 uv; };
+static Full full(uint id) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return { float4(uv * 2.0 - 1.0, 0.0, 1.0), float2(uv.x, 1.0 - uv.y) };
+}
+vertex Full full_vs(uint id [[vertex_id]]) { return full(id); }
+
+// Analytic sky. `rough` widens the horizon so the same function serves as a prefiltered reflection.
+static float3 sky(float3 d, float rough, constant Frame &f) {
+    float up = saturate(d.y);
+    float3 above = mix(f.horizon.rgb, f.zenith.rgb, pow(up, mix(0.42, 0.75, rough)));
+    float3 c = mix(above, f.ground.rgb, smoothstep(0.0, -mix(0.04, 0.9, rough), d.y));
+    float s = max(dot(d, f.sun.xyz), 0.0);
+    float glow = pow(s, mix(24.0, 5.0, rough)) * 0.10 + pow(s, mix(350.0, 12.0, rough)) * 0.35 * (1.0 - rough);
+    return c + f.sun_color.rgb * f.sun.w * glow * smoothstep(-0.12, 0.05, d.y);
+}
+"#
+
+priv const GEOMETRY: str = r#"
+// Culls every instance against the camera and each shadow cascade, chooses a level of detail and
+// appends to that bucket's indirect draw. One dispatch replaces all CPU visibility work.
+kernel void cull(constant Frame &f [[buffer(0)]], const device Inst *inst [[buffer(1)]],
+                 device DrawArgs *args [[buffer(2)]], device uint *visible [[buffer(3)]],
+                 uint id [[thread_position_in_grid]]) {
+    if (id >= f.counts.x) return;
+    const device Inst &it = inst[id];
+    float3 c = it.pos.xyz;
+    float r = it.pos.w;
+    if (r < 0.0) return;
+    int shape = int(it.mat.w >> 16);
+    float dist = max(length(c - f.eye.xyz) - r, 0.01);
+    float size = r / (dist * f.up.w);          // half-heights of the screen covered
+    int lod = shape >= SHAPES || size > 0.09 ? 0 : (size > 0.022 ? 1 : 2);
+    int coarser = shape >= SHAPES ? 0 : 1;     // models have one level
+    for (int view = 0; view < 4; view++) {
+        if (view > 0 && shape == 2) continue;  // ground planes only receive shadows
+        bool inside = true;
+        for (int p = 0; p < 6; p++) {
+            float4 pl = f.planes[view * 6 + p];
+            inside = inside && dot(pl.xyz, c) + pl.w > -r;
+        }
+        if (!inside) continue;
+        if (view == 0 && size < 0.0006) continue;      // smaller than a pixel
+        int b = view * int(f.counts.w) + shape * LODS + min(lod + (view > 1 ? coarser : 0), LODS - 1);
+        uint at = atomic_fetch_add_explicit(&args[b].instanceCount, 1u, memory_order_relaxed);
+        visible[args[b].baseInstance + at] = id;
+    }
+}
+
+struct Surf {
+    float4 pos [[position]];
+    float3 world;
+    float3 normal;
+    float3 color [[flat]];
+    float3 mre [[flat]];     // metallic, roughness, emissive
+};
+
+static float3 place(const device Inst &it, float3 p) { return it.pos.xyz + qrot(it.rot, p * it.scale.xyz); }
+
+vertex Surf mesh_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Frame &f [[buffer(0)]],
+                    const device Inst *inst [[buffer(1)]], const device uint *visible [[buffer(3)]],
+                    const device Vertex *verts [[buffer(4)]]) {
+    const device Inst &it = inst[visible[iid]];
+    Surf o;
+    o.world = place(it, float3(verts[vid].p));
+    o.normal = qrot(it.rot, float3(verts[vid].n) / max(abs(it.scale.xyz), 1e-4));
+    o.pos = mat(f.view_proj) * float4(o.world, 1.0);
+    o.color = as_type<float3>(it.mat.xyz);
+    o.mre = float3(float(it.mat.w & 255u) / 255.0, float((it.mat.w >> 8) & 255u) / 255.0, it.scale.w);
+    return o;
+}
+
+vertex float4 depth_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Frame &f [[buffer(0)]],
+                       const device Inst *inst [[buffer(1)]], const device uint *visible [[buffer(3)]],
+                       const device Vertex *verts [[buffer(4)]], constant uint &cascade [[buffer(5)]]) {
+    float4 p = float4(place(inst[visible[iid]], float3(verts[vid].p)), 1.0);
+    return cascade == 9 ? mat(f.view_proj) * p : mat(f.shadow + cascade * 4) * p;
+}
+
+// Selected instances only, into a coverage mask the composite pass turns into an outline.
+struct Mask { float4 pos [[position]]; };
+vertex Mask mask_vs(uint vid [[vertex_id]], constant Frame &f [[buffer(0)]], const device Inst *inst [[buffer(1)]],
+                    const device Vertex *verts [[buffer(4)]], constant uint &which [[buffer(5)]]) {
+    return { mat(f.view_proj) * float4(place(inst[which], float3(verts[vid].p)), 1.0) };
+}
+fragment float mask_fs() { return 1.0; }
+"#
+
+priv const SHADE: str = r#"
+static float shadow_at(float3 w, float3 n, float ndl, constant Frame &f, depth2d_array<float> maps) {
+    constexpr sampler cmp(filter::linear, address::clamp_to_edge, compare_func::less_equal);
+    for (uint c = 0; c < 3; c++) {
+        float texel = f.splits[c];                                   // world size of one shadow texel
+        float3 p = w + n * texel * (1.4 + 2.2 * (1.0 - ndl));
+        float3 s = (mat(f.shadow + c * 4) * float4(p, 1.0)).xyz;
+        float2 uv = float2(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
+        float edge = max(abs(s.x), abs(s.y));
+        if (edge > 0.97 || s.z > 1.0) continue;
+        float sum = 0.0, px = 1.0 / 2048.0, spread = c == 0 ? 1.25 : 1.0;
+        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+            sum += maps.sample_compare(cmp, uv + (float2(x, y) - 1.5) * px * spread, c, s.z - 0.0006);
+        float lit = sum / 16.0;
+        return c == 2 ? mix(lit, 1.0, smoothstep(0.8, 0.97, edge)) : lit;
+    }
+    return 1.0;
+}
+
+// Lambert plus height-correlated GGX for one light.
+static float3 brdf(float3 n, float3 v, float3 l, float3 diff, float3 f0, float a) {
+    float3 h = v + l; h /= max(length(h), 1e-4);   // zero when a light is straight behind
+    float nl = saturate(dot(n, l)), nv = max(dot(n, v), 1e-3), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+    float a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0;
+    float D = a2 / (M_PI_F * d * d);
+    float V = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1e-5);
+    float3 F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    return (diff * (1.0 - F) / M_PI_F + min(D * V, 60.0) * F) * nl;
+}
+
+// Karis' analytic fit of the split-sum environment term.
+static float3 env_brdf(float3 f0, float rough, float nv) {
+    float4 r = rough * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+// What a pixel is made of, whichever way it was described.
+struct Paint { float3 color; float metal; float rough; float3 glow; float3 n; float ao; };
+
+static float3 light(Paint p, float3 smooth_n, float3 world, float2 at, constant Frame &f, const device Lamp *lamps,
+                    depth2d_array<float> maps, texture2d<float> ao_tex) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float3 n = p.n, v = normalize(f.eye.xyz - world);
+    float metal = p.metal, rough = max(p.rough, 0.035), a = rough * rough;
+    // Geometric specular antialiasing: normal variance across a pixel becomes roughness.
+    float3 dx = dfdx(smooth_n), dy = dfdy(smooth_n);
+    a = sqrt(saturate(a * a + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18)));
+    float3 f0 = mix(float3(0.04), p.color, metal), diff = p.color * (1.0 - metal);
+    float ao = ao_tex.sample(lin, at * f.size.zw).r * p.ao;
+
+    float ndl = saturate(dot(n, f.sun.xyz));
+    float3 c = float3(0.0);
+    if (ndl > 0.0 && f.sun.w > 0.0)
+        c += brdf(n, v, f.sun.xyz, diff, f0, a) * f.sun_color.rgb * f.sun.w * shadow_at(world, smooth_n, ndl, f, maps);
+
+    for (uint i = 0; i < f.counts.y; i++) {
+        float3 to = lamps[i].pos.xyz - world;
+        float d2 = dot(to, to), range = lamps[i].pos.w;
+        if (d2 > range * range) continue;
+        float fade = d2 / (range * range);
+        fade = saturate(1.0 - fade * fade);
+        c += brdf(n, v, to * rsqrt(d2 + 1e-6), diff, f0, a) * lamps[i].color.rgb * (fade * fade / (d2 + 0.05));
+    }
+
+    float nv = max(dot(n, v), 1e-3);
+    float3 r = reflect(-v, n);
+    float3 bounce = f.ground.rgb * f.sun_color.rgb * f.sun.w * max(f.sun.y, 0.0) * 0.25;
+    float3 irr = mix(f.ground.rgb + bounce, mix(f.horizon.rgb, f.zenith.rgb, 0.45), n.y * 0.5 + 0.5);
+    float3 spec = sky(r, sqrt(a), f) * env_brdf(f0, sqrt(a), nv);
+    float spec_ao = saturate(pow(nv + ao, exp2(-16.0 * sqrt(a) - 1.0)) - 1.0 + ao);
+    c += (diff * irr * ao + spec * spec_ao) * f.zenith.w;
+    return c + p.glow;
+}
+
+static float3 haze(float3 c, float3 world, constant Frame &f) {
+    float3 v = f.eye.xyz - world;
+    float dist = length(v);
+    v /= dist;
+    return min(mix(c, sky(normalize(float3(-v.x, max(-v.y, 0.0) * 0.4, -v.z)), 0.0, f), 1.0 - exp(-dist * f.ground.w)), 200.0);
+}
+
+fragment float4 mesh_fs(Surf in [[stage_in]], constant Frame &f [[buffer(0)]], const device Lamp *lamps [[buffer(6)]],
+                        depth2d_array<float> maps [[texture(0)]], texture2d<float> ao_tex [[texture(1)]]) {
+    float3 n = normalize(in.normal);
+    Paint p = { in.color, in.mre.x, in.mre.y, in.color * in.mre.z, n, 1.0 };
+    return float4(haze(light(p, n, in.world, in.pos.xy, f, lamps, maps, ao_tex), in.world, f), 1.0);
+}
+
+// Sky, drawn where nothing else was.
+vertex Full sky_vs(uint id [[vertex_id]]) { return full(id); }
+static float3 ray(float2 uv, constant Frame &f) {
+    float2 n = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return normalize(f.fwd.xyz + f.right.xyz * n.x * f.right.w + f.up.xyz * n.y * f.up.w);
+}
+static float hash31(float3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+fragment float4 sky_fs(Full in [[stage_in]], constant Frame &f [[buffer(0)]]) {
+    float3 d = ray(in.uv, f);
+    float3 c = sky(float3(d.x, max(d.y, 0.0), d.z), 0.0, f);
+    c = mix(c, f.ground.rgb, smoothstep(0.0, -0.5, d.y));      // a soft horizon, unlike reflections
+    c += f.sun_color.rgb * f.sun.w * 14.0 * smoothstep(0.99985, 0.99994, dot(d, f.sun.xyz)) * step(0.0, d.y);
+    if (f.post.y > 0.0 && d.y > 0.0) {
+        float3 g = d * 190.0, cell = floor(g);
+        float h = hash31(cell);
+        float3 off = fract(g) - 0.5;
+        c += f.post.y * step(0.9965, h) * smoothstep(0.32, 0.0, length(off)) * (0.4 + 2.2 * fract(h * 917.0)) * saturate(d.y * 4.0);
+    }
+    return float4(c, 1.0);
+}
+
+// Reference grid on y = 0 with exact depth, so it passes behind objects.
+struct GridOut { float4 color [[color(0)]]; float depth [[depth(any)]]; };
+static float lines(float2 p, float step_m, float px) {
+    float2 q = p / step_m, w = fwidth(q) * px;
+    float2 g = abs(fract(q - 0.5) - 0.5) / max(w, 1e-5);
+    return (1.0 - min(min(g.x, g.y), 1.0)) * saturate(1.0 - max(w.x, w.y) * 1.6);
+}
+fragment GridOut grid_fs(Full in [[stage_in]], constant Frame &f [[buffer(0)]]) {
+    float3 d = ray(in.uv, f);
+    float t = -(f.eye.y - 0.004) / d.y;
+    float3 p = f.eye.xyz + d * max(t, 0.0);
+    float minor = lines(p.xz, 1.0, 1.1), major = lines(p.xz, 10.0, 1.4);
+    float2 w = fwidth(p.xz);
+    float ax = 1.0 - saturate(abs(p.z) / (w.y * 1.6)), az = 1.0 - saturate(abs(p.x) / (w.x * 1.6));
+    float3 c = mix(float3(0.55), float3(0.95, 0.22, 0.28), ax);
+    c = mix(c, float3(0.25, 0.5, 1.0), az);
+    float alpha = max(max(minor * 0.16, major * 0.34), max(ax, az) * 0.85);
+    alpha *= exp(-abs(t) * 0.018) * f.post.z;
+    if (t <= 0.0 || alpha < 0.004) discard_fragment();
+    float z = dot(d, f.fwd.xyz) * t;
+    return { float4(c * 0.9, alpha), f.eye.w / z * 1.0004 };
+}
+"#
+
+/// Imported models: the same lighting, fed from textures.
+priv const MODEL: str = r#"
+struct Coat { packed_float2 uv; uchar4 tint; };
+struct ModelSurf {
+    float4 pos [[position]];
+    float3 world;
+    float3 normal;
+    float2 uv;
+    float4 tint;
+    float3 color [[flat]];
+    float3 mre [[flat]];
+    uint part [[flat]];
+};
+
+vertex ModelSurf model_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Frame &f [[buffer(0)]],
+                          const device Inst *inst [[buffer(1)]], const device uint *visible [[buffer(3)]],
+                          const device Vertex *verts [[buffer(4)]], const device Coat *coat [[buffer(7)]]) {
+    const device Inst &it = inst[visible[iid]];
+    ModelSurf o;
+    o.world = place(it, float3(verts[vid].p));
+    o.normal = qrot(it.rot, float3(verts[vid].n) / max(abs(it.scale.xyz), 1e-4));
+    o.pos = mat(f.view_proj) * float4(o.world, 1.0);
+    o.uv = float2(coat[vid].uv);
+    o.tint = float4(coat[vid].tint) / 255.0;
+    o.color = as_type<float3>(it.mat.xyz);
+    o.mre = float3(float(it.mat.w & 255u) / 255.0, float((it.mat.w >> 8) & 255u) / 255.0, it.scale.w);
+    o.part = (it.mat.w >> 16) - uint(SHAPES);
+    return o;
+}
+
+constexpr sampler tile(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
+
+struct Maps {
+    texture2d<float> base [[texture(2)]];
+    texture2d<float> rough [[texture(3)]];
+    texture2d<float> normal [[texture(4)]];
+    texture2d<float> shade [[texture(5)]];
+    texture2d<float> glow [[texture(6)]];
+};
+
+// Tangents come from how position and texture coordinates change across the pixel, so files need not
+// carry them. The determinant keeps the result right for mirrored coordinates and back faces.
+static float3 bumped(float3 n, float3 m, float3 world, float2 uv) {
+    float3 px = dfdx(world), py = dfdy(world);
+    float2 ux = dfdx(uv), uy = dfdy(uv);
+    float3 a = cross(py, n), b = cross(n, px);
+    float3 t = a * ux.x + b * uy.x, w = a * ux.y + b * uy.y;
+    float k = max(dot(t, t), dot(w, w));
+    if (k < 1e-20) return n;
+    float s = rsqrt(k) * sign(dot(px, a));
+    return normalize(t * (m.x * s) - w * (m.y * s) + n * m.z);
+}
+
+static float4 model_color(ModelSurf in, bool front, constant Frame &f, const device Lamp *lamps, const device Skin *skins,
+                          depth2d_array<float> maps, texture2d<float> ao_tex, Maps m) {
+    const device Skin &k = skins[in.part];
+    bool own = in.mre.z < 0.0;
+    float4 base = m.base.sample(tile, in.uv) * k.color * in.tint;
+    if (!own) base.rgb = in.color;
+    if (k.flags.y != 0u && own) return float4(haze(base.rgb, in.world, f), base.a);
+    float3 g = normalize(in.normal);
+    if (!front && k.flags.z != 0u) g = -g;
+    float3 n = g;
+    if (k.flags.x != 0u) {
+        float3 t = m.normal.sample(tile, in.uv).xyz * 2.0 - 1.0;
+        n = bumped(g, float3(t.xy * k.surf.z, t.z), in.world, in.uv);
+    }
+    float2 rm = m.rough.sample(tile, in.uv).gb;
+    Paint p;
+    p.color = base.rgb;
+    p.metal = own ? rm.y * k.surf.x : in.mre.x;
+    p.rough = own ? rm.x * k.surf.y : in.mre.y;
+    p.glow = own ? m.glow.sample(tile, in.uv).rgb * k.glow.rgb : in.color * in.mre.z;
+    p.n = n;
+    p.ao = 1.0 + k.surf.w * (m.shade.sample(tile, in.uv).r - 1.0);
+    return float4(haze(light(p, g, in.world, in.pos.xy, f, lamps, maps, ao_tex), in.world, f), base.a);
+}
+
+fragment float4 model_fs(ModelSurf in [[stage_in]], bool front [[front_facing]], constant Frame &f [[buffer(0)]],
+                         const device Lamp *lamps [[buffer(6)]], const device Skin *skins [[buffer(7)]],
+                         depth2d_array<float> maps [[texture(0)]], texture2d<float> ao_tex [[texture(1)]], Maps m) {
+    return model_color(in, front, f, lamps, skins, maps, ao_tex, m);
+}
+
+fragment float4 cut_fs(ModelSurf in [[stage_in]], bool front [[front_facing]], constant Frame &f [[buffer(0)]],
+                       const device Lamp *lamps [[buffer(6)]], const device Skin *skins [[buffer(7)]],
+                       depth2d_array<float> maps [[texture(0)]], texture2d<float> ao_tex [[texture(1)]], Maps m) {
+    float4 c = model_color(in, front, f, lamps, skins, maps, ao_tex, m);
+    if (c.a < skins[in.part].glow.w) discard_fragment();
+    return float4(c.rgb, 1.0);
+}
+
+// Depth for cut-outs, whose holes must not cast shadows or occlude.
+struct Holed { float4 pos [[position]]; float2 uv; float alpha; uint part [[flat]]; };
+vertex Holed holed_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Frame &f [[buffer(0)]],
+                      const device Inst *inst [[buffer(1)]], const device uint *visible [[buffer(3)]],
+                      const device Vertex *verts [[buffer(4)]], constant uint &cascade [[buffer(5)]], const device Coat *coat [[buffer(7)]]) {
+    const device Inst &it = inst[visible[iid]];
+    float4 p = float4(place(it, float3(verts[vid].p)), 1.0);
+    return { cascade == 9 ? mat(f.view_proj) * p : mat(f.shadow + cascade * 4) * p, float2(coat[vid].uv),
+             float(coat[vid].tint.w) / 255.0, (it.mat.w >> 16) - uint(SHAPES) };
+}
+fragment void holed_fs(Holed in [[stage_in]], const device Skin *skins [[buffer(7)]], texture2d<float> base [[texture(2)]]) {
+    if (base.sample(tile, in.uv).a * skins[in.part].color.w * in.alpha < skins[in.part].glow.w) discard_fragment();
+}
+"#
+
+priv const POST: str = r#"
+static float3 view_pos(float2 uv, float depth, constant Frame &f) {
+    float z = f.eye.w / max(depth, 1e-6);
+    return float3((uv.x * 2.0 - 1.0) * f.right.w * z, (1.0 - uv.y * 2.0) * f.up.w * z, -z);
+}
+
+// Half-resolution ambient occlusion: a cosine-weighted spiral around the reconstructed normal.
+kernel void ssao(constant Frame &f [[buffer(0)]], depth2d<float> depth [[texture(0)]],
+                 texture2d<float, access::write> out [[texture(1)]], uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+    float2 size = float2(out.get_width(), out.get_height()), px = 1.0 / size, uv = (float2(id) + 0.5) * px;
+    float d = depth.sample(pt, uv);
+    if (d <= 0.0) { out.write(1.0, id); return; }
+    float3 p = view_pos(uv, d, f);
+    float3 l = view_pos(uv - float2(px.x, 0), depth.sample(pt, uv - float2(px.x, 0)), f), r = view_pos(uv + float2(px.x, 0), depth.sample(pt, uv + float2(px.x, 0)), f);
+    float3 t = view_pos(uv - float2(0, px.y), depth.sample(pt, uv - float2(0, px.y)), f), b = view_pos(uv + float2(0, px.y), depth.sample(pt, uv + float2(0, px.y)), f);
+    float3 ex = abs(l.z - p.z) < abs(r.z - p.z) ? p - l : r - p, ey = abs(t.z - p.z) < abs(b.z - p.z) ? t - p : p - b;
+    float3 n = normalize(cross(ex, ey));
+    float radius = 0.6, occ = 0.0, spin = ign(float2(id)) * 6.2831853;
+    float2 reach = min(radius / (-p.z * float2(f.right.w, f.up.w)) * 0.5, 0.18);
+    const int N = 12;
+    for (int i = 0; i < N; i++) {
+        float k = (float(i) + 0.5) / float(N), ang = spin + float(i) * 2.3999632;
+        float2 o = float2(cos(ang), sin(ang)) * sqrt(k) * reach;
+        float2 q = uv + o;
+        float3 s = view_pos(q, depth.sample(pt, q), f) - p;
+        float len2 = dot(s, s);
+        occ += max(dot(n, s) - 0.012 * -p.z * 0.2 - 0.008, 0.0) / (len2 + 0.02) * saturate(1.0 - len2 / (radius * radius * 1.5));
+    }
+    out.write(saturate(1.0 - occ * 1.15 / float(N) * radius * 1.8), id);
+}
+
+// 4x4 blur matched to the noise period, rejecting samples across depth edges.
+kernel void ssao_blur(constant Frame &f [[buffer(0)]], depth2d<float> depth [[texture(0)]],
+                      texture2d<float, access::write> out [[texture(1)]], texture2d<float> in [[texture(2)]],
+                      uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+    float2 px = 1.0 / float2(out.get_width(), out.get_height()), uv = (float2(id) + 0.5) * px;
+    float z = f.eye.w / max(depth.sample(pt, uv), 1e-6), sum = 0.0, w = 0.0;
+    for (int y = -2; y < 3; y++) for (int x = -2; x < 3; x++) {
+        float2 q = uv + float2(x, y) * px;
+        float k = exp(-abs(f.eye.w / max(depth.sample(pt, q), 1e-6) - z) / (z * 0.02 + 0.01));
+        sum += in.sample(pt, q).r * k; w += k;
+    }
+    out.write(sum / max(w, 1e-4), id);
+}
+
+kernel void bloom_down(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],
+                       constant uint &first [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height()), px = 1.0 / float2(in.get_width(), in.get_height());
+    float3 sum = 0.0; float w = 0.0;
+    for (int y = -1; y < 2; y++) for (int x = -1; x < 2; x++) {
+        float3 c = in.sample(lin, uv + float2(x, y) * px * 1.5).rgb;
+        // The first level weights by brightness so a single hot pixel cannot flicker.
+        float k = (x == 0 && y == 0 ? 2.0 : 1.0) * (first == 1u ? 1.0 / (1.0 + luma(c)) : 1.0);
+        sum += c * k; w += k;
+    }
+    out.write(float4(sum / w, 1.0), id);
+}
+
+kernel void bloom_up(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],
+                     texture2d<float> base [[texture(2)]], uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height()), px = 1.0 / float2(in.get_width(), in.get_height());
+    float3 sum = 0.0;
+    for (int y = -1; y < 2; y++) for (int x = -1; x < 2; x++)
+        sum += in.sample(lin, uv + float2(x, y) * px).rgb * float((2 - abs(x)) * (2 - abs(y)));
+    out.write(float4(mix(base.read(id).rgb, sum / 16.0, 0.55), 1.0), id);
+}
+
+// Stephen Hill's fit of the ACES reference transform.
+static float3 aces(float3 c) {
+    c = float3(dot(c, float3(0.59719, 0.35458, 0.04823)), dot(c, float3(0.07600, 0.90834, 0.01566)), dot(c, float3(0.02840, 0.13383, 0.83777)));
+    c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081);
+    return saturate(float3(dot(c, float3(1.60475, -0.53108, -0.07367)), dot(c, float3(-0.10208, 1.10813, -0.00605)), dot(c, float3(-0.00327, -0.07276, 1.07602))));
+}
+
+fragment float4 composite_fs(Full in [[stage_in]], constant Frame &f [[buffer(0)]], texture2d<float> hdr [[texture(0)]],
+                             texture2d<float> bloom [[texture(1)]], texture2d<float> mask [[texture(2)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float3 c = mix(hdr.sample(lin, in.uv).rgb, bloom.sample(lin, in.uv).rgb, f.post.x) * f.horizon.w;
+    float2 q = in.uv - 0.5;
+    c = aces(c * 1.12) * (1.0 - dot(q, q) * 0.28);
+    if (f.counts.z > 0) {
+        float here = mask.sample(lin, in.uv).r, near = 0.0;
+        for (int i = 0; i < 12; i++) {
+            float a = float(i) * 0.5235988;
+            near = max(near, mask.sample(lin, in.uv + float2(cos(a), sin(a)) * 2.6 * f.size.zw).r);
+        }
+        c = mix(c, float3(0.16, 0.75, 1.0), saturate(near - here));
+        c += float3(0.02, 0.09, 0.12) * here * 0.35;
+    }
+    return float4(c + (ign(in.pos.xy) - 0.5) / 255.0, 1.0);
+}
+
+// Gizmo strokes: tapered capsules evaluated analytically, so they stay smooth at any zoom.
+struct Cap { float4 pos [[position]]; float2 p; float4 seg [[flat]]; float4 color [[flat]]; float2 w [[flat]]; };
+vertex Cap stroke_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Frame &f [[buffer(0)]], const device Stroke *s [[buffer(1)]]) {
+    float4 seg = s[iid].seg; float2 w = s[iid].width.xy;
+    float2 pad = max(w.x, w.y) + 2.0, lo = min(seg.xy, seg.zw) - pad, hi = max(seg.xy, seg.zw) + pad;
+    float2 p = mix(lo, hi, float2(vid & 1, vid >> 1));
+    return { float4(p * f.size.zw * float2(2, -2) + float2(-1, 1), 0, 1), p, seg, s[iid].color, w };
+}
+fragment float4 stroke_fs(Cap in [[stage_in]]) {
+    float2 ab = in.seg.zw - in.seg.xy, ap = in.p - in.seg.xy;
+    float t = saturate(dot(ap, ab) / max(dot(ab, ab), 1e-4));
+    float d = length(ap - ab * t) - mix(in.w.x, in.w.y, t);
+    return float4(in.color.rgb, in.color.a * saturate(0.5 - d));
+}
+"#
+
+priv const SPRITES: str = r#"
+struct SpriteOut { float4 pos [[position]]; float2 local; float4 color; uint4 flags [[flat]]; };
+vertex SpriteOut sprite_vs(uint vid [[vertex_id]], uint iid [[instance_id]], const device Inst *items [[buffer(1)]]) {
+    const device Inst &it = items[iid];
+    float2 p = float2(vid & 1, vid >> 1) * 2.0 - 1.0;
+    float2 xy = it.pos.xy + it.rot.xy * p.x + it.rot.zw * p.y;
+    return {float4(xy, 0, 1), p, it.scale, it.mat};
+}
+fragment float4 sprite_fs(SpriteOut in [[stage_in]], texture2d<float> sheet [[texture(0)]]) {
+    float d = in.flags.x ? length(in.local) : max(abs(in.local.x), abs(in.local.y));
+    float width = max(fwidth(d), 1e-5);
+    float4 color = in.color;
+    if (in.flags.z) {
+        uint2 grid = uint2(in.flags.z & 65535u, in.flags.z >> 16);
+        uint2 size = uint2(sheet.get_width(), sheet.get_height());
+        bool packedRect = (in.flags.y & 2u) != 0;
+        uint2 cell = packedRect ? grid : size / grid;
+        uint2 origin = packedRect ? uint2(in.flags.w & 65535u, in.flags.w >> 16)
+                                  : uint2(in.flags.w % grid.x, in.flags.w / grid.x) * cell;
+        float2 uv = saturate(in.local * float2(0.5, -0.5) + 0.5);
+        if (any(origin + cell > size) || (!packedRect && any(cell * grid != size)) || any(cell == 0u)) color = float4(1,0,1,1);
+        else color *= sheet.read(origin + min(uint2(uv * float2(cell)), cell - 1u));
+    }
+    if ((in.flags.y & 1u) && d > 1.0 - 2.0 * width) color.rgb = float3(1, 0.6, 0.08);
+    if (in.flags.x) color.a *= saturate((1.0 - d) / width + 0.5);
+    return color;
+}
+fragment float4 paper_fs() { return float4(0.008, 0.014, 0.034, 1.0); }
+"#

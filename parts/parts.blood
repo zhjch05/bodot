@@ -1,0 +1,34 @@
+/// Your game's components. To add one, write the struct and its `Default` here, then give it a
+/// column in `engine.Table`. The inspector, scene files, undo and the agent pick it up from there.
+namespace parts
+
+/// The ball the player steers.
+@derive(Copy, ecs.Reflect)
+pub struct Player {
+    @ecs.Reflect(min: "0", max: "30") pub speed: f32 = 8.0,
+    @ecs.Reflect(min: "0", max: "20") pub jump: f32 = 6.0,
+}
+
+/// Collected when the player touches it. Collect them all to win.
+@derive(Copy, ecs.Reflect)
+pub struct Pickup { @ecs.Reflect(min: "0", max: "100") pub points: f32 = 1.0 }
+
+/// Rolls at the player once they are within `sight`. Touching it ends the game.
+@derive(Copy, ecs.Reflect)
+pub struct Enemy {
+    @ecs.Reflect(min: "0", max: "30") pub speed: f32 = 3.5,
+    @ecs.Reflect(min: "0", max: "50") pub sight: f32 = 7.0,
+}
+
+/// Put on a camera to make it trail the player.
+@derive(Copy, ecs.Reflect)
+pub struct Follow {
+    @ecs.Reflect(min: "1", max: "40") pub distance: f32 = 9.0,
+    @ecs.Reflect(min: "-80", max: "0") pub pitch: f32 = -30.0,
+    @ecs.Reflect(min: "0.5", max: "30") pub stiffness: f32 = 8.0,
+}
+
+impl std.Default for Player { fn default() -> Player { Player {} } }
+impl std.Default for Pickup { fn default() -> Pickup { Pickup {} } }
+impl std.Default for Enemy { fn default() -> Enemy { Enemy {} } }
+impl std.Default for Follow { fn default() -> Follow { Follow {} } }

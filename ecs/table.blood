@@ -1,0 +1,226 @@
+/// Archetype tables: one struct of typed columns, one instance per component combination.
+///
+/// Write the storage as an ordinary struct and derive the plumbing:
+///
+///     @derive(ecs.Table)
+///     pub struct Table {
+///         pub head: ecs.Head,
+///         pub transform: ecs.Col<Transform>,
+///         pub velocity: ecs.Col<Velocity>,
+///     }
+///
+/// Column `i` after `head` is component bit `i`. A table fills only the columns in its mask, so an
+/// unused one costs an empty `Col`. Because columns are sibling fields, Blood's ownership checker
+/// proves that a system writing `t.transform` while reading `t.velocity` is race free. Bevy needs
+/// a run-time access check for the same guarantee.
+namespace ecs
+
+/// Generational entity handle. `gen` is odd while the entity is alive.
+@derive(Copy, Eq)
+pub struct Entity { pub ix: u32, pub gen: u32 }
+
+pub const NONE: Entity = Entity { ix: 0xffff_ffff, gen: 0 }
+
+/// Bookkeeping every table carries: which components it stores and who owns each row.
+pub struct Head {
+    pub extra:Vec<u64> = [],
+    pub mask: u64 = 0,
+    pub ids: Col<Entity> = Col.new<Entity>(),
+    /// Free for a system that works one column out from others: which tables it read, and their
+    /// stamps at the time.
+    pub from: Vec<u32> = [],
+    pub seen: Vec<u64> = [],
+}
+
+@deriver(
+    ecs.derive_table,
+    uses: [ecs.set_extra, ecs.Reflect, ecs.nothing, ecs.Head, ecs.id_head, ecs.Col, ecs.col_new, ecs.id_push, ecs.id_drop, ecs.id_move, ecs.col_push, ecs.col_drop, ecs.col_move, ecs.col_get, ecs.col_set],
+)
+pub trait Table {
+    fn make(mask: u64) -> Self
+    fn extend(mut t:Self, bits:Membership)
+    fn head(t: Self) -> view Head
+    /// Appends a row owned by `e`, with a default value in every stored column.
+    fn push_row(mut t: Self, e: Entity)
+    /// Swap-removes `row`; returns the entity that now sits there, or `NONE`.
+    fn drop_row(mut t: Self, row: u64) -> Entity
+    /// Moves `row` to the end of `to`: shared columns move, new ones default, dropped ones vanish.
+    /// Returns the entity that filled the hole, or `NONE`.
+    fn move_row(mut t: Self, row: u64, mut to: Self) -> Entity
+    fn comp_count() -> u64
+    fn comp_name(bit: u64) -> str
+    fn comp_type(bit: u64) -> str
+    fn comp_fields(bit: u64) -> Vec<Field>
+    fn get(t: Self, bit: u64, row: u64, field: u64) -> Value
+    fn set(mut t: Self, bit: u64, row: u64, field: u64, v: Value) -> bool
+}
+
+/// `swap_remove` for a row already known to exist.
+@inline priv fn take_row<C>(mut col: Vec<C>, row: u64) -> Option<C> {
+    col.swap(row, col.len() - 1)
+    try { .Some(col.pop()?) } catch { _ => .None }
+}
+
+/// Called by derived code.
+pub fn id_head(mask: u64) -> Head { Head { mask } }
+pub fn col_new<C>() -> Col<C> { Col.new<C>() }
+
+pub fn id_push(mut h: Head, e: Entity) { h.ids.rows.push(e); h.ids.at = later(h.ids.at) }
+
+pub fn id_drop(mut h: Head, row: u64) -> Entity {
+    let _ = take_row(mut h.ids.rows, row)
+    h.ids.at = later(h.ids.at)
+    if row < h.ids.rows.len() { h.ids.rows[row] } else { NONE }
+}
+
+pub fn id_move(mut h: Head, row: u64, mut to: Head) -> Entity {
+    // One look at the clock does for both tables.
+    let now = later(std.num.max(h.ids.at, to.ids.at))
+    to.ids.rows.push(h.ids.rows[row])
+    let _ = take_row(mut h.ids.rows, row)
+    h.ids.at = now
+    to.ids.at = now
+    if row < h.ids.rows.len() { h.ids.rows[row] } else { NONE }
+}
+
+pub fn set_extra(mut head:Head,bits:Membership) { head.extra=bits.extra.clone() }
+
+pub fn Head.has(head:Head,bit:u64) -> bool {
+    if bit<64 { return head.mask>>bit & 1==1 }
+    let i=bit/64-1
+    i<head.extra.len() && head.extra[i]>>(bit%64) & 1==1
+}
+
+pub fn col_push<C: std.Default>(mut col: Col<C>, head: Head, bit: u64) {
+    if head.has(bit) { col.rows.push(C.default()) }
+}
+
+pub fn col_drop<C>(mut col: Col<C>, row: u64) {
+    if row < col.rows.len() { let _ = take_row(mut col.rows, row) }
+}
+
+pub fn col_move<C: std.Default>(mut col: Col<C>, row: u64, mut to: Col<C>, head: Head, bit: u64) {
+    let want = head.has(bit)
+    if row < col.rows.len() {
+        if take_row(mut col.rows, row) is .Some(c) && want { to.rows.push(move c) }
+    } else if want {
+        to.rows.push(C.default())
+    }
+}
+
+pub fn col_get<C: Reflect>(col: Col<C>, row: u64, field: u64) -> Value {
+    if row < col.len() { Reflect.get(col.rows[row], field) } else { .Absent }
+}
+
+pub fn col_set<C: Reflect>(mut col: Col<C>, row: u64, field: u64, v: Value) -> bool {
+    if row >= col.rows.len() { return false }
+    col.at = later(col.at)
+    Reflect.set(mut col.rows[row], field, v)
+}
+
+/// Emits the row plumbing and reflection dispatch for a table struct.
+@budget(max_steps: 4000000)
+pub fn derive_table(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "ecs.Table needs a struct" }
+    }
+    if fields.len() < 2 || fields[0].name != "head" {
+        fail std.meta.Refused { field: "head", reason: "ecs.Table needs `head: ecs.Head` first, then one `ecs.Col<C>` per component" }
+    }
+    let extend = std.meta.declared_use(s,"ecs.set_extra")?
+    let refl = std.meta.declared_use(s, "ecs.Reflect")?
+    let none_ = std.meta.declared_use(s, "ecs.nothing")?
+    let head = std.meta.declared_use(s, "ecs.id_head")?
+    let fresh = std.meta.declared_use(s, "ecs.col_new")?
+    let idp = std.meta.declared_use(s, "ecs.id_push")?
+    let idd = std.meta.declared_use(s, "ecs.id_drop")?
+    let idm = std.meta.declared_use(s, "ecs.id_move")?
+    let push = std.meta.declared_use(s, "ecs.col_push")?
+    let drop = std.meta.declared_use(s, "ecs.col_drop")?
+    let mv = std.meta.declared_use(s, "ecs.col_move")?
+    let get = std.meta.declared_use(s, "ecs.col_get")?
+    let set = std.meta.declared_use(s, "ecs.col_set")?
+    let b = std.meta.builder(s)
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    let p3 = std.meta.param(mut b, 3)
+    let p4 = std.meta.param(mut b, 4)
+    let inits: Vec<std.meta.FieldInit> = [
+        std.meta.FieldInit { name: "head", value: quote { $head($p0) } },
+    ]
+    let pushes: Vec<std.meta.Expr> = []
+    let drops: Vec<std.meta.Expr> = []
+    let moves: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.MatchArm> = []
+    let paths: Vec<std.meta.MatchArm> = []
+    let infos: Vec<std.meta.MatchArm> = []
+    let gets: Vec<std.meta.MatchArm> = []
+    let sets: Vec<std.meta.MatchArm> = []
+    for i in 1..fields.len() {
+        let f = fields[i]
+        let .Some(cty) = std.meta.instance_item(s, f.ty, "ecs.Col") else {
+            fail std.meta.Refused { field: f.name.clone(), reason: "every column must be `ecs.Col<Component>`" }
+        }
+        let bit = std.meta.u64_lit(mut b, i - 1)
+        for j in 0..i {
+            if fields[j].name == f.name { fail std.meta.Refused { field: f.name.clone(), reason: "duplicate component column" } }
+        }
+        let init = std.meta.FieldInit { name: f.name.clone(), value: quote { $fresh::<$(cty)>() } }
+        inits.push(init)
+        let src: std.meta.Expr = quote { $p0.$(f.name) }
+        let dst: std.meta.Expr = quote { $p2.$(f.name) }
+        pushes.push(quote { $push(mut $src, $p0.head, $bit) })
+        drops.push(quote { $drop(mut $src, $p1) })
+        moves.push(quote { $mv(mut $src, $p1, mut $dst, $p2.head, $bit) })
+        let a = std.meta.push_pat(mut b, .U64 { value: i - 1 })
+        names.push(std.meta.arm(mut b, a, quote { $(f.name) }))
+        let path_bit = std.meta.push_pat(mut b, .U64 { value: i - 1 })
+        paths.push(std.meta.arm(mut b, path_bit, quote { $refl.type_path::<$(cty)>() }))
+        let c = std.meta.push_pat(mut b, .U64 { value: i - 1 })
+        infos.push(std.meta.arm(mut b, c, quote { $refl.fields::<$(cty)>() }))
+        let d = std.meta.push_pat(mut b, .U64 { value: i - 1 })
+        gets.push(std.meta.arm(mut b, d, quote { $get($src, $p2, $p3) }))
+        let e = std.meta.push_pat(mut b, .U64 { value: i - 1 })
+        sets.push(std.meta.arm(mut b, e, quote { $set(mut $src, $p2, $p3, $p4) }))
+    }
+    let w = std.meta.wild_pat(mut b)
+    names.push(std.meta.arm(mut b, w, quote { "" }))
+    let rest = std.meta.wild_pat(mut b)
+    paths.push(std.meta.arm(mut b, rest, quote { "" }))
+    let w2 = std.meta.wild_pat(mut b)
+    infos.push(std.meta.arm(mut b, w2, quote { [] }))
+    let w3 = std.meta.wild_pat(mut b)
+    gets.push(std.meta.arm(mut b, w3, quote { $none_() }))
+    let w4 = std.meta.wild_pat(mut b)
+    sets.push(std.meta.arm(mut b, w4, quote { false }))
+    let make = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: inits })
+    let count = std.meta.u64_lit(mut b, fields.len() - 1)
+    let push_body = std.meta.block_tail(mut b, pushes, quote { $idp(mut $p0.head, $p1) })
+    let drop_body = std.meta.block_tail(mut b, drops, quote { $idd(mut $p0.head, $p1) })
+    let move_body = std.meta.block_tail(mut b, moves, quote { $idm(mut $p0.head, $p1, mut $p2.head) })
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "extend", overflow:.Default, body:quote { $extend(mut $p0.head,$p1) } },
+        std.meta.ImplFn { name: "make", overflow: .Default, body: make },
+        std.meta.ImplFn { name: "head", overflow: .Default, body: quote { $p0.head } },
+        std.meta.ImplFn { name: "push_row", overflow: .Default, body: push_body },
+        std.meta.ImplFn { name: "drop_row", overflow: .Default, body: drop_body },
+        std.meta.ImplFn { name: "move_row", overflow: .Default, body: move_body },
+        std.meta.ImplFn { name: "comp_count", overflow: .Default, body: count },
+        std.meta.ImplFn { name: "comp_name", overflow: .Default, body: quote { match $p0 { ..$names } } },
+        std.meta.ImplFn { name: "comp_type", overflow: .Default, body: quote { match $p0 { ..$paths } } },
+        std.meta.ImplFn { name: "comp_fields", overflow: .Default, body: quote { match $p0 { ..$infos } } },
+        std.meta.ImplFn { name: "get", overflow: .Default, body: quote { match $p1 { ..$gets } } },
+        std.meta.ImplFn { name: "set", overflow: .Default, body: quote { match $p1 { ..$sets } } },
+    ])
+}
+
+/// Resolve a reflected type independently of the scene key chosen for it.
+pub fn column_bit<T: Table, C: Reflect>() -> Option<u64> {
+    let path = Reflect.type_path<C>()
+    for bit in 0..Table.comp_count<T>() {
+        if Table.comp_type<T>(bit) == path { return .Some(bit) }
+    }
+    .None
+}

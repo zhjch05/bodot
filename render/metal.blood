@@ -1,0 +1,130 @@
+/// Metal, bound directly from Blood: every call below is one Objective-C message send or C call.
+/// There is no C, Swift or Objective-C shim in the engine.
+namespace render
+
+/// Any Metal object. Nil never reaches this type; fallible calls return `Option<Obj>`.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) pub struct Clear { r: f64, g: f64, b: f64, a: f64 }
+@derive(Copy) @repr(C) pub struct Size3 { w: u64, h: u64, d: u64 }
+@derive(Copy) @repr(C) pub struct Region { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+
+pub fn Obj.address(o: Obj) -> u64 { o.raw }
+
+pub extern service Mtl {
+    @objc_class("NSColor") fn color_class() -> Obj
+    @objc("whiteColor") fn white(c: Obj) -> Obj
+    @objc_class("NSFont") fn font_class() -> Obj
+    @objc("systemFontOfSize:") fn font(c: Obj, size: f64) -> Obj
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Obj
+    @objc("setObject:forKey:") fn put(d: Obj, value: Obj, key: Obj)
+    @objc_class("NSAttributedString") fn attributed_class() -> Obj
+    @objc("initWithString:attributes:") fn attributed(o: Obj, s: Obj, attrs: Obj) -> Obj
+    fn line(s: Obj) -> Option<Obj> = "CTLineCreateWithAttributedString"
+    fn line_width(line: Obj, ascent: u64, descent: u64, leading: u64) -> f64 = "CTLineGetTypographicBounds"
+    fn draw_line(line: Obj, context: Obj) = "CTLineDraw"
+    fn rgb() -> Obj = "CGColorSpaceCreateDeviceRGB"
+    fn free_rgb(rgb: Obj) = "CGColorSpaceRelease"
+    fn bitmap(@ptr mut pixels: [u8], w: u64, h: u64, bits: u64, stride: u64, rgb: Obj, info: u32) -> Option<Obj> = "CGBitmapContextCreate"
+    fn baseline(context: Obj, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn free_context(context: Obj) = "CGContextRelease"
+    fn free_line(line: Obj) = "CFRelease"
+
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> Option<Obj> = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Obj) = "objc_autoreleasePoolPop"
+
+    fn copy(dst: std.ffi.MutPtr<u8>, @ptr src: [Inst], n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy"
+
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("MTLTextureDescriptor") fn tex_class() -> Obj
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> Obj
+    @objc_class("MTLRenderPipelineDescriptor") fn pipe_class() -> Obj
+    @objc_class("MTLDepthStencilDescriptor") fn depth_class() -> Obj
+
+    @objc("alloc") fn alloc(c: Obj) -> Obj
+    @objc("new") fn new(c: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("initWithBytes:length:encoding:") fn string_init(o: Obj, s: [u8], encoding: u64) -> Obj
+    @objc("localizedDescription") fn describe(e: Obj) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.CStr
+    @objc("name") fn name(d: Obj) -> Obj
+
+    @objc("newCommandQueue") fn queue(d: Obj) -> Obj
+    @objc("commandBuffer") fn commands(q: Obj) -> Obj
+    @objc("commit") fn commit(c: Obj)
+    @objc("waitUntilCompleted") fn wait(c: Obj)
+    @objc("GPUStartTime") fn gpu_start(c: Obj) -> f64
+    @objc("GPUEndTime") fn gpu_end(c: Obj) -> f64
+
+    @objc("newLibraryWithSource:options:error:") fn library(d: Obj, src: Obj, options: Option<Obj>, mut err: u64) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(l: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn compute_state(d: Obj, f: Obj, mut err: u64) -> Option<Obj>
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn render_state(d: Obj, desc: Obj, mut err: u64) -> Option<Obj>
+    @objc("setVertexFunction:") fn set_vs(p: Obj, f: Obj)
+    @objc("setFragmentFunction:") fn set_fs(p: Obj, f: Option<Obj>)
+    @objc("setRasterSampleCount:") fn set_samples(p: Obj, n: u64)
+    @objc("setDepthAttachmentPixelFormat:") fn set_depth_format(p: Obj, f: u64)
+    @objc("setPixelFormat:") fn set_format(a: Obj, f: u64)
+    @objc("setBlendingEnabled:") fn set_blend(a: Obj, on: bool)
+    @objc("setSourceRGBBlendFactor:") fn set_blend_src(a: Obj, f: u64)
+    @objc("setDestinationRGBBlendFactor:") fn set_blend_dst(a: Obj, f: u64)
+    @objc("setSourceAlphaBlendFactor:") fn set_blend_src_a(a: Obj, f: u64)
+    @objc("setDestinationAlphaBlendFactor:") fn set_blend_dst_a(a: Obj, f: u64)
+    @objc("setDepthCompareFunction:") fn set_compare(d: Obj, f: u64)
+    @objc("setDepthWriteEnabled:") fn set_depth_write(d: Obj, on: bool)
+    @objc("newDepthStencilStateWithDescriptor:") fn depth_state(d: Obj, desc: Obj) -> Obj
+
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn tex_desc(c: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj
+    @objc("setTextureType:") fn set_tex_type(d: Obj, t: u64)
+    @objc("setArrayLength:") fn set_array(d: Obj, n: u64)
+    @objc("setSampleCount:") fn set_tex_samples(d: Obj, n: u64)
+    @objc("setUsage:") fn set_usage(d: Obj, u: u64)
+    @objc("setStorageMode:") fn set_storage(d: Obj, m: u64)
+    @objc("newTextureWithDescriptor:") fn texture(d: Obj, desc: Obj) -> Obj
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read_pixels(t: Obj, @ptr mut out: [u8], row: u64, move from: Region, level: u64)
+    @objc("newBufferWithLength:options:") fn buffer(d: Obj, len: u64, options: u64) -> Obj
+    @objc("newBufferWithBytes:length:options:") fn buffer_f32(d: Obj, @ptr data: [f32], len: u64, options: u64) -> Obj
+    @objc("newBufferWithBytes:length:options:") fn buffer_u32(d: Obj, @ptr data: [u32], len: u64, options: u64) -> Obj
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write_pixels(t: Obj, move to: Region, level: u64, @ptr data: [u8], row: u64)
+    @objc("blitCommandEncoder") fn blit(c: Obj) -> Obj
+    @objc("generateMipmapsForTexture:") fn make_mips(e: Obj, t: Obj)
+    @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
+
+    @objc("renderPassDescriptor") fn pass(c: Obj) -> Obj
+    @objc("colorAttachments") fn colors(p: Obj) -> Obj
+    @objc("depthAttachment") fn depth(p: Obj) -> Obj
+    @objc("objectAtIndexedSubscript:") fn at(a: Obj, i: u64) -> Obj
+    @objc("setTexture:") fn set_target(a: Obj, t: Obj)
+    @objc("setResolveTexture:") fn set_resolve(a: Obj, t: Obj)
+    @objc("setSlice:") fn set_slice(a: Obj, i: u64)
+    @objc("setLoadAction:") fn set_load(a: Obj, v: u64)
+    @objc("setStoreAction:") fn set_store(a: Obj, v: u64)
+    @objc("setClearColor:") fn set_clear(a: Obj, move c: Clear)
+    @objc("setClearDepth:") fn set_clear_depth(a: Obj, d: f64)
+
+    @objc("renderCommandEncoderWithDescriptor:") fn render(c: Obj, p: Obj) -> Obj
+    @objc("computeCommandEncoder") fn compute(c: Obj) -> Obj
+    @objc("endEncoding") fn end(e: Obj)
+    @objc("setRenderPipelineState:") fn use_render(e: Obj, p: Obj)
+    @objc("setComputePipelineState:") fn use_compute(e: Obj, p: Obj)
+    @objc("setDepthStencilState:") fn use_depth(e: Obj, s: Obj)
+    @objc("setCullMode:") fn cull(e: Obj, m: u64)
+    @objc("setFrontFacingWinding:") fn winding(e: Obj, w: u64)
+    @objc("setDepthClipMode:") fn depth_clip(e: Obj, m: u64)
+    @objc("setDepthBias:slopeScale:clamp:") fn depth_bias(e: Obj, b: f32, slope: f32, clamp: f32)
+    @objc("setVertexBuffer:offset:atIndex:") fn vs_buffer(e: Obj, b: Obj, at: u64, i: u64)
+    @objc("setFragmentBuffer:offset:atIndex:") fn fs_buffer(e: Obj, b: Obj, at: u64, i: u64)
+    @objc("setVertexBytes:length:atIndex:") fn vs_bytes(e: Obj, @ptr word: [u32], len: u64, i: u64)
+    @objc("setFragmentTexture:atIndex:") fn fs_texture(e: Obj, t: Obj, i: u64)
+    @objc("setBuffer:offset:atIndex:") fn cs_buffer(e: Obj, b: Obj, at: u64, i: u64)
+    @objc("setBytes:length:atIndex:") fn cs_bytes(e: Obj, @ptr word: [u32], len: u64, i: u64)
+    @objc("setTexture:atIndex:") fn cs_texture(e: Obj, t: Obj, i: u64)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move n: Size3, move group: Size3)
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:") fn draw(e: Obj, prim: u64, start: u64, n: u64, instances: u64)
+    @objc("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:") fn draw_indexed(e: Obj, prim: u64, n: u64, ty: u64, ix: Obj, at: u64, instances: u64, base: i64, first: u64)
+    @objc("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:") fn draw_indirect(e: Obj, prim: u64, ty: u64, ix: Obj, at: u64, args: Obj, args_at: u64)
+}
+
+/// Copies `s` into an `NSString` owned by the caller.
+pub fn ns(s: str) -> Obj needs { Mtl } { Mtl.string_init(Mtl.alloc(Mtl.string_class()), std.bytes.of_str(s).view_of(), 4) }

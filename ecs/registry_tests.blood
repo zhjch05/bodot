@@ -1,0 +1,26 @@
+namespace ecs
+
+struct Speed { value: f32 }
+struct Active {}
+
+@derive(ecs.Queries)
+struct Callbacks {
+    run: fn(Active, mut Speed) -> (),
+    observe: fn(Speed) -> (),
+}
+
+test "query discovery includes markers and shares a column across callbacks" {
+    let storage = Callbacks.Storage { active: Col.new<Active>(), speed: Col.new<Speed>() }
+    assert storage.active.len() == 0 && storage.speed.len() == 0
+}
+
+@derive(ecs.Queries)
+fn adjust(_active: Active, mut speed: Speed) { speed.value += 1.0 }
+
+test "a gameplay function discovers its own columns" {
+    let storage = adjust.Storage { active: Col.new<Active>(), speed: Col.new<Speed>() }
+    assert storage.active.len() == 0 && storage.speed.len() == 0
+    let speed = Speed { value: 2.0 }
+    adjust(Active {}, mut speed)
+    assert speed.value == 3.0
+}

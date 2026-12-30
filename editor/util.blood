@@ -1,0 +1,94 @@
+/// Small helpers the standard library leaves to us.
+namespace bodot
+
+/// Drops the oldest item once `xs` holds more than `max`.
+pub fn cap<T>(mut xs: Vec<T>, max: u64) {
+    if xs.len() <= max || max == 0 { return }
+    // A rotation by one keeps the order; these logs hold at most a few hundred items.
+    for i in 1..xs.len() { xs.swap(i - 1, i) }
+    xs.truncate(max)
+}
+
+/// The words from `from` on.
+pub fn tail(xs: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn text_of(b: std.bytes.Bytes) -> str { try { b.clone().into_str()? } catch { _ => "" } }
+
+pub fn join(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..xs.len() { out = if i == 0 { xs[i].clone() } else { out.concat(sep).concat(xs[i]) } }
+    out
+}
+
+pub fn tail_text(s: str, from: u64) -> str { s[from..s.len].clone() }
+
+pub fn title_case(s: str) -> str {
+    if s == "env" { return "Environment" }
+    if s.len == 0 { return "" }
+    s[0..1].upper().concat(s[1..s.len]).replace("_", " ")
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// 0xFFB04A as "#ffb04a".
+pub fn hex_text(n: u32) -> str {
+    let out = "#"
+    for i in 0..6 {
+        let d = (n >> ((5 - i) * 4).to_u32() & 15).to_u64()
+        out = out.concat(HEX[d..d + 1])
+    }
+    out
+}
+
+pub fn parse_hex(s: str) -> Option<u32> {
+    let t = s.trim().replace("#", "").lower()
+    if t.len != 6 { return .None }
+    let n: u32 = 0
+    for i in 0..6 {
+        let d = HEX.find(t[i..i + 1].clone()) ?? 99
+        if d == 99 { return .None }
+        n = n * 16 + d.to_u32()
+    }
+    .Some(n)
+}
+
+priv fn encode(c: f32) -> f32 { std.f32.pow(std.f32.clamp(c, 0.0, 1.0), 0.45454545) }
+priv fn decode(c: f32) -> f32 { std.f32.pow(std.f32.clamp(c, 0.0, 1.0), 2.2) }
+
+priv fn byte_of(x: f32) -> u32 { (encode(x) * 255.0 + 0.5).to_u32() }
+
+/// Linear colour to 0xRRGGBB.
+pub fn rgb_of(c: math.Vec3) -> u32 {
+    byte_of(c.x) << 16 | byte_of(c.y) << 8 | byte_of(c.z)
+}
+
+pub fn linear_of(n: u32) -> math.Vec3 {
+    math.Vec3.new(decode((n >> 16 & 255).to_f32() / 255.0), decode((n >> 8 & 255).to_f32() / 255.0), decode((n & 255).to_f32() / 255.0))
+}
+
+/// Linear colour to hue, saturation and value, each 0..1, measured on the encoded colour people see.
+pub fn to_hsv(c: math.Vec3) -> (f32, f32, f32) {
+    let r = encode(c.x)
+    let g = encode(c.y)
+    let b = encode(c.z)
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    let d = hi - std.f32.min(r, std.f32.min(g, b))
+    if d < 0.0001 { return (0.0, 0.0, hi) }
+    let h = if hi == r { (g - b) / d } else if hi == g { 2.0 + (b - r) / d } else { 4.0 + (r - g) / d }
+    let t = h / 6.0
+    (t - std.f32.floor(t), d / hi, hi)
+}
+
+pub fn from_hsv(h: f32, s: f32, v: f32) -> math.Vec3 {
+    math.Vec3.new(decode(hsv_part(5.0, h, s, v)), decode(hsv_part(3.0, h, s, v)), decode(hsv_part(1.0, h, s, v)))
+}
+
+priv fn hsv_part(n: f32, h: f32, s: f32, v: f32) -> f32 {
+    let k = n + h * 6.0
+    let m = k - std.f32.floor(k / 6.0) * 6.0
+    v - v * s * std.f32.max(0.0, std.f32.min(1.0, std.f32.min(m, 4.0 - m)))
+}

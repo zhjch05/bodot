@@ -1,0 +1,14 @@
+/// `game`: your game's rules. No host access: input arrives as data, and everything a player sees
+/// leaves as components or `Hud`.
+Package {
+    name: "game"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "ecs" }
+        Dep { name: "parts" }
+        Dep { name: "engine" }
+    ]
+}

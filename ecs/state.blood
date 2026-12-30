@@ -1,0 +1,4 @@
+namespace ecs
+
+/// Reset on play, included in snapshots and isolated between worlds.
+pub struct GameState { pub data: resources.State = resources.State.new(), pub locals: Vec<resources.State> = [] }

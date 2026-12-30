@@ -1,0 +1,112 @@
+namespace render
+
+test "every triangle faces outward and every normal is unit length" {
+    let g = build()
+    assert g.ranges.len() == SHAPE_COUNT * LODS
+    for r in 0..g.ranges.len() {
+        let rg = g.ranges[r]
+        assert rg.count > 0 && rg.count % 3 == 0
+        let k = rg.start.to_u64()
+        while k < (rg.start + rg.count).to_u64() {
+            let p: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+            let n = math.Vec3.ZERO
+            for i in 0..3 {
+                let v = (g.index[k + i].to_i32() + rg.base).to_u64() * 6
+                p[i] = math.Vec3.new(g.verts[v], g.verts[v + 1], g.verts[v + 2])
+                let m = math.Vec3.new(g.verts[v + 3], g.verts[v + 4], g.verts[v + 5])
+                assert std.f32.abs(math.Vec3.length(m) - 1.0) < 0.001
+                assert math.Vec3.length(p[i]) <= RADIUS[r / LODS] + 0.001
+                n = math.Vec3.add(n, m)
+            }
+            let face = math.Vec3.cross(math.Vec3.sub(p[1], p[0]), math.Vec3.sub(p[2], p[0]))
+            // Poles collapse one edge; only triangles with area have a side.
+            if math.Vec3.length(face) > 0.0000001 { assert math.Vec3.dot(face, n) > 0.0 }
+            k += 3
+        }
+    }
+}
+
+test "orthographic projection round trips through a rotated XY camera" {
+    let v = View { eye: math.Vec3.new(4.0, -3.0, 0.0), height: 12.0, rot: math.Quat.from_rotation_z(0.5) }
+    let p = math.Vec3.new(6.0, 1.0, 0.0)
+    let .Some(q) = v.project(p, 1200.0, 600.0) else { assert false; return }
+    let ray = v.ray(q.x, q.y, 1200.0, 600.0)
+    assert math.Vec3.distance(ray.origin, p) < 0.0001 && ray.dir == math.Vec3.NEG_Z
+    assert v.ray(0.0, 0.0, 1200.0, 600.0).dir == ray.dir
+}
+
+test "sprite layout animates, transforms tiles and culls beyond the camera" {
+    let w = ecs.World.new<engine.Table>()
+    let reply = engine.load(mut w, """
+        spawn "Map" atlas.columns=3 tilemap.cells="0,.,2/1" transform.scale=(2,1,1) transform.rotation=(0,0,90)
+        spawn "Coin" atlas.columns=4 atlas.frames=4 atlas.fps=4 transform.position=(0,0,1)
+        spawn "Caption" text2d.value="?!" text2d.align=2 transform.position=(0,0,2)
+        """)
+    assert reply.ok
+    let qs = sprites(w, 0.5, [])
+    assert qs.len() == 6
+    assert qs[3].frame == 2
+    let high = false
+    let right = false
+    for q in qs {
+        if q.center.y > 3.99 { high = true }
+        if q.center.x > 0.99 { right = true }
+        if q.center.z == 2.0 && q.center.x < -1.0 { assert q.frame == 31 }
+    }
+    assert high && right
+    let batches: Vec<Batch> = []
+    let scene = Scene { view: View { eye: math.Vec3.ZERO, height: 4.0 }, time: 0.5, selected: [], strokes: [] }
+    let items = pack_sprites(w, scene, 1.0, [], mut batches)
+    assert items.len() == 5
+    assert batches.len() == 1 && batches[0].count == 5
+}
+
+test "packed texture coordinates preserve origin and size through frame selection" {
+    let w = ecs.World.new<engine.Table>()
+    let r = engine.load(mut w, """
+        spawn "Actor" atlas.rects="0,0,2,3/15,21,4,5" atlas.frames=2 atlas.fps=2
+        spawn "Tiles" atlas.rects="0,0,4,5/bad" tilemap.cells="0,1" transform.position=(0,0,1)
+    """)
+    assert r.ok
+    let q = sprites(w, 0.5, [])
+    assert q.len() == 2 && q[0].packed && q[1].packed
+    assert q[0].grid == (5 << 16 | 4) && q[0].frame == (21 << 16 | 15)
+    assert q[1].frame == 0
+}
+
+test "Unicode lines use shaped widths for both drawing and picking" {
+    let w = ecs.World.new<engine.Table>()
+    let r = engine.load(mut w, """
+        spawn "Sign" text2d.value="湖 é|مرحبا" text2d.align=0
+    """)
+    assert r.ok
+    let sheets: Vec<Sheet> = [Sheet { path: line_key("湖 é"), aspect: 2.5 }, Sheet { path: line_key("مرحبا"), aspect: 3.0 }]
+    let q = sprites(w, 0.0, sheets)
+    assert q.len() == 2
+    for run in q {
+        assert run.center.x == run.x.x
+        if run.sheet == 2 { assert run.center.y == -1.0 && run.x.x == 1.5 }
+    }
+    let v = View { eye: math.Vec3.ZERO, height: 4.0 }
+    let size = math.Vec2.new(800.0,400.0)
+    assert pick_with_sheets(w,v,680.0,300.0,size,sheets) is .Some(_)
+    assert pick_with_sheets(w,v,680.0,200.0,size,sheets) is .None
+}
+
+test "indexed sweeps and lathes preserve winding and reject degenerate paths" {
+    let .Some(g)=tube([math.Vec3.ZERO,math.Vec3.Y,math.Vec3.new(1.0,2.0,0.0)],0.1,8) else { assert false; return }
+    assert g.ranges[0].count==96 && g.verts.len()==27*6
+    for k in 0..g.index.len()/3 {
+        let points:Vec<math.Vec3> = []
+        let n=math.Vec3.ZERO
+        for i in 0..3 {
+            let at=g.index[k*3+i].to_u64()*6
+            points.push(math.Vec3.new(g.verts[at],g.verts[at+1],g.verts[at+2]))
+            n=math.Vec3.new(g.verts[at+3],g.verts[at+4],g.verts[at+5])
+        }
+        assert math.Vec3.dot(n,math.Vec3.cross(math.Vec3.sub(points[1],points[0]),math.Vec3.sub(points[2],points[0])))>0.0
+    }
+    assert tube([math.Vec3.X,math.Vec3.X],1.0,3) is .None
+    assert revolve([],8) is .None
+    assert revolve([[1.0,2.0,1.0,0.0],[1.0,0.0,1.0,0.0]],8) is .Some(r) && r.index.len()==48
+}

@@ -1,0 +1,2 @@
+/// Bodot: a data-first game engine and agentic editor in Blood.
+Workspace { members: [".", "ecs", "components", "resources", "parts", "gltf", "rigid", "engine", "game", "pad", "dialog", "render", "editor", "bench", "games/*"], toolchain: "0.0.26" }

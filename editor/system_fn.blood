@@ -1,0 +1,470 @@
+/// Resolve each parameter separately. Order only affects the final call.
+namespace bodot
+
+pub struct SystemAttrs { pub field: str = "", pub resource: bool = false }
+
+@deriver(bodot.derive_system, attrs: bodot.SystemAttrs, outputs: ["fn {T}_system"], uses: [
+    resources.At, resources.selection, bodot.field_access, resources.peek, resources.defaults, resources.edit, resources.save, resources.inspect,
+    resources.edit_packed, resources.save_packed, resources.inspect_packed,
+    resources.marker, resources.State.set, resources.view_defaults, resources.project, resources.scalar,
+    resources.key, resources.acquire, resources.put, resources.borrow, resources.shared, resources.local,
+    resources.messages, resources.writer, resources.publish,
+    bodot.Query, bodot.Context, bodot.resource_access, bodot.begin_rows, bodot.running,
+    bodot.take_context, bodot.put_context, bodot.entity_at, bodot.row_count,
+    bodot.sparse_access, bodot.sparse_load, bodot.sparse_store, bodot.matches_row,
+    bodot.sparse_group, bodot.sparse_optional, bodot.sparse_release,
+    bodot.RowPools, bodot.take_pools, bodot.put_pools,
+    bodot.builtin_access, bodot.builtin_view,
+    bodot.builtin_optional, bodot.optional_query,
+    bodot.builtin_group, bodot.group_query,
+    bodot.builtin_release,
+    bodot.builtin_swap, ecs.Col, ecs.Col.new, ecs.Col.edit,
+])
+pub trait IntoSystem {}
+
+/// Choose dense storage only if this exact type has a compiled column.
+/// Every other reflected gameplay type uses its world-local sparse pool.
+priv fn component_kind(s: std.meta.Schema, target: std.meta.Def) -> str {
+    for d in s.defs {
+        if d.path != "engine.Table" { continue }
+        let .Struct { fields, .. } = d.shape else { continue }
+        for field in fields {
+            let .Some(item) = std.meta.instance_item(s, field.ty, "ecs.Col") else { continue }
+            let .Named { def, .. } = s.types[item.id] else { continue }
+            if def.id == target.id { return "builtin" }
+        }
+    }
+    "sparse"
+}
+
+struct Binding {
+    name: str,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+}
+
+priv fn wrap(mut b: std.meta.Builder, bindings: Vec<Binding>, tail: std.meta.Expr) -> std.meta.Expr {
+    let body = tail
+    for i in 0..bindings.len() {
+        let x = bindings[bindings.len() - 1 - i]
+        body = std.meta.let_expr(mut b, x.name, x.ty, x.value, body)
+    }
+    body
+}
+
+/// A view parameter depends on the original resource, including for aliases
+/// and scheduler conflicts. Ordinary components named View remain components.
+priv fn view_owner(s: std.meta.Schema, def: std.meta.Def) -> Option<std.meta.Ty> {
+    let info = std.meta.def_info(s, def)
+    let writable = info.path.ends_with(".Mut")
+    if !writable && !info.path.ends_with(".View") { return .None }
+    let .Struct { fields, .. } = info.shape else { return .None }
+    if fields.len() == 0 { return .None }
+    let last = fields[fields.len() - 1]
+    if last.name != "__resource" { return .None }
+    std.meta.instance_item(s, last.ty, if writable { "resources.Write" } else { "resources.Read" })
+}
+
+priv fn bind_view(s: std.meta.Schema, mut b: std.meta.Builder, mut loans: Vec<Binding>, def: std.meta.Def, owner: std.meta.Ty, name: str, init: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail std.meta.Refused { field: name.clone(), reason: "expected a resource view" } }
+    let defaults = std.meta.declared_use(s, "resources.view_defaults")?
+    let read = std.meta.local(mut b, "${name}_read")
+    let fallback = std.meta.local(mut b, "${name}_default")
+    let marker = fields[fields.len() - 1]
+    loans.push(Binding { name: "${name}_read", ty: marker.ty, value: init })
+    loans.push(Binding { name: "${name}_default", ty: owner, value: quote { $defaults::<$(owner)>($read) } })
+    let next = 0u64
+    project_fields(s, mut b, def, read, fallback, mut next, true)?
+}
+
+/// Writable companions own the checked-out fields until the binding returns.
+/// Moving each field keeps the original buffers even across a worker join.
+priv fn bind_mut(s: std.meta.Schema, mut b: std.meta.Builder, mut bindings: Vec<Binding>, mut finish: Vec<std.meta.Expr>, def: std.meta.Def, owner: std.meta.Ty, name: str, init: std.meta.Expr, state: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Named { def: target, .. } = s.types[owner.id] else { fail std.meta.Refused { field: name.clone(), reason: "expected resource type" } }
+    let .Struct { fields, .. } = std.meta.def_info(s, target).shape else { fail std.meta.Refused { field: name.clone(), reason: "expected resource struct" } }
+    let marker = std.meta.declared_use(s, "resources.marker")?
+    let save = std.meta.declared_use(s, "resources.State.set")?
+    let original = std.meta.local(mut b, "${name}_owner")
+    let writable = std.meta.local(mut b, name)
+    bindings.push(Binding { name: "${name}_owner", ty: owner, value: init })
+    let take: Vec<std.meta.FieldInit> = []
+    let give: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let src = std.meta.field_expr(mut b, original, f.name)
+        let dst = std.meta.field_expr(mut b, writable, f.name)
+        take.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.push_expr(mut b, .Move { value: src }) })
+        give.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.push_expr(mut b, .Move { value: dst }) })
+    }
+    take.push(std.meta.FieldInit { name: "__resource", value: quote { $marker::<$(owner)>() } })
+    let restored = std.meta.push_expr(mut b, .StructInit { ty: target, type_args: [], fields: give })
+    finish.push(quote { $save(mut $state, $restored) })
+    std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: take })
+}
+
+priv fn project_fields(s: std.meta.Schema, mut b: std.meta.Builder, def: std.meta.Def, read: std.meta.Expr, fallback: std.meta.Expr, mut next: u64, root: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail std.meta.Refused { field: "", reason: "expected a resource struct" } }
+    let values: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        if root && f.name == "__resource" {
+            values.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $read.clone() } })
+            continue
+        }
+        let default_field = std.meta.field_expr(mut b, fallback, f.name)
+        if s.types[f.ty.id] is .Named { def: child, .. } {
+            let nested = project_fields(s, mut b, child, read, default_field, mut next, false)?
+            values.push(std.meta.FieldInit { name: f.name.clone(), value: nested })
+            continue
+        }
+        let slot = std.meta.u64_lit(mut b, next)
+        next += 1
+        if !resources.direct(s, f.ty) {
+            values.push(std.meta.FieldInit { name: f.name.clone(), value: default_field })
+            continue
+        }
+        let load = std.meta.declared_use(s, if s.types[f.ty.id] is .View { .. } { "resources.project" } else { "resources.scalar" })?
+        values.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $load($read, $slot, $default_field) } })
+    }
+    std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: values })
+}
+
+priv fn leaf_type(s: std.meta.Schema, owner: std.meta.Ty, path: str) -> std.meta.Ty fails { std.meta.Refused } {
+    let ty = owner
+    for part in path.split(".") {
+        let .Some(def) = resources.group_type(s, ty) else { fail std.meta.Refused { field: path.clone(), reason: "expected a resource group" } }
+        let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail std.meta.Refused { field: path.clone(), reason: "expected a resource struct" } }
+        let found = false
+        for f in fields {
+            if f.name == part && f.name != "__shape" { ty = f.ty; found = true; break }
+        }
+        if !found { fail std.meta.Refused { field: path.clone(), reason: "unknown resource field" } }
+    }
+    if resources.group_type(s, ty) is .Some(_) { fail std.meta.Refused { field: path.clone(), reason: "select a leaf inside the resource group" } }
+    ty
+}
+
+priv fn selection_owner(s: std.meta.Schema, def: std.meta.Def) -> Option<std.meta.Ty> {
+    let info = std.meta.def_info(s, def)
+    if !info.path.ends_with(".Mut") && !info.path.ends_with(".View") { return .None }
+    let .Struct { fields, .. } = info.shape else { return .None }
+    if fields.len() == 0 || fields[fields.len()-1].name != "__selection" { return .None }
+    std.meta.instance_item(s, fields[fields.len()-1].ty, "resources.Selection")
+}
+
+/// Every projection uses the same dependency and ownership rules as a single At.
+priv fn bind_leaf(s: std.meta.Schema, mut b: std.meta.Builder, mut keys: Vec<str>, mut inspect: Vec<std.meta.Expr>, mut loans: Vec<Binding>, mut finish: Vec<std.meta.Expr>, item: std.meta.Ty, field: str, leaf: std.meta.Ty, write: bool, borrowed: bool, dest: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Named { def: target, .. } = s.types[item.id] else { fail std.meta.Refused { field: field.clone(), reason: "expected a resource" } }
+    let identity = "shared:${std.meta.def_info(s, target).path}#$field"
+    if resources.overlaps(keys, identity) { fail std.meta.Refused { field: field.clone(), reason: "overlapping $identity" } }
+    keys.push(identity)
+    let query = std.meta.param(mut b, 0)
+    let ctx = std.meta.local(mut b, "context")
+    let register = std.meta.declared_use(s, "bodot.field_access")?
+    let writable = std.meta.bool_lit(mut b, write)
+    inspect.push(quote { $register::<$(item)>(mut $query, $field, $writable) })
+    let suffix = if resources.direct(s, leaf) { "" } else { "_packed" }
+    if borrowed && (write || suffix != "") { fail std.meta.Refused { field: field.clone(), reason: "only native read parameters can borrow a leaf" } }
+    if write {
+        let load = std.meta.declared_use(s, "resources.edit$suffix")?
+        let save = std.meta.declared_use(s, "resources.save$suffix")?
+        finish.push(quote { $save::<$(item), $(leaf)>(mut $ctx.state, $field, mut $dest) })
+        return quote { $load::<$(item), $(leaf)>(mut $ctx.state, $field) }
+    }
+    let load = std.meta.declared_use(s, if borrowed { "resources.peek" } else { "resources.inspect$suffix" })?
+    let defaults = std.meta.declared_use(s, "resources.defaults")?
+    let fallback = quote { $defaults::<$(item)>($ctx.state, $query.shared_state) }
+    if borrowed {
+        let base = "fallback${keys.len()}"
+        loans.push(Binding { name: base.clone(), ty: item, value: fallback })
+        fallback = std.meta.local(mut b, base)
+    }
+    for part in field.split(".") { fallback = std.meta.field_expr(mut b, fallback, part) }
+    quote { $load::<$(item), $(leaf)>($ctx.state, $query.shared_state, $field, $fallback) }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Fn { sig, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "expected system function" } }
+    if !(s.types[sig.return_type.id] is .Unit) || sig.needs.len() != 0 || sig.fails.len() != 0 {
+        fail std.meta.Refused { field: "", reason: "systems must return unit without effects" }
+    }
+    let b = std.meta.builder(s)
+    let q = std.meta.named_ty(mut b, std.meta.declared_use(s, "bodot.Query")?)
+    let params = [std.meta.ParamSig { name: "query", ty: q, attrs: [], refined: .None, convention: .Inout }].to_vec()
+    let query = std.meta.param(mut b, 0)
+    let index = std.meta.local(mut b, "row")
+    let ctx = std.meta.local(mut b, "context")
+    let begin = std.meta.declared_use(s, "bodot.begin_rows")?
+    let running = std.meta.declared_use(s, "bodot.running")?
+    let count = std.meta.declared_use(s, "bodot.row_count")?
+    let entity = std.meta.declared_use(s, "bodot.entity_at")?
+    let fresh = std.meta.declared_use(s, "ecs.Col.new")?
+    let edit = std.meta.declared_use(s, "ecs.Col.edit")?
+    let sparse_count = 0u64
+    let inspect: Vec<std.meta.Expr> = []
+    let locals: Vec<Binding> = []
+    let enter: Vec<std.meta.Expr> = []
+    let pools = std.meta.local(mut b, "pools")
+    let row_values: Vec<Binding> = []
+    let commits: Vec<std.meta.Expr> = []
+    let slices: Vec<Binding> = []
+    let args: Vec<std.meta.CallArg> = []
+    let seen: Vec<u64> = []
+    let commands = false
+    let bindings: Vec<Binding> = []
+    let loans: Vec<Binding> = []
+    let keys: Vec<str> = []
+    let state = false
+    let whole_state = false
+    let ids = false
+    let groups = false
+    let finish: Vec<std.meta.Expr> = []
+    let columns = 0u64
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        let ty = p.ty
+        let .Named { def, .. } = s.types[ty.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected component or injected resource" } }
+        let path = std.meta.def_info(s, def).path
+        let resource_type = std.meta.attr_bool(std.meta.def_attrs(s, def), "resource")?
+        let projection = view_owner(s, def)
+        let selection = selection_owner(s, def)
+        if p.convention is .Move { fail std.meta.Refused { field: p.name.clone(), reason: "borrow system parameters" } }
+        let write = p.convention is .Inout
+        let value = std.meta.unit(mut b)
+        let optional = std.meta.instance_item(s, ty, "std.Option")
+        let rows_type = std.meta.instance_item(s, ty, "bodot.Rows")
+        if optional is .Some(_) || rows_type is .Some(_) {
+            let inner = optional ?? (rows_type ?? ty)
+            let .Named { def: component, .. } = s.types[inner.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected component type" } }
+            let target = std.meta.def_info(s, component).path
+            if seen.contains(component.id) { fail std.meta.Refused { field: p.name.clone(), reason: "duplicate system parameter $target" } }
+            seen.push(component.id)
+            let kind = component_kind(s, component)
+            let access = std.meta.declared_use(s, "bodot.${kind}_access")?
+            let writable = std.meta.bool_lit(mut b, write)
+            inspect.push(quote { $access::<$(inner)>(mut $query, $writable) })
+            if optional is .Some(_) {
+                if write { fail std.meta.Refused { field: p.name.clone(), reason: "Option is a read-only component snapshot" } }
+                columns += 1
+                let mark = std.meta.declared_use(s, "bodot.optional_query")?
+                let fetch = std.meta.declared_use(s, "bodot.${kind}_optional")?
+                inspect.push(quote { $mark(mut $query) })
+                value = if kind == "sparse" {
+                    let slot = std.meta.u64_lit(mut b, sparse_count)
+                    sparse_count += 1
+                    quote { $fetch::<$(inner)>($pools, $query, $index, $slot) }
+                }
+                    else { quote { $fetch::<$(inner)>($query, $index) } }
+            } else {
+                groups = true
+                let mark = std.meta.declared_use(s, "bodot.group_query")?
+                inspect.push(quote { $mark(mut $query) })
+                let gather = std.meta.declared_use(s, "bodot.${kind}_group")?
+                let release = std.meta.declared_use(s, "bodot.${kind}_release")?
+                let name = "group$i"
+                value = std.meta.local(mut b, name)
+                if kind == "sparse" {
+                    let slot = std.meta.u64_lit(mut b, sparse_count)
+                    sparse_count += 1
+                    locals.push(Binding { name, ty, value: quote { $gather::<$(inner)>(mut $query, $slot) } })
+                    finish.push(quote { $release(mut $query, mut $value, $slot) })
+                } else {
+                    locals.push(Binding { name, ty, value: quote { $gather::<$(inner)>(mut $query) } })
+                    finish.push(quote { $release(mut $query, mut $value) })
+                }
+            }
+            args.push(std.meta.CallArg { convention: p.convention, value })
+            continue
+        }
+        if !path.starts_with("resources.") && seen.contains(def.id) { fail std.meta.Refused { field: p.name.clone(), reason: "duplicate system parameter $path" } }
+        seen.push(def.id)
+        if path == "engine.Input" || path == "engine.Time" || path == "ecs.Entity" {
+            if write { fail std.meta.Refused { field: p.name.clone(), reason: "$path is read-only" } }
+            if path == "engine.Input" { value = quote { $query.input } }
+            else if path == "engine.Time" { value = quote { $query.time } }
+            else { ids = true; value = quote { $entity($query, $index) } }
+        } else if path == "engine.Commands" {
+            if !write { fail std.meta.Refused { field: p.name.clone(), reason: "use mut engine.Commands" } }
+            commands = true
+            value = quote { $ctx.commands }
+        } else if resource_type || path.starts_with("resources.") || projection is .Some(_) || selection is .Some(_) {
+            if whole_state || (state && path == "resources.State") {
+                fail std.meta.Refused { field: p.name.clone(), reason: "cannot inject resources.State alongside typed resources" }
+            }
+            state = true
+            whole_state = path == "resources.State"
+            if whole_state { value = quote { $ctx.state } }
+            else {
+                if selection is .Some(spec) {
+                    if write != path.ends_with(".Mut") { fail std.meta.Refused { field: p.name.clone(), reason: "use Projection.View to read or mut Projection.Mut to write" } }
+                    let .Named { def: schema, .. } = s.types[spec.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected projection declaration" } }
+                    let .Struct { fields, .. } = std.meta.def_info(s, schema).shape else { fail std.meta.Refused { field: p.name.clone(), reason: "expected projection fields" } }
+                    let .Struct { fields: output, .. } = std.meta.def_info(s, def).shape else { fail std.meta.Refused { field: p.name.clone(), reason: "expected projection companion" } }
+                    let name = "resource$i"
+                    value = std.meta.local(mut b, name)
+                    let values: Vec<std.meta.FieldInit> = []
+                    for j in 0..fields.len() {
+                        let f = fields[j]
+                        let leaf = resources.resolve_leaf(s, f.ty, f.name)?
+                        let dest = std.meta.field_expr(mut b, value, f.name)
+                        let borrowed = s.types[output[j].ty.id] is .View { .. }
+                        let init = bind_leaf(s, mut b, mut keys, mut inspect, mut loans, mut finish, f.ty, leaf.path, leaf.ty, write, borrowed, dest)?
+                        values.push(std.meta.FieldInit { name: f.name.clone(), value: init })
+                    }
+                    let marker = std.meta.declared_use(s, "resources.selection")?
+                    values.push(std.meta.FieldInit { name: "__selection", value: quote { $marker::<$(spec)>() } })
+                    let init = std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: values })
+                    if write { bindings.push(Binding { name, ty, value: init }) }
+                    else { loans.push(Binding { name, ty, value: init }) }
+                    args.push(std.meta.CallArg { convention: p.convention, value })
+                    continue
+                }
+                if path == "resources.At" || std.meta.is_instance(s, ty, "resources.At", 2) {
+                    let .Named { args: written, .. } = s.types[ty.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected At<T, F>" } }
+                    let types = if written.len() == 2 { written } else { std.meta.def_info(s, def).type_args }
+                    let item = types[0]
+                    let field = std.meta.attr_str(p.attrs, "field", p.name)?
+                    let leaf = leaf_type(s, item, field)?
+                    let name = "resource$i"
+                    value = std.meta.local(mut b, name)
+                    let dest = std.meta.field_expr(mut b, value, "value")
+                    let borrowed = s.types[types[1].id] is .View { .. }
+                    let data = bind_leaf(s, mut b, mut keys, mut inspect, mut loans, mut finish, item, field, leaf, write, borrowed, dest)?
+                    let at = std.meta.declared_use(s, "resources.At")?
+                    let init = std.meta.push_expr(mut b, .StructInit { ty: at, type_args: types.clone(), fields: [std.meta.FieldInit { name: "value", value: data }] })
+                    if borrowed { loans.push(Binding { name, ty, value: init }) }
+                    else { bindings.push(Binding { name, ty, value: init }) }
+                    args.push(std.meta.CallArg { convention: p.convention, value })
+                    continue
+                }
+                let local = path == "resources.Local"
+                let shared = path == "resources.Res"
+                let mutable = projection is .Some(_) && path.ends_with(".Mut")
+                if mutable && !write { fail std.meta.Refused { field: p.name.clone(), reason: "use mut with a resource Mut parameter" } }
+                let borrowed = path == "resources.Read" || (projection is .Some(_) && !mutable)
+                if borrowed && write { fail std.meta.Refused { field: p.name.clone(), reason: "resource views are read-only, use mut with T.Mut to write" } }
+                let reader = path == "resources.Reader"
+                let writer = path == "resources.Writer"
+                if reader && write { fail std.meta.Refused { field: p.name.clone(), reason: "event readers are shared" } }
+                if writer && !write { fail std.meta.Refused { field: p.name.clone(), reason: "event writers require mut" } }
+                let item = projection ?? (std.meta.instance_item(s, ty, path) ?? ty)
+                let .Named { def: target, args } = s.types[item.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected named resource" } }
+                if args.len() != 0 { fail std.meta.Refused { field: p.name.clone(), reason: "use a concrete resource type" } }
+                let prefix = if local { "local" } else if reader || writer { "events" } else { "shared" }
+                let identity = "$prefix:${std.meta.def_info(s, target).path}"
+                if resources.overlaps(keys, identity) { fail std.meta.Refused { field: p.name.clone(), reason: "duplicate $identity" } }
+                keys.push(identity)
+                let key = std.meta.declared_use(s, "resources.key")?
+                let event = std.meta.bool_lit(mut b, reader || writer)
+                let isolated = std.meta.bool_lit(mut b, local)
+                let writable = std.meta.bool_lit(mut b, write)
+                let register = std.meta.declared_use(s, "bodot.resource_access")?
+                inspect.push(quote { $register(mut $query, $key::<$(item)>($event), $writable, $isolated) })
+                let source = if local { quote { $ctx.local } } else { quote { $ctx.state } }
+                let loader = if local { "local" } else if shared { "shared" } else if borrowed { "borrow" } else if reader { "messages" } else if writer { "writer" } else { "acquire" }
+                let load = std.meta.declared_use(s, "resources.$loader")?
+                let init = if writer { quote { $load::<$(item)>() } }
+                    else if reader || borrowed { quote { $load::<$(item)>($source, $query.shared_state) } }
+                    else if local { quote { $load::<$(item)>(mut $source) } }
+                    else { quote { $load::<$(item)>(mut $source, $query.shared_state, $writable) } }
+                let name = "resource$i"
+                value = std.meta.local(mut b, name)
+                if mutable { init = bind_mut(s, mut b, mut bindings, mut finish, def, item, name, init, source)? }
+                else if projection is .Some(_) { init = bind_view(s, mut b, mut loans, def, item, name, init)? }
+                if borrowed { loans.push(Binding { name, ty, value: init }) }
+                else { bindings.push(Binding { name, ty, value: init }) }
+                if writer {
+                    let publish = std.meta.declared_use(s, "resources.publish")?
+                    finish.push(quote { $publish(mut $source, $value) })
+                } else if !reader && !borrowed && !mutable {
+                    let save = std.meta.declared_use(s, "resources.put")?
+                    let data = if local || shared { quote { $value.value } } else { value }
+                    finish.push(quote { $save(mut $source, mut $data, $writable) })
+                }
+            }
+        } else {
+            columns += 1
+            let kind = component_kind(s, def)
+            let access = std.meta.declared_use(s, "bodot.${kind}_access")?
+            let mutable = std.meta.bool_lit(mut b, write)
+            inspect.push(quote { $access::<$(ty)>(mut $query, $mutable) })
+            let slice = std.meta.push_ty(mut b, .Slice { elem: ty })
+            let rows = "rows$i"
+            let source = std.meta.unit(mut b)
+            if kind == "sparse" {
+                let slot = std.meta.u64_lit(mut b, sparse_count)
+                sparse_count += 1
+                let load = std.meta.declared_use(s, "bodot.sparse_load")?
+                let name = "item$i"
+                value = std.meta.local(mut b, name)
+                row_values.push(Binding { name, ty, value: quote { $load::<$(ty)>($pools, $query, $index, $slot) } })
+                if write {
+                    let store = std.meta.declared_use(s, "bodot.sparse_store")?
+                    commits.push(quote { $store(mut $pools, $query, $index, $slot, $value) })
+                }
+                args.push(std.meta.CallArg { convention: p.convention, value })
+                continue
+            } else if write {
+                let swap = std.meta.declared_use(s, "bodot.${kind}_swap")?
+                let col = std.meta.declared_use(s, "ecs.Col")?
+                let storage = std.meta.push_ty(mut b, .Named { def: col, args: [ty] })
+                let name = "column$i"
+                let local = std.meta.local(mut b, name)
+                locals.push(Binding { name, ty: storage, value: quote { $fresh::<$(ty)>() } })
+                enter.push(quote { $swap(mut $query, mut $local) })
+                source = quote { $edit(mut $local) }
+            } else {
+                let view_fn = std.meta.declared_use(s, "bodot.${kind}_view")?
+                source = quote { $view_fn::<$(ty)>($query) }
+            }
+            slices.push(Binding { name: rows.clone(), ty: slice, value: source })
+            let data = std.meta.local(mut b, rows)
+            value = std.meta.push_expr(mut b, .Index { base: data, index })
+        }
+        args.push(std.meta.CallArg { convention: p.convention, value })
+    }
+    if groups && columns != 0 { fail std.meta.Refused { field: "", reason: "use Rows for every component in a grouped query" } }
+    if ids && columns == 0 { fail std.meta.Refused { field: "", reason: "an entity parameter requires a component" } }
+    let call = std.meta.fn_call(mut b, s.target, args)
+    let run = call
+    if columns != 0 {
+        let start = std.meta.u64_lit(mut b, 0)
+        let end: std.meta.Expr = quote { $count($query) }
+        let matches = std.meta.declared_use(s, "bodot.matches_row")?
+        let take = std.meta.declared_use(s, "bodot.take_pools")?
+        let put = std.meta.declared_use(s, "bodot.put_pools")?
+        let storage = std.meta.named_ty(mut b, std.meta.declared_use(s, "bodot.RowPools")?)
+        locals.push(Binding { name: "pools", ty: storage, value: quote { $take(mut $query) } })
+        finish.push(quote { $put(mut $query, mut $pools) })
+        let effects = [call].to_vec()
+        for commit in commits { effects.push(commit) }
+        let work = std.meta.block_stmts(mut b, effects)
+        let body = wrap(mut b, row_values, work)
+        let invoke: std.meta.Expr = quote { if $matches($pools, $query, $index) { $body } }
+        let binder = std.meta.push_pat(mut b, .Bind { name: "row" })
+        let word = std.meta.u64_ty(mut b)
+        run = std.meta.push_expr(mut b, .For { each: std.meta.ForExpr { ty: word, source: .Range { start, end }, binder, else_body: .None, body: invoke } })
+    }
+    let steps = enter.clone()
+    let call_body = wrap(mut b, slices, run)
+    steps.push(wrap(mut b, loans, call_body))
+    for restore in finish { steps.push(restore) }
+    for swap in enter { steps.push(swap) }
+    if state || commands {
+        let take = std.meta.declared_use(s, "bodot.take_context")?
+        let put = std.meta.declared_use(s, "bodot.put_context")?
+        let context = std.meta.named_ty(mut b, std.meta.declared_use(s, "bodot.Context")?)
+        locals.push(Binding { name: "context", ty: context, value: quote { $take(mut $query) } })
+        for binding in bindings { locals.push(binding.clone()) }
+        steps.push(quote { $put(mut $query, mut $ctx) })
+    }
+    let block = std.meta.block_stmts(mut b, steps)
+    let execute = wrap(mut b, locals, block)
+    let deferred = std.meta.bool_lit(mut b, commands)
+    let resource = std.meta.bool_lit(mut b, state)
+    let once = std.meta.bool_lit(mut b, columns == 0)
+    inspect.push(quote { $begin(mut $query, $deferred, $resource, $once, $(info.name)) })
+    let tail: std.meta.Expr = quote { if $running($query) { $execute } }
+    let body = std.meta.block_tail(mut b, inspect, tail)
+    std.meta.items(b, [.Fn { name: "${info.name}_system", params, return_type: sig.return_type, needs: [], overflow: .Default, body }])
+}

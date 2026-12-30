@@ -1,0 +1,2 @@
+/// Games can also declare components next to their systems.
+namespace components

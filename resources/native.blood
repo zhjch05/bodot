@@ -1,0 +1,304 @@
+namespace resources
+
+/// The tag controls destruction and cloning. Payloads keep their native owners.
+pub enum Cell {
+    Vacant, Packed(buf<u8>),
+    U64(u64), I64(i64), U32(u32), I32(i32), F32(f32), F64(f64),
+    Flag(bool), Text(str), Bytes(Vec<u8>), Numbers(Vec<u64>), Samples(Vec<f32>), Strings(Vec<str>),
+}
+
+pub trait Field {
+    fn store(move value: Self) -> Cell
+    fn take(move cell: Cell) -> Self
+    fn borrow(cell: Cell) -> Option<view Self>
+}
+
+impl Field for u64 {
+    fn store(move v: u64) -> Cell { .U64(v) }
+    fn take(move c: Cell) -> u64 { let .U64(v) = move c else { assert false; return 0 }; v }
+    fn borrow(c: Cell) -> Option<view u64> { if c is .U64(v) { return .Some(v) }; .None }
+}
+
+impl Field for f32 {
+    fn store(move v: f32) -> Cell { .F32(v) }
+    fn take(move c: Cell) -> f32 { let .F32(v) = move c else { assert false; return 0.0 }; v }
+    fn borrow(c: Cell) -> Option<view f32> { if c is .F32(v) { return .Some(v) }; .None }
+}
+
+impl Field for Vec<u64> {
+    fn store(move v: Vec<u64>) -> Cell { .Numbers(move v) }
+    fn take(move c: Cell) -> Vec<u64> { let .Numbers(v) = move c else { assert false; return [] }; move v }
+    fn borrow(c: Cell) -> Option<view Vec<u64>> { if c is .Numbers(v) { return .Some(v) }; .None }
+}
+
+pub struct Record {
+    priv fields: Vec<Cell> = [],
+    priv names: Vec<str> = [],
+    priv stamps: Vec<u64> = [],
+}
+
+@deriver(resources.derive_native, uses: [resources.exchange, resources.copy_field, resources.empty_field, resources.exchange_packed, resources.copy_packed])
+pub trait Native {
+    fn empty() -> Self
+    fn exchange(mut value: Self, mut record: Record)
+    fn hydrate(mut value: Self, record: Record)
+    fn snapshot(mut value: Self, record: Record)
+    fn index(name: str) -> u64
+}
+
+pub fn exchange<T: Field + std.Default + std.Storable>(mut record: Record, index: u64, name: str, mut field: T) {
+    let cell = Field.store(std.mem.take(mut field))
+    if index == record.fields.len() { append_cell(mut record, name, move cell); return }
+    field = Field.take<T>(std.mem.replace(mut record.fields[index], move cell))
+}
+
+/// Construct an owned snapshot without duplicating the record or its slot array.
+pub fn copy_field<T: Field + std.Clone + std.Storable>(record: Record, index: u64, mut field: T) {
+    field = Field.take<T>(record.fields[index].clone())
+}
+
+/// Empty field owners avoid rebuilding allocating defaults for populated records.
+pub fn empty_field<T: std.Default>() -> T { std.Default.default<T>() }
+
+/// Plain, non-generic structs are storage groups. Containers such as Vec<T>
+/// remain individual, move-only slots.
+pub fn group_type(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Def> {
+    let .Named { def, args } = s.types[ty.id] else { return .None }
+    let info = std.meta.def_info(s, def)
+    if args.len() != 0 || info.generic_path != "" || info.path.starts_with("std.") { return .None }
+    if info.shape is .Struct { .. } { return .Some(def) }
+    .None
+}
+
+fn append_cell(mut record: Record, name: str, move cell: Cell) {
+    record.names.push(name.clone())
+    record.stamps.push(0)
+    record.fields.push(move cell)
+}
+
+/// Other leaf types need only a Blood codec. Native owners always stay in place.
+pub fn direct(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if s.types[ty.id] is .View { elem } { return direct(s, elem) }
+    if s.types[ty.id] is .Bool || s.types[ty.id] is .Str { return true }
+    if s.types[ty.id] is .Scalar { kind } {
+        return kind == .U64 || kind == .I64 || kind == .U32 || kind == .I32 || kind == .F32 || kind == .F64
+    }
+    let .Some(item) = std.meta.instance_item(s, ty, "std.Vec") else { return false }
+    if s.types[item.id] is .Str { return true }
+    let .Scalar { kind } = s.types[item.id] else { return false }
+    kind == .U8 || kind == .U64 || kind == .F32
+}
+
+pub fn exchange_packed<T: bind.Pack + std.Default + std.Storable>(mut record: Record, index: u64, name: str, mut field: T) {
+    let cell = Cell.Packed(pack(field))
+    if index == record.fields.len() { append_cell(mut record, name, move cell); return }
+    field = decode<T>(std.mem.replace(mut record.fields[index], move cell))
+}
+
+fn decode<T: bind.Pack + std.Default>(cell: Cell) -> T {
+    let .Packed(bytes) = cell else { assert false; return std.Default.default<T>() }
+    let .Some(item) = unpack<T>(bytes.view_of()) else { assert false; return std.Default.default<T>() }
+    move item
+}
+
+pub fn copy_packed<T: bind.Pack + std.Default + std.Storable>(record: Record, index: u64, mut field: T) {
+    field = decode<T>(record.fields[index])
+}
+
+struct Layout {
+    arms: Vec<std.meta.MatchArm> = [],
+    hydrated: Vec<std.meta.Expr> = [],
+    copies: Vec<std.meta.Expr> = [],
+    swaps: Vec<std.meta.Expr> = [],
+    stack: Vec<u64> = [],
+}
+
+priv fn layout(s: std.meta.Schema, mut b: std.meta.Builder, mut plan: Layout, owner: std.meta.Def, base: std.meta.Expr, prefix: str) -> std.meta.Expr fails { std.meta.Refused } {
+    if plan.stack.contains(owner.id) { fail std.meta.Refused { field: prefix.clone(), reason: "recursive resource layout" } }
+    plan.stack.push(owner.id)
+    let .Struct { fields, .. } = std.meta.def_info(s, owner).shape else { fail std.meta.Refused { field: prefix.clone(), reason: "expected a resource struct" } }
+    let empty = std.meta.declared_use(s, "resources.empty_field")?
+    let record = std.meta.param(mut b, 1)
+    let initial: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        if f.name == "__shape" && std.meta.is_instance(s, f.ty, "resources.Shape", 1) { continue }
+        let path = "$prefix${f.name}"
+        let field = std.meta.field_expr(mut b, base, f.name)
+        if group_type(s, f.ty) is .Some(child) {
+            let nested = layout(s, mut b, mut plan, child, field, "$path.")?
+            initial.push(std.meta.FieldInit { name: f.name.clone(), value: nested })
+            continue
+        }
+        if f.may_borrow { fail std.meta.Refused { field: path.clone(), reason: "a stored resource field must own its data, use an owned type instead of a view" } }
+        let ty = f.ty
+        initial.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $empty::<$(ty)>() } })
+        let slot = std.meta.u64_lit(mut b, plan.swaps.len())
+        let native = direct(s, ty)
+        let copy = std.meta.declared_use(s, if native { "resources.copy_field" } else { "resources.copy_packed" })?
+        let swap = std.meta.declared_use(s, if native { "resources.exchange" } else { "resources.exchange_packed" })?
+        if !native { plan.hydrated.push(quote { $copy($record, $slot, mut $field) }) }
+        let pat = std.meta.push_pat(mut b, .Str { value: path.clone() })
+        plan.arms.push(std.meta.arm(mut b, pat, slot))
+        plan.copies.push(quote { $copy($record, $slot, mut $field) })
+        plan.swaps.push(quote { $swap(mut $record, $slot, $path, mut $field) })
+    }
+    let _ = plan.stack.pop() ?? 0
+    std.meta.push_expr(mut b, .StructInit { ty: owner, type_args: [], fields: initial })
+}
+
+pub fn derive_native(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let plan = Layout {}
+    let blank = layout(s, mut b, mut plan, s.target, value, "")?
+    let end = std.meta.u64_lit(mut b, plan.swaps.len())
+    let wildcard = std.meta.wild_pat(mut b)
+    let arms = move plan.arms
+    arms.push(std.meta.arm(mut b, wildcard, end))
+    let hydrated = std.meta.block_stmts(mut b, plan.hydrated)
+    let copy_body = std.meta.block_stmts(mut b, plan.copies)
+    let swap_body = std.meta.block_stmts(mut b, plan.swaps)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "empty", overflow: .Default, body: blank },
+        std.meta.ImplFn { name: "index", overflow: .Default, body: quote { match $value { ..$arms } } },
+        std.meta.ImplFn { name: "hydrate", overflow: .Default, body: hydrated },
+        std.meta.ImplFn { name: "snapshot", overflow: .Default, body: copy_body },
+        std.meta.ImplFn { name: "exchange", overflow: .Default, body: swap_body },
+    ])
+}
+
+impl Field for i64 {
+    fn store(move v: i64) -> Cell { .I64(v) }
+    fn take(move c: Cell) -> i64 { let .I64(v) = move c else { assert false; return 0 }; v }
+    fn borrow(c: Cell) -> Option<view i64> { if c is .I64(v) { return .Some(v) }; .None }
+}
+impl Field for u32 {
+    fn store(move v: u32) -> Cell { .U32(v) }
+    fn take(move c: Cell) -> u32 { let .U32(v) = move c else { assert false; return 0 }; v }
+    fn borrow(c: Cell) -> Option<view u32> { if c is .U32(v) { return .Some(v) }; .None }
+}
+impl Field for i32 {
+    fn store(move v: i32) -> Cell { .I32(v) }
+    fn take(move c: Cell) -> i32 { let .I32(v) = move c else { assert false; return 0 }; v }
+    fn borrow(c: Cell) -> Option<view i32> { if c is .I32(v) { return .Some(v) }; .None }
+}
+impl Field for f64 {
+    fn store(move v: f64) -> Cell { .F64(v) }
+    fn take(move c: Cell) -> f64 { let .F64(v) = move c else { assert false; return 0.0 }; v }
+    fn borrow(c: Cell) -> Option<view f64> { if c is .F64(v) { return .Some(v) }; .None }
+}
+impl Field for bool {
+    fn store(move v: bool) -> Cell { .Flag(v) }
+    fn take(move c: Cell) -> bool { let .Flag(v) = move c else { assert false; return false }; v }
+    fn borrow(c: Cell) -> Option<view bool> { if c is .Flag(v) { return .Some(v) }; .None }
+}
+impl Field for str {
+    fn store(move v: str) -> Cell { .Text(move v) }
+    fn take(move c: Cell) -> str { let .Text(v) = move c else { assert false; return "" }; move v }
+    fn borrow(c: Cell) -> Option<view str> { if c is .Text(v) { return .Some(v) }; .None }
+}
+impl Field for Vec<u8> {
+    fn store(move v: Vec<u8>) -> Cell { .Bytes(move v) }
+    fn take(move c: Cell) -> Vec<u8> { let .Bytes(v) = move c else { assert false; return [] }; move v }
+    fn borrow(c: Cell) -> Option<view Vec<u8>> { if c is .Bytes(v) { return .Some(v) }; .None }
+}
+impl Field for Vec<f32> {
+    fn store(move v: Vec<f32>) -> Cell { .Samples(move v) }
+    fn take(move c: Cell) -> Vec<f32> { let .Samples(v) = move c else { assert false; return [] }; move v }
+    fn borrow(c: Cell) -> Option<view Vec<f32>> { if c is .Samples(v) { return .Some(v) }; .None }
+}
+impl Field for Vec<str> {
+    fn store(move v: Vec<str>) -> Cell { .Strings(move v) }
+    fn take(move c: Cell) -> Vec<str> { let .Strings(v) = move c else { assert false; return [] }; move v }
+    fn borrow(c: Cell) -> Option<view Vec<str>> { if c is .Strings(v) { return .Some(v) }; .None }
+}
+
+/// The marker retains the resource identity even for identical layouts.
+pub struct Write<T> {}
+pub fn marker<T>() -> Write<T> { Write<T> {} }
+
+/// Nested groups publish the type of their borrowed companion in a
+/// zero-sized field. The parent reuses that type, regardless of depth.
+priv fn projected(s: std.meta.Schema, mut b: std.meta.Builder, f: std.meta.Field) -> std.meta.Ty fails { std.meta.Refused } {
+    if group_type(s, f.ty) is .Some(child) {
+        if std.meta.def_info(s, child).shape is .Struct { fields, .. } {
+            for item in fields {
+                if item.name == "__shape" && std.meta.instance_item(s, item.ty, "resources.Shape") is .Some(view) { return view }
+            }
+            for item in fields {
+                let ty = projected(s, mut b, item)?
+                if ty.id != item.ty.id {
+                    let name = std.meta.def_info(s, child).name
+                    fail std.meta.Refused { field: f.name.clone(), reason: "derive resources.Group on $name and use ${name}.Data for a nested group with borrowed fields" }
+                }
+            }
+        }
+        return f.ty
+    }
+    match s.types[f.ty.id] {
+        .Scalar { .. } => f.ty,
+        .Bool => f.ty,
+        _ => std.meta.push_ty(mut b, .View { elem: f.ty }),
+    }
+}
+
+@deriver(resources.derive_view, outputs: ["struct {T}.View", "struct {T}.Mut"], uses: [resources.Read, resources.Write])
+pub trait View {}
+
+pub fn derive_view(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    let fields: Vec<std.meta.StructField> = []
+    let writes: Vec<std.meta.StructField> = []
+    for f in s.fields() {
+        if f.name == "__resource" { fail std.meta.Refused { field: f.name.clone(), reason: "reserved resource view field" } }
+        let ty = projected(s, mut b, f)?
+        fields.push(std.meta.StructField { name: f.name.clone(), ty, private: f.private })
+        writes.push(std.meta.StructField { name: f.name.clone(), ty: f.ty, private: f.private })
+    }
+    let read = std.meta.declared_use(s, "resources.Read")?
+    let write = std.meta.declared_use(s, "resources.Write")?
+    let owner = std.meta.named_ty(mut b, s.target)
+    let marker = std.meta.push_ty(mut b, .Named { def: read, args: [owner] })
+    fields.push(std.meta.StructField { name: "__resource", ty: marker })
+    let writable = std.meta.push_ty(mut b, .Named { def: write, args: [owner] })
+    writes.push(std.meta.StructField { name: "__resource", ty: writable })
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.View", fields },
+        .Struct { name: "${info.name}.Mut", fields: writes },
+    ])
+}
+
+/// Pure type information. Native storage ignores this marker.
+pub struct Shape<T> {}
+
+/// Materialize each nested layout once at its own declaration. Item order
+/// matters because Data refers to the preceding View by its emitted index.
+@deriver(resources.derive_group, outputs: ["struct {T}.View", "struct {T}.Data"], uses: [resources.Shape])
+pub trait Group {}
+
+pub fn derive_group(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    let views: Vec<std.meta.StructField> = []
+    let data: Vec<std.meta.StructField> = []
+    let fields = s.fields()
+    for f in fields {
+        if f.name == "__shape" { fail std.meta.Refused { field: f.name.clone(), reason: "reserved group field" } }
+        let ty = projected(s, mut b, f)?
+        views.push(std.meta.StructField { name: f.name.clone(), ty, private: f.private })
+        let default: Option<std.meta.Expr> = if f.default is .Literal { value } {
+            .Some(std.meta.push_expr(mut b, .Lit { lit: value.clone() }))
+        } else { .None }
+        data.push(std.meta.StructField { name: f.name.clone(), ty: f.ty, private: f.private, default })
+    }
+    let view = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let shape = std.meta.declared_use(s, "resources.Shape")?
+    let marker = std.meta.push_ty(mut b, .Named { def: shape, args: [view] })
+    let init = std.meta.push_expr(mut b, .StructInit { ty: shape, type_args: [view], fields: [] })
+    data.push(std.meta.StructField { name: "__shape", ty: marker, default: .Some(init) })
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.View", fields: views },
+        .Struct { name: "${info.name}.Data", fields: data },
+    ])
+}

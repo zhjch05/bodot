@@ -1,0 +1,16 @@
+version,run,scene,gpu_us,cpu_pack_encode_us,simulation_us,wall_us
+before,1,moonwater,140,17,1,214
+after,1,moonwater,126,18,1,210
+upgraded,1,moonwater,136,19,2,218
+upgraded,2,moonwater,136,19,2,216
+after,2,moonwater,123,20,1,214
+before,2,moonwater,128,20,1,222
+before,3,moonwater,121,19,1,205
+after,3,moonwater,128,19,1,219
+upgraded,3,moonwater,134,19,3,230
+upgraded,4,moonwater,134,19,2,221
+after,4,moonwater,136,18,0,212
+before,4,moonwater,130,17,1,213
+before,5,moonwater,129,17,1,209
+after,5,moonwater,134,18,0,211
+upgraded,5,moonwater,131,19,2,209

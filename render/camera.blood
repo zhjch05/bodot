@@ -1,0 +1,95 @@
+/// View set-up: camera matrices, culling planes and shadow cascades.
+namespace render
+
+/// A viewpoint. The editor camera and an entity with `Camera` both become one of these.
+@derive(Copy)
+pub struct View {
+    pub eye: math.Vec3 = math.Vec3 { x: 0.0, y: 5.0, z: 14.0 },
+    pub rot: math.Quat = math.Quat.IDENTITY,
+    /// Vertical field of view in degrees.
+    pub fov: f32 = 50.0,
+    /// Positive for a planar orthographic view, in world units.
+    pub height: f32 = 0.0,
+    pub grid: f32 = 1.0,
+}
+
+pub const NEAR: f32 = 0.05
+
+pub fn View.fwd(v: View) -> math.Vec3 { math.Quat.mul_vec3(v.rot, math.Vec3.NEG_Z) }
+pub fn View.right(v: View) -> math.Vec3 { math.Quat.mul_vec3(v.rot, math.Vec3.X) }
+pub fn View.up(v: View) -> math.Vec3 { math.Quat.mul_vec3(v.rot, math.Vec3.Y) }
+
+/// World-space ray through a pixel of a `w` by `h` target.
+pub fn View.ray(v: View, x: f32, y: f32, w: f32, h: f32) -> math.Ray {
+    let t = if v.height > 0.0 { v.height * 0.5 } else { std.f32.tan(v.fov * 0.008726646) }
+    let nx = (x / w * 2.0 - 1.0) * t * w / h
+    let ny = (1.0 - y / h * 2.0) * t
+    if v.height > 0.0 {
+        let origin = math.Vec3.add(v.eye, math.Vec3.add(math.Vec3.scale(v.right(), nx), math.Vec3.scale(v.up(), ny)))
+        return math.Ray.new(origin, v.fwd())
+    }
+    let d = math.Vec3.add(v.fwd(), math.Vec3.add(math.Vec3.scale(v.right(), nx), math.Vec3.scale(v.up(), ny)))
+    math.Ray.new(v.eye, math.Vec3.normalize_or_zero(d))
+}
+
+/// Pixel position of a world point, or `.None` when it is behind the camera.
+pub fn View.project(v: View, p: math.Vec3, w: f32, h: f32) -> Option<math.Vec2> {
+    let d = math.Vec3.sub(p, v.eye)
+    let z = math.Vec3.dot(d, v.fwd())
+    if v.height == 0.0 && z < NEAR { return .None }
+    let t = if v.height > 0.0 { v.height * 0.5 } else { std.f32.tan(v.fov * 0.008726646) * z }
+    .Some(math.Vec2.new((math.Vec3.dot(d, v.right()) / (t * w / h) * 0.5 + 0.5) * w, (0.5 - math.Vec3.dot(d, v.up()) / t * 0.5) * h))
+}
+
+pub fn v4(v: math.Vec3, w: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, w]) }
+
+pub fn cols(m: math.Mat4) -> [simd<f32, 4>; 4] {
+    [c4(m.x_axis), c4(m.y_axis), c4(m.z_axis), c4(m.w_axis)]
+}
+
+priv fn c4(v: math.Vec4) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) }
+
+/// Inward-facing frustum planes of a view-projection matrix (Gribb and Hartmann).
+pub fn planes(m: math.Mat4) -> [simd<f32, 4>; 6] {
+    let t = math.Mat4.transpose(m)
+    let row = [t.x_axis, t.y_axis, t.z_axis, t.w_axis]
+    let raw = [
+        math.Vec4.add(row[3], row[0]), math.Vec4.sub(row[3], row[0]),
+        math.Vec4.add(row[3], row[1]), math.Vec4.sub(row[3], row[1]),
+        row[2], math.Vec4.sub(row[3], row[2]),
+    ]
+    let out = [std.simd.f32x4.splat(0.0); 6]
+    for i in 0..6 {
+        let n = std.f32.sqrt(raw[i].x * raw[i].x + raw[i].y * raw[i].y + raw[i].z * raw[i].z)
+        // An infinite projection has no far plane; replace it with one that always passes.
+        out[i] = if n < 0.000001 { std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0]) } else { c4(math.Vec4.scale(raw[i], 1.0 / n)) }
+    }
+    out
+}
+
+/// One shadow cascade: its matrix and the world size of a texel.
+@derive(Copy)
+pub struct Cascade { pub m: math.Mat4, pub texel: f32 }
+
+pub const SHADOW_SIZE: f32 = 2048.0
+
+/// Fits a sphere around a slice of the view and snaps it to whole texels, so shadow edges do not
+/// crawl as the camera moves or turns.
+pub fn cascade(v: View, aspect: f32, near: f32, far: f32, sun: math.Vec3) -> Cascade {
+    let t = if v.height > 0.0 { v.height * 0.5 } else { std.f32.tan(v.fov * 0.008726646) }
+    let half = std.f32.sqrt(1.0 + aspect * aspect) * t * far
+    let mid = (near + far) * 0.5
+    let r = std.f32.ceil(std.f32.sqrt(half * half + (far - mid) * (far - mid)))
+    let texel = 2.0 * r / SHADOW_SIZE
+    let up = if std.f32.abs(sun.y) > 0.98 { math.Vec3.X } else { math.Vec3.Y }
+    let lx = math.Vec3.normalize_or_zero(math.Vec3.cross(up, sun))
+    let ly = math.Vec3.cross(sun, lx)
+    let c = math.Vec3.add(v.eye, math.Vec3.scale(v.fwd(), mid))
+    let x = std.f32.floor(math.Vec3.dot(c, lx) / texel) * texel
+    let y = std.f32.floor(math.Vec3.dot(c, ly) / texel) * texel
+    let snapped = math.Vec3.add(math.Vec3.add(math.Vec3.scale(lx, x), math.Vec3.scale(ly, y)), math.Vec3.scale(sun, math.Vec3.dot(c, sun)))
+    // Casters between the slice and the sun still throw shadows into it.
+    let back = r + 60.0
+    let look = math.Mat4.look_at_rh(math.Vec3.add(snapped, math.Vec3.scale(sun, back)), snapped, up)
+    Cascade { m: math.Mat4.mul(math.Mat4.orthographic_rh_zo(-r, r, -r, r, 0.0, back + r), look), texel }
+}

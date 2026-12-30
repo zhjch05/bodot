@@ -1,0 +1,9 @@
+/// `rigid`: rigid body dynamics. It knows nothing of the ECS: bodies and colliders go in by value
+/// and `engine` moves them to and from components.
+Package {
+    name: "rigid"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "math", source: .Blood }]
+}

@@ -1,0 +1,126 @@
+scene 2 physics
+// Everything the physics does, in one yard. Press Space to play.
+entity sun "Sun" sun sun.color=(1, 0.93, 0.82) sun.intensity=4.4 transform.rotation=(-42, 38, 0)
+entity sky "Sky" env env.zenith=(0.10, 0.20, 0.42) env.horizon=(0.55, 0.58, 0.66) env.ground=(0.14, 0.13, 0.14) env.ambient=0.85
+entity camera "Camera" camera camera.fov=50 transform.position=(0, 8, 22) transform.rotation=(-17, 0, 0)
+entity floor "Floor" mesh.shape=plane transform.scale=(90, 1, 90) material.color=(0.12, 0.13, 0.16) material.roughness=0.5
+entity crate_1 "Crate 1" mesh.shape=cube body transform.position=(-12.36, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_2 "Crate 2" mesh.shape=cube body transform.position=(-11.52, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_3 "Crate 3" mesh.shape=cube body transform.position=(-10.68, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_4 "Crate 4" mesh.shape=cube body transform.position=(-9.84, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_5 "Crate 5" mesh.shape=cube body transform.position=(-9, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_6 "Crate 6" mesh.shape=cube body transform.position=(-8.16, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_7 "Crate 7" mesh.shape=cube body transform.position=(-7.32, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_8 "Crate 8" mesh.shape=cube body transform.position=(-6.48, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_9 "Crate 9" mesh.shape=cube body transform.position=(-5.64, 0.4, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_10 "Crate 10" mesh.shape=cube body transform.position=(-11.94, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_11 "Crate 11" mesh.shape=cube body transform.position=(-11.1, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_12 "Crate 12" mesh.shape=cube body transform.position=(-10.26, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_13 "Crate 13" mesh.shape=cube body transform.position=(-9.42, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_14 "Crate 14" mesh.shape=cube body transform.position=(-8.58, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_15 "Crate 15" mesh.shape=cube body transform.position=(-7.74, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_16 "Crate 16" mesh.shape=cube body transform.position=(-6.9, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_17 "Crate 17" mesh.shape=cube body transform.position=(-6.06, 1.2, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_18 "Crate 18" mesh.shape=cube body transform.position=(-11.52, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_19 "Crate 19" mesh.shape=cube body transform.position=(-10.68, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_20 "Crate 20" mesh.shape=cube body transform.position=(-9.84, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_21 "Crate 21" mesh.shape=cube body transform.position=(-9, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_22 "Crate 22" mesh.shape=cube body transform.position=(-8.16, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_23 "Crate 23" mesh.shape=cube body transform.position=(-7.32, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_24 "Crate 24" mesh.shape=cube body transform.position=(-6.48, 2, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity crate_25 "Crate 25" mesh.shape=cube body transform.position=(-11.1, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_26 "Crate 26" mesh.shape=cube body transform.position=(-10.26, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_27 "Crate 27" mesh.shape=cube body transform.position=(-9.42, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_28 "Crate 28" mesh.shape=cube body transform.position=(-8.58, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_29 "Crate 29" mesh.shape=cube body transform.position=(-7.74, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_30 "Crate 30" mesh.shape=cube body transform.position=(-6.9, 2.8, -3) transform.scale=0.8 material.color=#8b5cff material.roughness=0.55
+entity crate_31 "Crate 31" mesh.shape=cube body transform.position=(-10.68, 3.6, -3) transform.scale=0.8 material.color=#ff4fa3 material.roughness=0.55
+entity crate_32 "Crate 32" mesh.shape=cube body transform.position=(-9.84, 3.6, -3) transform.scale=0.8 material.color=#ff4fa3 material.roughness=0.55
+entity crate_33 "Crate 33" mesh.shape=cube body transform.position=(-9, 3.6, -3) transform.scale=0.8 material.color=#ff4fa3 material.roughness=0.55
+entity crate_34 "Crate 34" mesh.shape=cube body transform.position=(-8.16, 3.6, -3) transform.scale=0.8 material.color=#ff4fa3 material.roughness=0.55
+entity crate_35 "Crate 35" mesh.shape=cube body transform.position=(-7.32, 3.6, -3) transform.scale=0.8 material.color=#ff4fa3 material.roughness=0.55
+entity crate_36 "Crate 36" mesh.shape=cube body transform.position=(-10.26, 4.4, -3) transform.scale=0.8 material.color=#45d18a material.roughness=0.55
+entity crate_37 "Crate 37" mesh.shape=cube body transform.position=(-9.42, 4.4, -3) transform.scale=0.8 material.color=#45d18a material.roughness=0.55
+entity crate_38 "Crate 38" mesh.shape=cube body transform.position=(-8.58, 4.4, -3) transform.scale=0.8 material.color=#45d18a material.roughness=0.55
+entity crate_39 "Crate 39" mesh.shape=cube body transform.position=(-7.74, 4.4, -3) transform.scale=0.8 material.color=#45d18a material.roughness=0.55
+entity crate_40 "Crate 40" mesh.shape=cube body transform.position=(-9.84, 5.2, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_41 "Crate 41" mesh.shape=cube body transform.position=(-9, 5.2, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_42 "Crate 42" mesh.shape=cube body transform.position=(-8.16, 5.2, -3) transform.scale=0.8 material.color=#ff5a3c material.roughness=0.55
+entity crate_43 "Crate 43" mesh.shape=cube body transform.position=(-9.42, 6, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_44 "Crate 44" mesh.shape=cube body transform.position=(-8.58, 6, -3) transform.scale=0.8 material.color=#ffc14d material.roughness=0.55
+entity crate_45 "Crate 45" mesh.shape=cube body transform.position=(-9, 6.8, -3) transform.scale=0.8 material.color=#3cc8ff material.roughness=0.55
+entity mast "Mast" mesh.shape=cylinder collider transform.position=(-15, 5.2, 0.3) transform.scale=(0.35, 10.4, 0.35) material.color=(0.3, 0.32, 0.36)
+entity arm "Arm" mesh.shape=cube collider transform.position=(-12, 10.3, 0.3) transform.scale=(6.4, 0.3, 0.3) material.color=(0.3, 0.32, 0.36)
+entity wrecking_ball "Wrecking ball" mesh.shape=sphere body body.mass=40 body.velocity=(0, 0, 0) joint joint.kind=ball joint.anchor=(0, 2.3, -4.2) transform.position=(-9, 7, 6.2) transform.scale=1.4 material.color=#3a3d44 material.roughness=0.3 material.metallic=1
+entity domino_1 "Domino 1" mesh.shape=cube body body.turn=(0, 0, 0) body.friction=0.4 transform.position=(-2.168, 0.6, -0.881) transform.rotation=(0, -200, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_2 "Domino 2" mesh.shape=cube body body.friction=0.4 transform.position=(-2.346, 0.6, -0.293) transform.rotation=(0, -193.6, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_3 "Domino 3" mesh.shape=cube body body.friction=0.4 transform.position=(-2.457, 0.6, 0.311) transform.rotation=(0, -187.2, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_4 "Domino 4" mesh.shape=cube body body.friction=0.4 transform.position=(-2.499, 0.6, 0.923) transform.rotation=(0, -180.8, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_5 "Domino 5" mesh.shape=cube body body.friction=0.4 transform.position=(-2.474, 0.6, 1.537) transform.rotation=(0, -174.4, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_6 "Domino 6" mesh.shape=cube body body.friction=0.4 transform.position=(-2.38, 0.6, 2.144) transform.rotation=(0, -168, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_7 "Domino 7" mesh.shape=cube body body.friction=0.4 transform.position=(-2.219, 0.6, 2.736) transform.rotation=(0, -161.6, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_8 "Domino 8" mesh.shape=cube body body.friction=0.4 transform.position=(-1.993, 0.6, 3.307) transform.rotation=(0, -155.2, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_9 "Domino 9" mesh.shape=cube body body.friction=0.4 transform.position=(-1.705, 0.6, 3.849) transform.rotation=(0, -148.8, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_10 "Domino 10" mesh.shape=cube body body.friction=0.4 transform.position=(-1.358, 0.6, 4.356) transform.rotation=(0, -142.4, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_11 "Domino 11" mesh.shape=cube body body.friction=0.4 transform.position=(-0.956, 0.6, 4.821) transform.rotation=(0, -136, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_12 "Domino 12" mesh.shape=cube body body.friction=0.4 transform.position=(-0.506, 0.6, 5.238) transform.rotation=(0, -129.6, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_13 "Domino 13" mesh.shape=cube body body.friction=0.4 transform.position=(-0.012, 0.6, 5.602) transform.rotation=(0, -123.2, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_14 "Domino 14" mesh.shape=cube body body.friction=0.4 transform.position=(0.52, 0.6, 5.909) transform.rotation=(0, -116.8, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_15 "Domino 15" mesh.shape=cube body body.friction=0.4 transform.position=(1.083, 0.6, 6.155) transform.rotation=(0, -110.4, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_16 "Domino 16" mesh.shape=cube body body.friction=0.4 transform.position=(1.669, 0.6, 6.337) transform.rotation=(0, -104, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_17 "Domino 17" mesh.shape=cube body body.friction=0.4 transform.position=(2.273, 0.6, 6.452) transform.rotation=(0, -97.6, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_18 "Domino 18" mesh.shape=cube body body.friction=0.4 transform.position=(2.885, 0.6, 6.499) transform.rotation=(0, -91.2, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_19 "Domino 19" mesh.shape=cube body body.friction=0.4 transform.position=(3.498, 0.6, 6.477) transform.rotation=(0, -84.8, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_20 "Domino 20" mesh.shape=cube body body.friction=0.4 transform.position=(4.106, 0.6, 6.388) transform.rotation=(0, -78.4, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_21 "Domino 21" mesh.shape=cube body body.friction=0.4 transform.position=(4.7, 0.6, 6.231) transform.rotation=(0, -72, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_22 "Domino 22" mesh.shape=cube body body.friction=0.4 transform.position=(5.272, 0.6, 6.009) transform.rotation=(0, -65.6, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_23 "Domino 23" mesh.shape=cube body body.friction=0.4 transform.position=(5.816, 0.6, 5.724) transform.rotation=(0, -59.2, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_24 "Domino 24" mesh.shape=cube body body.friction=0.4 transform.position=(6.325, 0.6, 5.381) transform.rotation=(0, -52.8, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity domino_25 "Domino 25" mesh.shape=cube body body.friction=0.4 transform.position=(6.793, 0.6, 4.983) transform.rotation=(0, -46.4, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#2b2e36 material.roughness=0.35
+entity domino_26 "Domino 26" mesh.shape=cube body body.friction=0.4 transform.position=(7.213, 0.6, 4.535) transform.rotation=(0, -40, 0) transform.scale=(0.75, 1.2, 0.16) material.color=#f1ede4 material.roughness=0.35
+entity finger "Finger" mesh.shape=sphere body body.mass=3 transform.position=(-1.76, 1, -2) transform.scale=0.5 material.color=#ff5a3c body.velocity=(-1.4, 0, 3.8)
+entity pivot "Pivot" mesh.shape=cone collider transform.position=(10, 0.45, 3) transform.scale=(1.2, 0.9, 1.2) material.color=(0.3, 0.32, 0.36)
+entity seesaw "Seesaw" mesh.shape=cube body body.mass=4 joint joint.kind=hinge joint.axis=(0, 0, 1) joint.low=-14 joint.high=14 transform.position=(10, 1.02, 3) transform.scale=(5, 0.16, 1.1) material.color=#45d18a
+entity weight "Weight" mesh.shape=cube body body.mass=2 transform.position=(8, 1.5, 3) transform.scale=0.7 material.color=#8b5cff
+entity anvil "Anvil" mesh.shape=cube body body.mass=12 transform.position=(12, 7, 3) transform.scale=0.8 material.color=#3a3d44 material.metallic=1
+entity paddle "Paddle" mesh.shape=cube body body.mass=0 spin.speed=70 transform.position=(9, 0.5, -5) transform.scale=(5, 0.7, 0.35) material.color=#ffc14d
+entity bit_1 "Bit 1" mesh.shape=cylinder body transform.position=(10, 1.6, -5) transform.rotation=(0, 0, 0) transform.scale=0.7 material.color=#ff5a3c material.roughness=0.3
+entity bit_2 "Bit 2" mesh.shape=cone body transform.position=(8.06, 1.95, -4.14) transform.rotation=(40, 25, 0) transform.scale=0.7 material.color=#ffc14d material.roughness=0.3
+entity bit_3 "Bit 3" mesh.shape=torus body transform.position=(9.13, 2.3, -6.52) transform.rotation=(80, 50, 0) transform.scale=0.7 material.color=#3cc8ff material.roughness=0.3
+entity bit_4 "Bit 4" mesh.shape=sphere body transform.position=(10.07, 2.65, -3.61) transform.rotation=(120, 75, 0) transform.scale=0.7 material.color=#8b5cff material.roughness=0.3
+entity bit_5 "Bit 5" mesh.shape=cylinder body transform.position=(7.06, 3, -5.34) transform.rotation=(160, 100, 0) transform.scale=0.7 material.color=#ff4fa3 material.roughness=0.3
+entity bit_6 "Bit 6" mesh.shape=cone body transform.position=(10.85, 3.35, -6.18) transform.rotation=(200, 125, 0) transform.scale=0.7 material.color=#45d18a material.roughness=0.3
+entity bit_7 "Bit 7" mesh.shape=torus body transform.position=(8.38, 3.7, -2.68) transform.rotation=(240, 150, 0) transform.scale=0.7 material.color=#ff5a3c material.roughness=0.3
+entity bit_8 "Bit 8" mesh.shape=sphere body transform.position=(7.8, 4.05, -7.32) transform.rotation=(280, 175, 0) transform.scale=0.7 material.color=#ffc14d material.roughness=0.3
+entity bit_9 "Bit 9" mesh.shape=cylinder body transform.position=(11.65, 4.4, -4.03) transform.rotation=(320, 200, 0) transform.scale=0.7 material.color=#3cc8ff material.roughness=0.3
+entity bit_10 "Bit 10" mesh.shape=cone body transform.position=(6.21, 4.75, -3.85) transform.rotation=(0, 225, 0) transform.scale=0.7 material.color=#8b5cff material.roughness=0.3
+entity bit_11 "Bit 11" mesh.shape=torus body transform.position=(10.37, 5.1, -7.92) transform.rotation=(40, 250, 0) transform.scale=0.7 material.color=#ff4fa3 material.roughness=0.3
+entity bit_12 "Bit 12" mesh.shape=sphere body transform.position=(10.02, 5.45, -1.73) transform.rotation=(80, 275, 0) transform.scale=0.7 material.color=#45d18a material.roughness=0.3
+entity bit_13 "Bit 13" mesh.shape=cylinder body transform.position=(5.87, 5.8, -6.82) transform.rotation=(120, 300, 0) transform.scale=0.7 material.color=#ff5a3c material.roughness=0.3
+entity bit_14 "Bit 14" mesh.shape=cone body transform.position=(12.73, 6.15, -5.82) transform.rotation=(160, 325, 0) transform.scale=0.7 material.color=#ffc14d material.roughness=0.3
+entity bit_15 "Bit 15" mesh.shape=torus body transform.position=(6.69, 6.5, -1.72) transform.rotation=(200, 350, 0) transform.scale=0.7 material.color=#3cc8ff material.roughness=0.3
+entity bit_16 "Bit 16" mesh.shape=sphere body transform.position=(8.46, 6.85, -9.17) transform.rotation=(240, 15, 0) transform.scale=0.7 material.color=#8b5cff material.roughness=0.3
+entity bit_17 "Bit 17" mesh.shape=cylinder body transform.position=(12.36, 7.2, -2.17) transform.rotation=(280, 40, 0) transform.scale=0.7 material.color=#ff4fa3 material.roughness=0.3
+entity bit_18 "Bit 18" mesh.shape=cone body transform.position=(4.42, 7.55, -4.81) transform.rotation=(320, 65, 0) transform.scale=0.7 material.color=#45d18a material.roughness=0.3
+entity hoop "Hoop" mesh.shape=torus collider transform.position=(1, 2.4, -8) transform.scale=(4, 4, 4) material.color=#3cc8ff material.roughness=0.2 material.metallic=0.6
+entity drop_1 "Drop 1" mesh.shape=sphere body body.bounce=0.5 transform.position=(2, 5, -8) transform.scale=0.6 material.color=#ff5a3c material.roughness=0.2
+entity drop_2 "Drop 2" mesh.shape=sphere body body.bounce=0.5 transform.position=(0.41, 5.9, -7.19) transform.scale=0.6 material.color=#ffc14d material.roughness=0.2
+entity drop_3 "Drop 3" mesh.shape=sphere body body.bounce=0.5 transform.position=(0.69, 6.8, -8.95) transform.scale=0.6 material.color=#3cc8ff material.roughness=0.2
+entity drop_4 "Drop 4" mesh.shape=sphere body body.bounce=0.5 transform.position=(1.95, 7.7, -7.69) transform.scale=0.6 material.color=#8b5cff material.roughness=0.2
+entity drop_5 "Drop 5" mesh.shape=sphere body body.bounce=0.5 transform.position=(0.19, 8.6, -7.42) transform.scale=0.6 material.color=#ff4fa3 material.roughness=0.2
+entity drop_6 "Drop 6" mesh.shape=sphere body body.bounce=0.5 transform.position=(1, 9.5, -9) transform.scale=0.6 material.color=#45d18a material.roughness=0.2
+entity drop_7 "Drop 7" mesh.shape=sphere body body.bounce=0.5 transform.position=(1.81, 10.4, -7.41) transform.scale=0.6 material.color=#ff5a3c material.roughness=0.2
+entity drop_8 "Drop 8" mesh.shape=sphere body body.bounce=0.5 transform.position=(0.05, 11.3, -7.7) transform.scale=0.6 material.color=#ffc14d material.roughness=0.2
+entity drop_9 "Drop 9" mesh.shape=sphere body body.bounce=0.5 transform.position=(1.32, 12.2, -8.95) transform.scale=0.6 material.color=#3cc8ff material.roughness=0.2
+entity drop_10 "Drop 10" mesh.shape=sphere body body.bounce=0.5 transform.position=(1.58, 13.1, -7.19) transform.scale=0.6 material.color=#8b5cff material.roughness=0.2
+entity dumbbell "Dumbbell" body body.mass=3 body.turn=(0, 140, 60) transform.position=(2, 6, 4)
+entity bar "Bar" mesh.shape=cylinder collider parent.entity=@dumbbell transform.position=(0, 0, 0) transform.rotation=(0, 0, 90) transform.scale=(0.25, 2.2, 0.25) material.color=#ff4fa3
+entity left "Left" mesh.shape=sphere collider parent.entity=@dumbbell transform.position=(-1.1, 0, 0) transform.scale=0.9 material.color=#ff4fa3
+entity right "Right" mesh.shape=cube collider parent.entity=@dumbbell transform.position=(1.1, 0, 0) transform.scale=0.8 material.color=#ff4fa3
+entity link_1 "Link 1" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) transform.position=(5.5, 7.7, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity link_2 "Link 2" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_1 transform.position=(5.5, 7.1, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity link_3 "Link 3" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_2 transform.position=(5.5, 6.5, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity link_4 "Link 4" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_3 transform.position=(5.5, 5.9, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity link_5 "Link 5" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_4 transform.position=(5.5, 5.3, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity link_6 "Link 6" mesh.shape=cylinder collider.form=capsule body body.mass=0.4 joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_5 transform.position=(5.5, 4.7, -1) transform.scale=(0.16, 0.6, 0.16) material.color=(0.4, 0.42, 0.46) material.metallic=1
+entity lantern "Lantern" mesh.shape=sphere body body.mass=2 body.velocity=(3, 0, 1) joint joint.kind=ball joint.anchor=(0, 0.5, 0) joint.to=@link_6 transform.position=(5.5, 4, -1) transform.scale=0.8 material.color=#ffd7a8 material.emissive=4 light.color=#ffb870 light.intensity=25

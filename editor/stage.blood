@@ -1,0 +1,302 @@
+/// The viewport and what floats over it: tools, compass, messages, the agent's review and prompt.
+namespace bodot
+
+priv fn flip(x: f32, y: f32, w: f32, h: f32, right: bool, low: bool) -> ui.canvas.Pt { ui.canvas.Pt.new(if right { w - x } else { x }, if low { h - y } else { y }) }
+
+/// Fills the four corners with the ground colour so the picture gets round corners.
+priv fn corners(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let r: f32 = 11.0
+    let ink = rgb(GROUND, 1.0)
+    for q in 0..4 {
+        let right = q % 2 == 1
+        let low = q >= 2
+        for i in 0..8 {
+            let s = i.to_f32() / 8.0 * 1.5707963
+            let e = (i + 1).to_f32() / 8.0 * 1.5707963
+            let p: [f32; 6] = [0.0, 0.0, r - r * std.f32.sin(s), r - r * std.f32.cos(s), r - r * std.f32.sin(e), r - r * std.f32.cos(e)]
+            c.tri_solid(flip(p[0], p[1], w, h, right, low), flip(p[2], p[3], w, h, right, low), flip(p[4], p[5], w, h, right, low), ink, 0)
+        }
+    }
+}
+
+pub fn stage(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.stack("stage", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+        if ui.ExternalSlot.new(1) is .Some(slot) {
+            v.image("view", ui.Size { w: a.stage.x, h: a.stage.y }, ui.ImageId.external(slot))
+            if a.gaming() { v.on_input { move ev => play_input(ev) } } else { v.on_input { move ev => steer(ev) } }
+        }
+        v.canvas("corners", ui.Size { w: a.stage.x, h: a.stage.y }, { mut c, _t => corners(mut c, a.stage.x, a.stage.y) })
+        // The frame says who is driving: the agent, the simulation or nobody but you.
+        let busy = a.agent.state == .Building || a.agent.state == .Review || a.agent.state == .Thinking
+        let (hex, alpha): (u32, f32) = if busy { (AMBER, 0.85) } else if a.mode == .Play { (GREEN, 0.75) } else if a.mode == .Pause { (YELLOW, 0.6) } else { (0xFFFFFF, 0.08) }
+        let frame = v.style(ui.Style { border: .Some(rgb(hex, alpha)), border_w: if alpha > 0.1 { 1.5 } else { 1.0 }, radius: 11.0, transition: .Curve(motion.SETTLE.enter) })
+        v.rect("frame", ui.Box { w: px(a.stage.x), h: px(a.stage.y), style: frame })
+        if a.mode != .Edit && a.lens { hud(a, mut v, l) }
+        v.col("hud", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, right: 12.0, top: 12.0, bottom: 14.0 }, align: .Center }) { mut v =>
+            // A running game gets the whole picture.
+            if !a.gaming() {
+                v.row("up", ui.Box { align: .Start }) { mut v =>
+                    tools(a, mut v, l)
+                    v.space()
+                    if !engine.scene_rules(a.w).flat { compass(a, mut v, l) }
+                }
+            }
+            v.space()
+            if a.toast is .Some(t) { toast(mut v, l, t); v.spacer("tg", .Fill, px(8.0)) }
+            if a.gaming() { return }
+            if a.agent.state != .Idle { review(a, mut v, l) } else { ideas(a, mut v, l) }
+            v.spacer("g", .Fill, px(8.0))
+            prompt(a, mut v, l)
+        }
+    }
+}
+
+priv fn tools(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.row("tools", ui.Box { w: .Hug, gap: 1.0, align: .Center, style: l.float }) { mut v =>
+        tap(mut v, l, "q", "cursorarrow", a.tool == .Select, INK, "Select", "Q", .UseTool(.Select))
+        tap(mut v, l, "w", "arrow.up.and.down.and.arrow.left.and.right", a.tool == .Move, INK, "Move", "W", .UseTool(.Move))
+        tap(mut v, l, "e", "arrow.triangle.2.circlepath", a.tool == .Rotate, INK, "Rotate", "E", .UseTool(.Rotate))
+        tap(mut v, l, "r", "arrow.up.left.and.arrow.down.right", a.tool == .Scale, INK, "Scale", "R", .UseTool(.Scale))
+        v.row("gap", ui.Box { w: px(9.0), h: px(16.0), justify: .Center }) { mut v => v.rect("l", ui.Box { w: px(1.0), h: .Fill, style: l.line }) }
+        tap(mut v, l, "n", "dot.squareshape.split.2x2", a.snap, INK, "Snap", "N, or hold ⌘", .Snap)
+        tap(mut v, l, "g", "grid", a.grid, INK, "Grid", "G", .Grid)
+        tap(mut v, l, "f", "viewfinder", false, INK, "Frame selection", "F", .Focus)
+    }
+}
+
+priv const BALL: f32 = 17.0
+priv const DIAL: f32 = 82.0
+
+/// The view compass. Each ball looks along its axis; the far ones are hollow and drawn first.
+priv fn compass(a: App, mut v: ui.View<Msg>, l: Look) {
+    let inv = math.Quat.conjugate(a.view().rot)
+    let dirs: [math.Vec3; 6] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z, math.Vec3.new(-1.0, 0.0, 0.0), math.Vec3.new(0.0, -1.0, 0.0), math.Vec3.new(0.0, 0.0, -1.0)]
+    let seen: Vec<math.Vec3> = []
+    for d in dirs { seen.push(math.Quat.mul_vec3(inv, d)) }
+    let order: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    order.sort_by { x, y => if seen[x].z < seen[y].z { .Less } else { .Greater } }
+    let mid = DIAL * 0.5
+    let arm: f32 = 30.0
+    v.stack("dial", ui.Box { w: px(DIAL), h: px(DIAL) }) { mut v =>
+        v.canvas("arms", ui.Size { w: DIAL, h: DIAL }, { mut c, _t =>
+            for i in 0..3 {
+                let d = seen[i]
+                c.line(ui.canvas.Pt.new(mid, mid), ui.canvas.Pt.new(mid + d.x * arm, mid - d.y * arm), ui.canvas.StrokeStyle { width: 2.0, ink: rgb(AXIS[i], 0.9) })
+            }
+        })
+        for i in order {
+            let d = seen[i]
+            let near = i < 3
+            let s = v.style(ui.Style { corners: .Circle, bg: .Some(if near { rgb(AXIS[i], 1.0) } else { rgb(AXIS[i - 3], 0.28) }), border: .Some(rgb(AXIS[i % 3], 0.9)), hover_border: .Some(rgb(0xFFFFFF, 1.0)), border_w: 1.5, font: ui.Font.sized(10.0, ui.FACE_BOLD), color: .Some(rgb(0x0B0D12, 1.0)) })
+            v.col_at("at", i, ui.Box { w: .Hug, pad: ui.Insets { left: mid + d.x * arm - BALL * 0.5, top: mid - d.y * arm - BALL * 0.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: px(BALL), h: px(BALL), align: .Center, justify: .Center, style: s }) { mut v => if near { word(mut v, "t", ["X", "Y", "Z"][i], s) } }
+                v.on_click(.Aim(i))
+            }
+        }
+    }
+    let _ = l
+}
+
+priv fn toast(mut v: ui.View<Msg>, l: Look, t: Toast) {
+    let (symbol, hex) = match t.tone { .Good => ("checkmark.circle.fill", GREEN), .Info => ("info.circle.fill", BLUE), .Bad => ("exclamationmark.triangle.fill", RED) }
+    v.row("toast", ui.Box { w: .Hug, h: px(32.0), align: .Center, gap: 6.0, pad: sides(10.0, 14.0), style: l.pill }) { mut v =>
+        icon(mut v, "i", symbol, 12.0, hex)
+        word(mut v, "t", clip(t.text, 90), l.ink)
+    }
+}
+
+/// The game's own text, from `game.Hud`.
+priv fn hud(a: App, mut v: ui.View<Msg>, l: Look) {
+    if a.watch { monitor(a, mut v, l); return }
+    let h = a.game.hud
+    let num = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(rgb(INK, 1.0)) })
+    let big = v.style(ui.Style { font: ui.Font.sized(44.0, ui.FACE_BOLD), color: .Some(rgb(0xFFFFFF, 1.0)) })
+    let note = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(rgb(INK, 1.0)) })
+    v.col("game", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
+        if h.score.len > 0 {
+            v.row("s", ui.Box { w: .Hug, h: px(42.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0), style: l.pill }) { mut v =>
+                word(mut v, "n", h.score, num)
+                word(mut v, "c", h.clock, l.mono_dim)
+            }
+        }
+        v.space()
+        if h.title.len > 0 {
+            v.col("t", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(40.0, 24.0), style: l.bar }) { mut v =>
+                word(mut v, "a", h.title, big)
+                word(mut v, "b", h.note, note)
+            }
+        }
+        v.space()
+    }
+}
+
+/// Display the same sample window used by bench --physics.
+priv fn monitor(a: App, mut v: ui.View<Msg>, l: Look) {
+    let ns = a.watch_ns.clone()
+    ns.sort()
+    let n = ns.len()
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x61E4D2, 1.0)) })
+    let name = if a.path.ends_with("2d.bdsn") { "CASCADE  2D" } else if a.path.ends_with("3d.bdsn") { "CASCADE  3D" } else { "PHYSICS" }
+    let rate = if n == 0 { "Warming up" } else {
+        let mid = fixed(ns[n / 2].to_f32() / 1000000.0, 2)
+        let tail = fixed(percentile(ns,95).to_f32() / 1000000.0, 2)
+        "Median $mid ms    P95 $tail ms"
+    }
+    v.col("monitor", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("meter", ui.Box { w: .Hug, h: px(40.0), align: .Center, gap: 18.0, pad: ui.Insets.xy(18.0, 0.0), style: l.pill }) { mut v =>
+            word(mut v, "name", name, title)
+            word(mut v, "live", "${a.bodies.awake} awake    ${a.bodies.contacts} contacts", l.mono)
+            word(mut v, "rate", rate, l.mono)
+        }
+        v.space()
+        v.row("pass", ui.Box { w: .Hug, h: px(32.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: l.pill }) { mut v =>
+            word(mut v, "count", "Run ${a.watch_round}    Tick ${a.watch_tick} / 600    120 Hz", l.mono)
+        }
+    }
+}
+
+/// The engine's code for a key, or nothing for keys games do not get.
+priv fn game_key(k: ui.KeyIn) -> Option<u8> {
+    match k {
+        .Space => .Some(engine.KEY_SPACE), .Enter => .Some(engine.KEY_ENTER),
+        .Up => .Some(engine.KEY_UP), .Down => .Some(engine.KEY_DOWN), .Left => .Some(engine.KEY_LEFT), .Right => .Some(engine.KEY_RIGHT),
+        .Char { ch } => if ch >= 65 && ch <= 90 { .Some((ch + 32).to_u8()) } else if ch > 32 && ch < 127 { .Some(ch.to_u8()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Input for a running game. Escape and ⌘ shortcuts stay with the editor.
+priv fn play_input(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Key { key, .. } => if ev.mods.cmd { .Pass } else if game_key(key) is .Some(k) { .Send(.Key(k, true)) } else { .Pass },
+        .KeyUp { key } => if game_key(key) is .Some(k) { .Send(.Key(k, false)) } else { .Pass },
+        // Letters arrive as text going down and as keys coming up.
+        .Text { text } => if text.len == 1 && game_key(.Char { ch: text.byte(0).to_u32() }) is .Some(k) { .Send(.Key(k, true)) } else { .Pass },
+        .Mods => .Send(.Key(engine.KEY_SHIFT, ev.mods.shift)),
+        .Blur => .Send(.Unfocus),
+        .Down { .. } => .Send(.Look(.Start, ev.x, ev.y)),
+        .Move => .Send(.Look(.Move, ev.x, ev.y)),
+        .Up { .. } => .Send(.Look(.End, ev.x, ev.y)),
+        _ => .Pass,
+    }
+}
+
+/// Viewport gestures, following Blender and Godot: drag orbits, right or middle drag pans, wheel zooms.
+priv fn steer(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = ev.x
+    let y = ev.y
+    match ev.kind {
+        .Down { button, .. } => .Send(.Touch(.Down { x, y, pan: button != .Left || ev.mods.shift && ev.mods.opt, orbit: ev.mods.opt, add: ev.mods.shift || ev.mods.cmd })),
+        .Move => .Send(.Touch(.Move { x, y, snap: ev.mods.cmd })),
+        .Up { .. } => .Send(.Touch(.Up { x, y, add: ev.mods.shift || ev.mods.cmd })),
+        .Cancel => .Send(.Touch(.Up { x: -1.0, y: -1.0, add: true })),
+        .Wheel { dx, dy, .. } => .Send(.Touch(.Wheel { dx, dy, pan: ev.mods.shift })),
+        _ => .Pass,
+    }
+}
+
+/// The agent's mark.
+pub fn spark_badge(mut v: ui.View<Msg>, size: f32) {
+    let s = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(0xFFD08A, 1.0), to: rgb(0xFF8F4A, 1.0), vertical: true, rim_alpha: 0.0 }), corners: .Circle })
+    v.row("spark", ui.Box { w: px(size), h: px(size), align: .Center, justify: .Center, style: s }) { mut v => icon(mut v, "i", "sparkle", size * 0.5, 0x2A1605) }
+}
+
+priv fn prompt(a: App, mut v: ui.View<Msg>, l: Look) {
+    let full = a.agent.prompt.trim().len > 0
+    v.row("ask", ui.Box { max_w: 620.0, h: px(48.0), align: .Center, gap: 9.0, pad: sides(11.0, 9.0), style: if full || a.agent.state != .Idle { l.agent_bar } else { l.bar } }) { mut v =>
+        spark_badge(mut v, 24.0)
+        v.field("prompt", hint(a), a.agent.prompt, ui.FieldSpec { h: px(30.0), style: if a.agent.prompt.len == 0 { l.bare_hint } else { l.bare } }, { move s => .Prompt(move s) })
+        v.on_key(.Enter, ui.Mods {}, .Submit)
+        v.row("who", ui.Box { w: .Hug, h: px(26.0), align: .Center, gap: 5.0, pad: sides(9.0, 9.0), style: l.button }) { mut v =>
+            icon(mut v, "i", if a.agent.remote { "cloud.fill" } else { "bolt.horizontal.fill" }, 10.0, FAINT)
+            word(mut v, "t", if a.agent.remote { "Claude" } else { "Offline planner" }, l.dim)
+        }
+        v.on_click(.Backend)
+        v.row("go", ui.Box { w: px(30.0), h: px(30.0), align: .Center, justify: .Center, style: if full { l.primary } else { l.chip } }) { mut v => icon(mut v, "i", "arrow.up", 13.0, if full { 0x1E1405 } else { FAINT }) }
+        v.on_click(.Submit)
+    }
+}
+
+priv fn hint(a: App) -> str {
+    if a.sel.len() > 0 { return "Change ${about(a)}, or build something new" }
+    "Describe a change to the scene"
+}
+
+/// Requests that fit what is selected, shown while the pointer is near the prompt.
+priv fn ideas(a: App, mut v: ui.View<Msg>, l: Look) {
+    let hud = v.scope_id()
+    if a.agent.prompt.len > 0 || a.mode != .Edit || a.tint is .Some(_) || !(v.hover_within(hud.child("ask")) || v.hover_within(hud.child("ideas"))) { return }
+    let list = if a.sel.len() > 0 { ["Make it gold", "Make it glow", "Make it spin", "Make it twice as big"] } else { ["Make it sunset", "Build a circle of 12 gold pillars", "Drop 60 bouncy balls", "Make it night"] }
+    v.row("ideas", ui.Box { w: .Hug, h: px(34.0), gap: 3.0, align: .Center, style: l.float }) { mut v =>
+        for i in 0..list.len() {
+            v.row_at("i", i, ui.Box { w: .Hug, h: px(26.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: l.button }) { mut v => word(mut v, "t", list[i], l.ink) }
+            v.on_click(.Ask(list[i].clone()))
+        }
+    }
+}
+
+/// A command line in words: symbol, tint, what it acts on, what it does.
+pub fn explain(line: str) -> (str, u32, str, str) {
+    let ts = engine.tokens(line)
+    if ts.len() < 2 { return ("circle", FAINT, line.clone(), "") }
+    let target = ts[1].replace("\"", "")
+    if target == "sel" { target = "Selection" } else if target == "all" { target = "Everything" }
+    else if target.starts_with("with:") { target = "All with ${tail_text(target, 5)}" } else if target.starts_with("shape:") { target = "Every ${tail_text(target, 6)}" }
+    let bits: Vec<str> = []
+    for i in 2..ts.len() {
+        let t = ts[i]
+        let eq = t.find("=") ?? t.len
+        if eq == t.len { bits.push(t.clone()); continue }
+        let how = if eq > 0 && t.byte(eq - 1) == '+' { " by " } else if eq > 0 && t.byte(eq - 1) == '*' { " × " } else { " " }
+        let key = t[0..if how == " " { eq } else { eq - 1 }].clone()
+        let dot = key.find(".") ?? 0
+        if dot > 0 { key = tail_text(key, dot + 1) }
+        let value = t[eq + 1..t.len].clone()
+        bits.push(if key == "shape" { value } else { "$key$how$value" })
+    }
+    let what = join(bits, ", ")
+    match ts[0] {
+        "spawn" => ("plus.circle.fill", GREEN, target, what)
+        "delete" => ("minus.circle.fill", RED, target, "removed")
+        "drop" => ("minus.circle", RED, target, "without $what")
+        "add" => ("plus.circle", GREEN, target, "with $what")
+        _ => ("slider.horizontal.3", BLUE, target, what)
+    }
+}
+
+/// The agent's plan as it runs, then the verdict.
+priv fn review(a: App, mut v: ui.View<Msg>, l: Look) {
+    let g = a.agent
+    let n = g.lines.len()
+    v.col("review", ui.Box { max_w: 620.0, pad: ui.Insets { left: 14.0, right: 12.0, top: 10.0, bottom: 10.0 }, gap: 4.0, style: l.bar }) { mut v =>
+        v.row("h", ui.Box { h: px(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("s", clip(g.summary, 60), l.title)
+            v.space()
+            if g.state == .Review {
+                v.row("no", ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 7.0, pad: sides(11.0, 7.0), style: l.chip }) { mut v => word(mut v, "t", "Reject", l.ink); keycap(mut v, "k", "esc", l) }
+                v.on_click(.Reject)
+                let dark = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x1E1405, 1.0)) })
+                let soft = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0x6B4710, 1.0)) })
+                v.row("yes", ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 7.0, pad: sides(12.0, 10.0), style: l.primary }) { mut v => word(mut v, "t", "Accept", dark); word(mut v, "k", "⌘↩", soft) }
+                v.on_click(.Accept)
+            } else if g.state == .Building { word(mut v, "n", "${g.done} of $n", l.mono_dim) }
+            else { text_button(mut v, "ok", if g.state == .Thinking { "Cancel" } else { "Dismiss" }, l.chip, .Reject) }
+        }
+        if g.state == .Building && n > 0 {
+            let track = v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.09)), corners: .Capsule, clip_children: true })
+            let fill = v.style(ui.Style { bg: .Some(rgb(AMBER, 1.0)), corners: .Capsule })
+            v.row("bar", ui.Box { h: px(3.0), style: track }) { mut v => v.rect("f", ui.Box { w: px(std.f32.min(a.stage.x - 24.0, 620.0) * g.done.to_f32() / n.to_f32()), h: px(3.0), style: fill }) }
+        }
+        // The newest lines while building; the first ones once it is done.
+        let from = if g.state == .Building { g.done.saturating_sub(5) } else { 0 }
+        for i in from..std.num.min(from + 5, n) {
+            let (symbol, hex, target, what) = explain(g.lines[i])
+            v.row_at("l", i, ui.Box { h: px(21.0), align: .Center, gap: 6.0 }) { mut v =>
+                icon(mut v, "i", symbol, 11.0, if i < g.done { hex } else { FAINT })
+                word(mut v, "t", clip(target, 28), if i < g.done { l.ink } else { l.faint })
+                v.text("w", clip(what, 92), l.faint)
+            }
+        }
+        if n > 5 || g.failed > 0 { v.text("more", "${if n > 5 { "and ${n - 5} more. " } else { "" }}${a.h.open.ops.len()} edits, one undo step${if g.failed > 0 { ". ${g.failed} failed, see Console" } else { "" }}", l.faint) }
+    }
+}

@@ -1,0 +1,237 @@
+/// The bottom dock: things to place, how fast it runs and what the engine said.
+namespace bodot
+
+pub fn dock(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.col("dock", ui.Box { h: px(a.lay.dock), style: l.island }) { mut v =>
+        v.row("tabs", ui.Box { h: px(35.0), align: .End, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+            dock_tab(mut v, l, "l", "Library", a.dock == .Library, .Show(.Library))
+            dock_tab(mut v, l, "p", "Profiler", a.dock == .Profiler, .Show(.Profiler))
+            dock_tab(mut v, l, "c", "Console", a.dock == .Console, .Show(.Console))
+            dock_tab(mut v,l,"sprites","Sprites",a.dock==.Sprites,.Show(.Sprites))
+            dock_tab(mut v,l,"tools","Tools",a.dock==.Tools,.Show(.Tools))
+            dock_tab(mut v,l,"issues","Problems",a.dock==.Problems,.CheckScene)
+            v.space()
+            v.row("x", ui.Box { w: .Hug, h: px(34.0), align: .Center }) { mut v => mini(mut v, l, "x", "chevron.down", FAINT, .Toggle(.Bottom)) }
+        }
+        rule(mut v, "r", l)
+        match a.dock {
+            .Sprites => sprite_browser(a,mut v,l)
+            .Tools => workspace_tools(a,mut v,l)
+            .Problems => problems(a,mut v,l)
+            .Library => library(a, mut v, l)
+            .Profiler => profiler(a, mut v, l)
+            .Console => console(a, mut v, l)
+        }
+    }
+}
+
+/// Shapes to add and surfaces to put on the selection.
+priv fn library(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.scroll("lib", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        v.text("a", "Add to the scene", l.caps)
+        v.row("make", ui.Box { gap: 6.0 }) { mut v =>
+            let all = kinds(a)
+            let room = (a.stage.x - 26.0) / all.len().to_f32() - 6.0
+            for i in 0..all.len() {
+                let (label, symbol, _c) = all[i]
+                v.col_at("k", i, ui.Box { h: px(48.0), align: .Center, justify: .Center, gap: 3.0, style: l.tile }) { mut v =>
+                    icon(mut v, "i", symbol, 17.0, if i == 6 { YELLOW } else if i == 7 { PINK } else { 0x8FB0E3 })
+                    if room > 58.0 { word(mut v, "t", label, l.small) }
+                }
+                v.on_click(.Create(i))
+                name_tip(mut v, label)
+            }
+        }
+        v.text("b", if a.sel.len() > 0 { "Paint ${about(a)}" } else { "Materials. Select something to paint it." }, l.caps)
+        v.row("paint", ui.Box { gap: 6.0 }) { mut v =>
+            let all = paints()
+            let fit = (a.stage.x - 26.0) / all.len().to_f32() - 6.0
+            for i in 0..all.len() {
+                let (label, hex, _c) = all[i]
+                v.col_at("p", i, ui.Box { h: px(48.0), align: .Center, justify: .Center, gap: 4.0, style: l.tile }) { mut v =>
+                    ball(mut v, hex, i >= 9)
+                    if fit > 49.0 { word(mut v, "t", label, l.small) }
+                }
+                v.on_click(.Paint(i))
+                name_tip(mut v, label)
+            }
+        }
+    }
+}
+
+priv fn name_tip(mut v: ui.View<Msg>, label: str) {
+    v.on_input { move ev => match ev.kind {
+        .Move => .Send(.Hint(label.clone(), "", ev.rect.x, ev.rect.y - 32.0)),
+        .Leave => .Send(.Unhint),
+        _ => .Pass,
+    } }
+}
+
+/// A lit sphere from two gradients.
+priv fn ball(mut v: ui.View<Msg>, hex: u32, glows: bool) {
+    let c = rgb(hex, 1.0)
+    let body = v.style(ui.Style { corners: .Circle, gradient: .Some(ui.Gradient { from: ui.Color.mix_srgb(c, rgb(0xFFFFFF, 1.0), if glows { 0.55 } else { 0.25 }), to: if glows { c } else { ui.Color.mix_srgb(c, rgb(0x000000, 1.0), 0.68) }, vertical: true, rim_alpha: 0.0 }) })
+    let shine = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from: rgb(0xFFFFFF, 0.6), to: rgb(0xFFFFFF, 0.0), vertical: true, rim_alpha: 0.0 }) })
+    v.stack("ball", ui.Box { w: px(22.0), h: px(22.0) }) { mut v =>
+        v.rect("b", ui.Box { h: .Fill, style: body })
+        v.col("s", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 1.5, bottom: 0.0 } }) { mut v => v.rect("r", ui.Box { w: px(12.0), h: px(8.0), style: shine }) }
+    }
+}
+
+priv fn console(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.scroll("log", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+        let n = a.console.len()
+        for k in 0..std.num.min(n, 80) {
+            let line = a.console[n - 1 - k]
+            v.row_at("e", k, ui.Box { h: px(18.0), align: .Center }) { mut v => v.text("t", clip(line, 140), if line.starts_with("!") { l.mono_bad } else if line.starts_with(">") { l.mono_you } else if k == 0 { l.mono } else { l.mono_dim }) }
+        }
+    }
+    v.row("in", ui.Box { h: px(36.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 6.0 } }) { mut v =>
+        v.field("cmd", "Run a command, such as: set with:light light.intensity*=2", a.command, ui.FieldSpec { h: px(28.0), style: if a.command.len == 0 { l.field_hint } else { l.field } }, { move s => .Command(move s) })
+        v.on_key(.Enter, ui.Mods {}, .RunCommand)
+    }
+}
+
+priv fn profiler(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.row("prof", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+        v.col("nums", ui.Box { w: px(190.0), h: .Fill, gap: 1.0 }) { mut v =>
+            let us = std.num.max(median(a.frame_us), 1)
+            v.row("big", ui.Box { h: px(28.0), align: .Baseline, gap: 5.0 }) { mut v =>
+                word(mut v, "n", "${1000000 / us}", l.big)
+                word(mut v, "t", "frames per second", l.faint)
+            }
+            stat(mut v, l, "0", "Simulation", a.sim_us, GREEN)
+            stat(mut v, l, "1", "Pack instances", a.stats.pack_us, VIOLET)
+            stat(mut v, l, "2", "Encode", a.stats.encode_us, TEAL)
+            stat(mut v, l, "3", "GPU", a.stats.gpu_us, AMBER)
+            v.space()
+            if a.bodies.bodies > 0 {
+                let c = a.bodies
+                v.text("ph", "${count_text(c.awake)} of ${count_text(c.bodies)} bodies awake, ${count_text(c.contacts)} contacts", l.faint)
+            }
+            word(mut v,"p95","p95 µs · n ${a.frame_us.len()} / ${a.gpu_us.len()}",l.faint)
+            word(mut v,"tail","Frame ${percentile(a.frame_us,95)} · GPU ${percentile(a.gpu_us,95)}",l.mono_dim)
+        }
+        v.col("graph", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            v.row("key", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                icon(mut v, "a", "circle.fill", 6.0, BLUE); word(mut v, "b", "Frame", l.faint)
+                icon(mut v, "c", "circle.fill", 6.0, AMBER); word(mut v, "d", "GPU", l.faint)
+                v.space()
+                word(mut v, "e", "line: 8.3 ms, 120 Hz", l.faint)
+            }
+            let w = std.f32.max(a.stage.x - 28.0 - 36.0 - 190.0 - 250.0 - 2.0, 60.0)
+            let h = std.f32.max(a.lay.dock - 35.0 - 24.0 - 26.0, 30.0)
+            v.canvas("g", ui.Size { w, h }, { mut c, _t => graph(a, mut c, w, h) })
+        }
+        v.col("arch", ui.Box { w: px(250.0), h: .Fill, gap: 2.0 }) { mut v =>
+            v.text("h", "Archetypes", l.caps)
+            let big: Vec<u64> = []
+            for i in 0..a.w.tables.len() { if a.w.tables[i].head.ids.len() > 0 { big.push(i) } }
+            big.sort_by { x, y => std.Ord.cmp(a.w.tables[y].head.ids.len(), a.w.tables[x].head.ids.len()) }
+            let fit = std.f32.max((a.lay.dock - 80.0) / 19.0, 1.0).to_u64()
+            for k in 0..std.num.min(big.len(), fit) {
+                let i = big[k]
+                let t = a.w.tables[i]
+                v.row_at("t", i, ui.Box { h: px(17.0), align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("c", clip(components(t.head.mask), 32), l.faint)
+                    v.space()
+                    word(mut v, "n", group3(t.head.ids.len()), l.mono)
+                }
+            }
+        }
+    }
+}
+
+priv fn components(mask: u64) -> str {
+    let out: Vec<str> = []
+    for b in 1..ecs.Table.comp_count<engine.Table>() { if mask & ecs.flag(b) != 0 { out.push(ecs.Table.comp_name<engine.Table>(b).clone()) } }
+    join(out, " ")
+}
+
+priv fn stat(mut v: ui.View<Msg>, l: Look, key: str, label: str, us: u64, hex: u32) {
+    v.row(key, ui.Box { h: px(18.0), align: .Center, gap: 4.0 }) { mut v =>
+        icon(mut v, "i", "circle.fill", 6.0, hex)
+        v.text("l", label, l.dim)
+        v.space()
+        word(mut v, "v", "${fixed(us.to_f32() / 1000.0, 2)} ms", l.mono)
+    }
+}
+
+priv fn y_of(us: u64, top: f32, h: f32) -> f32 { std.f32.max(h - us.to_f32() / 1000.0 / top * h, 1.0) }
+
+/// GPU time as bars, frame time as a line, on a scale that fits all but the slowest few frames.
+priv fn graph(a: App, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let top: f32 = 12.0
+    if a.frame_us.len() > 0 {
+        let s = a.frame_us.clone()
+        s.sort()
+        while s[s.len() * 95 / 100].to_f32() / 900.0 > top && top < 1000.0 { top *= 2.0 }
+    }
+    let step = w / SAMPLES.to_f32()
+    for i in 0..a.gpu_us.len() {
+        let x = (i.to_f32() + 0.5) * step
+        c.line(ui.canvas.Pt.new(x, h), ui.canvas.Pt.new(x, std.f32.min(y_of(a.gpu_us[i], top, h), h - 1.0)), ui.canvas.StrokeStyle { width: std.f32.max(step - 1.5, 1.0), ink: rgb(AMBER, 0.45) })
+    }
+    let y = h - 8.333 / top * h
+    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: veil(0xFFFFFF, 0.28) })
+    for i in 1..a.frame_us.len() {
+        c.line(ui.canvas.Pt.new((i.to_f32() - 0.5) * step, y_of(a.frame_us[i - 1], top, h)), ui.canvas.Pt.new((i.to_f32() + 0.5) * step, y_of(a.frame_us[i], top, h)), ui.canvas.StrokeStyle { width: 1.6, ink: rgb(BLUE, 1.0) })
+    }
+}
+
+fn percentile(xs: Vec<u64>, p: u64) -> u64 {
+    if xs.len()==0 { return 0 }
+    let sorted=xs.clone()
+    sorted.sort()
+    sorted[(std.num.min(100u64,std.num.max(1u64,p))*xs.len()-1)/100]
+}
+
+priv fn problems(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.scroll("issues",ui.Box { h:.Fill,gap:4.0,pad:ui.Insets.all(8.0) }) { mut v =>
+        text_button(mut v,"refresh","Check scene",l.tile,.CheckScene)
+        for i in 0..a.problems.len() {
+            let issue=a.problems[i]
+            v.row_at("issue",i,ui.Box { h:px(25.0),style:l.row }) { mut v =>
+                v.text("text",report(issue),l.mono)
+            }
+            v.on_click(.Locate(issue.entity))
+        }
+        if a.problems.len()==0 { word(mut v,"empty","No problems reported",l.dim) }
+    }
+}
+
+priv fn workspace_tools(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.scroll("tools",ui.Box { h:.Fill,gap:6.0,pad:ui.Insets.all(8.0) }) { mut v =>
+        if a.recover.len>0 {
+            v.row("recover",ui.Box { gap:6.0,align:.Center }) { mut v =>
+                word(mut v,"label","Unsaved scenes found",l.bold)
+                text_button(mut v,"recover","Restore copies",l.accent,.Recover)
+                text_button(mut v,"discard","Discard",l.tile,.DiscardRecovery)
+            }
+        }
+        v.row("file",ui.Box { gap:6.0,align:.Center }) { mut v =>
+            v.field("name","New scene name",a.save_name,ui.FieldSpec { h:px(28.0),style:l.field },{ move s => .SaveName(move s) })
+            text_button(mut v,"as","Save As",l.accent,.SaveAs)
+            text_button(mut v,"all","Save All",l.tile,.SaveAll)
+        }
+        v.row("snap",ui.Box { gap:6.0,align:.Center }) { mut v =>
+            word(mut v,"label","Snap · move, degrees, scale",l.dim)
+            v.field("steps","${a.steps.x}, ${a.steps.y}, ${a.steps.z}",a.step_text,ui.FieldSpec { h:px(28.0),style:l.field },{ move s => .Preferences(move s) })
+            text_button(mut v,"reset","Reset layout",l.tile,.ResetPrefs)
+        }
+        if a.main_pick() is .Some(e) {
+            v.row("parents",ui.Box { gap:6.0,align:.Center }) { mut v =>
+                word(mut v,"p","Parent of ${engine.entity_name(a.w,e)}",l.dim)
+                v.field("search","Search by name",a.parent_query,ui.FieldSpec { h:px(28.0),style:l.field },{ move s => .ParentQuery(move s) })
+                text_button(mut v,"clear","Unparent",l.tile,.Run("reparent #${e.ix} none"))
+            }
+            for row in tree_rows(a.w,a.parent_query,[]) {
+                if row.e==e || a.w.mask(row.e)&engine.TRANSFORM==0 || engine.ancestor(a.w,row.e,e) { continue }
+                v.row_at("candidate",row.e.ix.to_u64(),ui.Box { h:px(24.0),style:l.row }) { mut v =>
+                    word(mut v,"title","Parent to ${row.name}  #${row.e.ix}",l.dim)
+                }
+                v.on_click(.Run("reparent #${e.ix} #${row.e.ix}"))
+            }
+        }
+    }
+}

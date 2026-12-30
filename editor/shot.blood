@@ -1,0 +1,109 @@
+/// Headless rendering: `bodot render out.png`. It is how agents and CI see a scene.
+namespace bodot
+
+/// Simulates `frames` steps of `w` and writes the last one to `path` as PNG.
+pub fn shoot(mut w: ecs.World<engine.Table>, view: render.View, path: str, width: u64, height: u64, frames: u64) -> str
+    needs { render.Mtl, std.Unsafe, std.tasks.Tasks, std.sys.Fs } fails { render.GpuError, std.sys.IoError, image.Error }
+{
+    let r = render.Renderer.new()?
+    let assets: Vec<Asset> = []
+    let notes = ""
+    for path in unloaded(w, assets) { for line in load_asset(mut assets, mut r, path) { notes = notes.concat(line).concat("\n") } }
+    if view.height > 0.0 {
+        let known: Vec<SheetStamp> = []
+        let info: Vec<render.Sheet> = []
+        for line in sync_atlases(w, mut r, mut known, mut info, 0) { notes = notes.concat(line).concat("\n") }
+    }
+    let p = engine.Physics.new()
+    let gpu: Vec<u64> = []
+    let cpu: Vec<u64> = []
+    let t0 = std.perf.now_ns()
+    let sim: u64 = 0
+    for i in 0..frames {
+        let time = i.to_f32() / 60.0
+        let a = std.perf.now_ns()
+        engine.step(mut w, mut p, time, 0.016667)
+        engine.propagate(mut w)
+        sim += std.perf.now_ns() - a
+        let _ = r.render(w, render.Scene { view, time, selected: [], strokes: [] }, width, height)
+        gpu.push(r.stats.gpu_us)
+        cpu.push(r.stats.pack_us + r.stats.encode_us)
+    }
+    let wall = (std.perf.now_ns() - t0) / 1000 / frames
+    let px = r.pixels()
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: px })?)?
+    gpu.sort()
+    cpu.sort()
+    let mid = frames / 2
+    notes.concat("${r.gpu}: ${r.stats.instances} instances, ${r.stats.drawn} drawn, ${r.stats.triangles / 1000}k triangles, ${r.stats.lamps} lights\ngpu ${gpu[mid]} us, cpu pack+encode ${cpu[mid]} us, simulation ${sim / 1000 / frames} us, whole frame $wall us (${1000000 / std.num.max(wall, 1)} fps)")
+}
+
+/// Key transitions are applied before a numbered tick. Zero is the initial state.
+struct KeyChange { tick: u64, key: u8, down: bool }
+fn replay_input(script: str) -> Option<Vec<KeyChange>> {
+    let changes: Vec<KeyChange> = []
+    for line in script.split("\n") {
+        let t = engine.tokens(line.trim())
+        if t.len() == 0 || t[0].starts_with("//") { continue }
+        if t.len() != 3 || t[2] != "down" && t[2] != "up" { return .None }
+        let index = num(t[0],0)
+        let k = match t[1] {
+            "space" => engine.KEY_SPACE, "enter" => engine.KEY_ENTER,
+            "left" => engine.KEY_LEFT, "right" => engine.KEY_RIGHT, "up" => engine.KEY_UP, "down" => engine.KEY_DOWN,
+            "pad_a" => engine.PAD_A,
+            _ => if t[1].len == 1 { t[1].byte(0) } else { 255u8 }
+        }
+        if index == 0 || k > 127 || changes.len() > 0 && changes[changes.len()-1].tick > index { return .None }
+        changes.push(KeyChange { tick:index,key:k,down:t[2]=="down" })
+    }
+    .Some(changes)
+}
+
+fn capture_ticks(project: Project, move w: ecs.World<engine.Table>, fallback: render.View, path: str, width: u64, height: u64, list: str, inputs: str) -> str
+    needs { Scheduler, render.Mtl, std.Unsafe, std.tasks.Tasks, std.sys.Fs } fails { render.GpuError, std.sys.IoError, image.Error, std.Malformed }
+{
+    let times: Vec<u64> = []
+    for item in list.split(",") {
+        let at = num(item.trim(),0xffffffffffffffff)
+        if at == 0xffffffffffffffff || times.contains(at) { fail render.GpuError { why:"invalid or duplicate tick" } }
+        times.push(at)
+    }
+    times.sort()
+    let script = if inputs.len > 0 { std.sys.Fs.read_text(inputs)? } else { "" }
+    let .Some(events) = replay_input(script) else { fail render.GpuError { why:"expected sorted lines of TICK KEY down|up" } }
+    let a = App.new()
+    a.builtin = project.builtin
+    a.w = move w
+    let r = render.Renderer.new()?
+    let p = engine.Physics.new()
+    for file in unloaded(a.w,a.assets) { let _ = load_asset(mut a.assets,mut r,file) }
+    teach(mut a.assets,mut p)
+    start_play(mut a)
+    prepare_simulation(project, mut a, mut p)
+    a.lens = true
+    engine.propagate(mut a.w)
+    let known: Vec<SheetStamp> = []
+    let next: u64 = 0
+    let notes = ""
+    let elapsed:u64=0
+    for at in times {
+        while elapsed < at {
+            while next < events.len() && events[next].tick == elapsed+1 {
+                a.input.set(events[next].key,events[next].down)
+                next += 1
+            }
+            fixed_tick(project, mut a,mut p)
+            elapsed+=1
+        }
+        let v = if engine.first(a.w,engine.CAMERA) is .Some(_) || engine.scene_rules(a.w).flat { a.view() } else { fallback }
+        if v.height > 0.0 { let _ = sync_atlases(a.w,mut r,mut known,mut a.sheets,at) }
+        let _ = r.render(a.w,render.Scene { view:v,time:a.time,selected:[],strokes:[] },width,height)
+        let file = if times.len()==1 { path.clone() } else { path.concat(".$at.png") }
+        let pixels = r.pixels()
+        std.sys.Fs.write_atomic(file,image.png_encode(image.Image { w:width.to_u32(),h:height.to_u32(),pixels })?.view_of())?
+        let meta = "tick $at\nrate 120\ninputs $inputs\ntransitions $next\n$script"
+        std.sys.Fs.write_atomic(file.concat(".txt"),std.bytes.of_str(meta).view_of())?
+        notes = notes.concat("$file tick $at\n")
+    }
+    notes
+}

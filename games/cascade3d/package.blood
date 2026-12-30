@@ -1,0 +1,11 @@
+Package {
+    name: "cascade3d"
+    src: "."
+    entry: "cascade3d.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bodot", allow_ffi: true }
+        Dep { name: "ecs" }
+        Dep { name: "engine" }
+    ]
+}

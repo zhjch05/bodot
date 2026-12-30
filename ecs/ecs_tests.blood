@@ -1,0 +1,368 @@
+namespace ecs
+
+@derive(Copy, ecs.Reflect)
+priv struct Pos { @ecs.Reflect(min: "-5", max: "5") p: math.Vec3 = math.Vec3.ZERO, w: f32 = 1.0 }
+@derive(Copy, ecs.Reflect)
+priv struct Vel { v: math.Vec3 = math.Vec3.ZERO }
+@derive(ecs.Reflect)
+priv struct Label { text: str = "" }
+
+impl std.Default for Pos { fn default() -> Pos { Pos {} } }
+impl std.Default for Vel { fn default() -> Vel { Vel {} } }
+impl std.Default for Label { fn default() -> Label { Label {} } }
+
+@derive(ecs.Table)
+priv struct Tab { head: ecs.Head, pos: Col<Pos>, vel: Col<Vel>, label: Col<Label> }
+
+priv const POS: u64 = 1
+priv const VEL: u64 = 2
+priv const LABEL: u64 = 4
+
+test "spawn, despawn and stale handles" {
+    let w = World.new<Tab>()
+    let a = w.spawn(POS)
+    let b = w.spawn(POS | VEL)
+    assert w.len() == 2 && w.tables.len() == 2
+    assert w.despawn(a) && !w.despawn(a) && !w.alive(a) && w.alive(b)
+    let c = w.spawn(POS)
+    assert c.ix == a.ix && c.gen != a.gen && !w.alive(a) && w.alive(c)
+}
+
+test "moving between archetypes keeps data and patches the swapped row" {
+    let w = World.new<Tab>()
+    let ids: Vec<Entity> = []
+    for i in 0..5 {
+        let e = w.spawn(POS)
+        assert w.set(e, 0, 1, .Float { v: i.to_f32() })
+        ids.push(e)
+    }
+    assert w.insert(ids[1], VEL | LABEL)
+    assert w.mask(ids[1]) == 7
+    for i in 0..5 {
+        let .Some(.Float { v }) = w.get(ids[i], 0, 1) else { assert false; return }
+        assert v == i.to_f32()
+    }
+    assert w.remove(ids[1], VEL) && w.mask(ids[1]) == 5
+    assert w.get(ids[1], 1, 0) is .None
+}
+
+test "revive restores the exact handle" {
+    let w = World.new<Tab>()
+    let a = w.spawn(POS)
+    let _ = w.spawn(POS)
+    assert w.despawn(a)
+    assert w.revive(a, POS | LABEL) && w.alive(a) && !w.revive(a, POS)
+    let c = w.spawn(POS)
+    assert c.ix != a.ix
+}
+
+test "reflection carries names, ranges and values" {
+    assert Tab.comp_count() == 3 && Tab.comp_name(2) == "label" && bit_named<Tab>("vel") == .Some(1)
+    let f = Tab.comp_fields(0)
+    assert f.len() == 2 && f[0].name == "p" && f[0].kind == .Vec3 && f[0].min == -5.0 && f[0].max == 5.0
+    let w = World.new<Tab>()
+    let e = w.spawn(LABEL)
+    assert w.set(e, 2, 0, .Text { v: "hi" }) && !w.set(e, 2, 0, .Bool { v: true })
+    let .Some(v) = w.get(e, 2, 0) else { assert false; return }
+    assert show(v) == "\"hi\""
+}
+
+test "values round-trip through text" {
+    let .Some(v) = parse(.Vec3, "(1, -2.5, 3)") else { assert false; return }
+    assert show(v) == "(1, -2.5, 3)" || show(v) == "(1.0, -2.5, 3.0)"
+    assert parse(.Vec3, "(1, 2)") is .None && parse(.Bool, "yes") is .None
+}
+
+test "euler angles invert from_euler" {
+    for i in 0..5 {
+        let a = i.to_f32() * 0.5 - 1.0
+        let q = math.Quat.from_euler(.Xyz, a, 0.4 - a * 0.6, a * 0.7 + 0.2)
+        let e = euler_xyz(q)
+        let r = math.Quat.from_euler(.Xyz, e.x, e.y, e.z)
+        assert std.f32.abs(math.Quat.dot(q, r)) > 0.9999
+        assert std.f32.abs(e.x - a) < 0.001
+    }
+}
+
+test "undo and redo cover spawn, set, remask and despawn" {
+    let w = World.new<Tab>()
+    let h = History.new()
+    h.begin("make", .Agent)
+    let e = h.spawn(mut w, POS)
+    assert h.set(mut w, e, 0, 1, .Float { v: 7.0 })
+    assert h.remask(mut w, e, POS | LABEL)
+    assert h.set(mut w, e, 2, 0, .Text { v: "crate" })
+    h.commit()
+    h.begin("delete", .User)
+    assert h.despawn(mut w, e) && w.len() == 0
+    assert h.undo(mut w) && w.alive(e)
+    let .Some(v) = w.get(e, 2, 0) else { assert false; return }
+    assert show(v) == "\"crate\""
+    assert h.undo(mut w) && w.len() == 0
+    assert h.redo(mut w) && w.alive(e) && w.mask(e) == 5
+    let .Some(f) = w.get(e, 0, 1) else { assert false; return }
+    assert show(f) == "7" || show(f) == "7.0"
+    assert h.redo(mut w) && w.len() == 0 && !h.redo(mut w)
+}
+
+test "rejecting a preview restores the world; drags merge" {
+    let w = World.new<Tab>()
+    let h = History.new()
+    let e = w.spawn(POS)
+    h.begin("drag", .User)
+    for i in 0..50 { assert h.set(mut w, e, 0, 1, .Float { v: i.to_f32() }) }
+    h.commit()
+    assert h.done.len() == 1 && h.done[0].ops.len() == 1
+    h.begin("agent", .Agent)
+    let _ = h.spawn(mut w, VEL)
+    assert h.set(mut w, e, 0, 1, .Float { v: -1.0 }) && h.despawn(mut w, e)
+    h.rollback(mut w)
+    assert w.len() == 1 && w.alive(e) && h.done.len() == 1
+    let .Some(.Float { v }) = w.get(e, 0, 1) else { assert false; return }
+    assert v == 49.0
+}
+
+test "a mask keeps every bit through text" {
+    for n in [0u32, 1u32, 16777217u32, 0xfffffffeu32, 0xffffffffu32] {
+        assert parse(.Int, show(.Int { v: n })) is .Some(.Int { v: back }) && back == n
+    }
+}
+
+@derive(Copy, ecs.Reflect)
+priv struct Turn { @ecs.Reflect(min: "-90", max: "90") low: f32 = -5.0, axis: math.Vec3 = math.Vec3.Y }
+@derive(Copy, ecs.Reflect)
+priv struct Cord { length: f32 = 2.0 }
+impl std.Default for Turn { fn default() -> Turn { Turn {} } }
+impl std.Default for Cord { fn default() -> Cord { Cord {} } }
+@derive(Copy, ecs.Prop)
+priv enum Hold { Turn(Turn), Glued, Cord(Cord) }
+@derive(Copy, ecs.Reflect)
+priv struct Tied { to: Entity = NONE, by: Hold = .Glued }
+impl std.Default for Tied { fn default() -> Tied { Tied {} } }
+@derive(ecs.Table)
+priv struct TiedTab { head: ecs.Head, tied: Col<Tied> }
+
+priv fn num_at(w: World<TiedTab>, e: Entity, f: u64) -> f32 { if w.get(e, 0, f) is .Some(.Float { v }) { v } else { -1.0 } }
+
+test "an enum shows the settings of its active variant and no others" {
+    let f = TiedTab.comp_fields(0)
+    assert f.len() == 5 && f[0].kind == .Link && f[1].kind == .Pick && f[1].choices.len() == 3 && f[1].choices[2] == "cord"
+    assert f[2].name == "low" && f[2].when == "turn" && f[2].min == -90.0 && f[4].name == "length" && f[4].when == "cord"
+    assert f[4].base is .Some(.Float { v }) && v == 2.0
+    let w = World.new<TiedTab>()
+    let e = w.spawn(1)
+    assert w.get(e, 0, 2) is .None && w.get(e, 0, 4) is .None && !w.set(e, 0, 2, .Float { v: 1.0 })
+    assert w.set(e, 0, 1, .Pick { name: "turn", parts: [] }) && num_at(w, e, 2) == -5.0
+    assert w.set(e, 0, 2, .Float { v: 7.0 }) && num_at(w, e, 2) == 7.0 && w.get(e, 0, 4) is .None
+    // Naming the same variant again keeps what it holds; a stranger is refused.
+    assert w.set(e, 0, 1, .Pick { name: "turn", parts: [] }) && num_at(w, e, 2) == 7.0
+    assert !w.set(e, 0, 1, .Pick { name: "tape", parts: [] }) && num_at(w, e, 2) == 7.0
+}
+
+test "undo brings back the settings of the variant it returns to" {
+    let w = World.new<TiedTab>()
+    let h = History.new()
+    let e = h.spawn(mut w, 1)
+    assert h.set(mut w, e, 0, 1, .Pick { name: "turn", parts: [] }) && h.set(mut w, e, 0, 2, .Float { v: 33.0 })
+    h.commit()
+    assert h.set(mut w, e, 0, 1, .Pick { name: "cord", parts: [] }) && num_at(w, e, 4) == 2.0
+    h.commit()
+    assert h.undo(mut w) && num_at(w, e, 2) == 33.0
+    assert h.redo(mut w) && num_at(w, e, 4) == 2.0
+    assert h.undo(mut w) && h.despawn(mut w, e) && h.undo(mut w) && num_at(w, e, 2) == 33.0
+}
+
+test "a slot number in text means who lives there or who comes next" {
+    let w = World.new<TiedTab>()
+    let a = w.spawn(1)
+    assert w.handle(a.ix) == a && w.handle(9) == Entity { ix: 9, gen: 1 }
+    assert w.despawn(a)
+    let next = w.handle(a.ix)
+    assert next != a && w.spawn(1) == next
+}
+
+test "a stamp changes exactly when its column does" {
+    let w = World.new<TiedTab>()
+    let a = w.spawn(1)
+    let (ids, tied) = (w.tables[0].head.ids.stamp(), w.tables[0].tied.stamp())
+    assert w.get(a, 0, 0) is .Some(_) && w.tables[0].tied.all().len() == 1
+    assert w.tables[0].head.ids.stamp() == ids && w.tables[0].tied.stamp() == tied
+    assert w.set(a, 0, 0, .Link { e: a })
+    assert w.tables[0].tied.stamp() > tied && w.tables[0].head.ids.stamp() == ids
+    // Coming and going is told by `ids` and by the world.
+    let moved = w.moved
+    let b = w.spawn(1)
+    assert w.tables[0].head.ids.stamp() > ids && w.moved > moved
+    ids = w.tables[0].head.ids.stamp()
+    assert w.remask(b, 0) && w.tables[0].head.ids.stamp() > ids
+    ids = w.tables[0].head.ids.stamp()
+    assert w.despawn(a) && w.tables[0].head.ids.stamp() > ids
+}
+
+test "copies of a world share stamps until they part" {
+    let w = World.new<TiedTab>()
+    let e = w.spawn(1)
+    let copy = w.clone()
+    assert copy.tables[0].tied.stamp() == w.tables[0].tied.stamp() && copy.moved == w.moved
+    for _i in 0..50 {
+        let _ = w.set(e, 0, 0, .Link { e })
+        let _ = copy.set(e, 0, 0, .Link { e: NONE })
+    }
+    // Fifty changes each, and still not to be confused.
+    assert copy.tables[0].tied.stamp() != w.tables[0].tied.stamp()
+}
+
+test "game components follow entity handles through moves, cloning and slot reuse" {
+    let w = World.new<Tab>()
+    let e = w.spawn(POS)
+    assert w.attach(e, Vel { v: math.Vec3.ONE })
+    assert w.attach(e, Label { text: "first" })
+    assert w.remask(e, POS | VEL)
+    let snapshot = w.clone()
+    assert w.attach(e, Label { text: "second" })
+    assert w.with_component(Label {}) == [e]
+    assert w.component(e, Label {}) is .Some(label) && label.text == "second"
+    assert snapshot.component(e, Label {}) is .Some(original) && original.text == "first"
+    assert w.detach(e, Label {}) && !w.detach(e, Label {})
+    assert w.component(e, Vel {}) is .Some(v) && v.v == math.Vec3.ONE
+    assert w.despawn(e)
+    let next = w.spawn(POS)
+    assert e.ix == next.ix && w.with_component(Vel {}).len() == 0
+    assert !w.attach(e, Vel {}) && w.component(next, Vel {}) is .None
+}
+
+test "compiled queries track new tables, excluded masks, moves and independent cursors" {
+    let w = World.new<Tab>()
+    assert w.prepare_query(0, POS, VEL) == 0
+    let e = w.spawn(POS | VEL)
+    assert w.prepare_query(0, POS, VEL) == 0
+    assert w.remove(e, VEL)
+    assert w.prepare_query(0, POS, VEL) == 1
+    let i = w.query_table(0, 0)
+    assert w.tables[i].pos.len() == 1
+    let stamp = w.tables[i].pos.stamp()
+    assert w.query_changed(0, 0, stamp)
+    assert !w.query_changed(0, 0, stamp)
+    assert w.prepare_query(1, POS, VEL) == 1 && w.query_changed(1, 0, stamp)
+    assert w.insert(e, VEL)
+    assert w.tables[i].pos.len() == 0
+    assert w.remove(e, VEL)
+    assert w.query_changed(0, 0, stamp)
+    let _ = w.spawn(POS | LABEL)
+    assert w.prepare_query(0, POS, VEL) == 2
+    w.reset_queries()
+    assert w.prepare_query(0, POS, VEL) == 2 && w.query_changed(0, 0, stamp)
+}
+
+test "runtime enum undo restores the current variant settings and link" {
+    let w = World.new<Tab>()
+    assert w.register(describe_type<Tied>()) == ""
+    let .Some(bit) = w.lookup("tied") else { assert false; return }
+    let h = History.new()
+    let e = h.spawn(mut w, 1u64 << bit)
+    assert h.set(mut w, e, bit, 0, .Link { e })
+    assert h.set(mut w, e, bit, 1, .Pick { name: "turn", parts: [] })
+    assert h.set(mut w, e, bit, 2, .Float { v: 33.0 })
+    h.commit()
+    assert h.set(mut w, e, bit, 1, .Pick { name: "cord", parts: [] })
+    assert w.get(e, bit, 2) is .None
+    h.commit()
+    assert h.undo(mut w)
+    assert w.get(e, bit, 2) is .Some(.Float { v }) && v == 33.0
+    assert w.component(e, Tied {}) is .Some(t) && t.to == e
+    assert h.redo(mut w)
+    assert w.get(e, bit, 4) is .Some(.Float { v }) && v == 2.0
+}
+
+test "wide membership spans multiple words without aliasing low bits" {
+    let w=World.new<Tab>()
+    for i in 0..133 {
+        let d=describe_type<Vel>()
+        d.path="game.V$i"
+        d.key="v$i"
+        assert w.register(d)==""
+    }
+    let mask=Membership { low:POS }
+    for i in [63u64,64,65,127,128,135] { mask.put(i,true) }
+    let h=History.new()
+    let e=h.spawn_members(mut w,mask)
+    h.commit()
+    assert w.members(e).same(mask) && w.mask(e)==POS | (1u64<<63)
+    assert w.has(e,128) && !w.has(e,1)
+    assert w.insert(e,LABEL) && w.has(e,135)
+    assert h.remask_members(mut w,e,w.members(e).minus(single(64)))
+    h.commit()
+    assert !w.has(e,64) && w.has(e,0) && w.has(e,128)
+    assert h.undo(mut w) && w.has(e,64)
+    assert h.despawn(mut w,e)
+    h.commit()
+    assert h.undo(mut w) && w.has(e,135) && w.has(e,64)
+    assert h.redo(mut w) && !w.has(e,64)
+}
+
+/// The last column exercises the derive, row transfer and query cache across
+/// the first word boundary. Repeated types keep this storage fixture small.
+@derive(ecs.Table)
+priv struct WideTable {
+    head:Head,
+    c00:Col<Pos>, c01:Col<Pos>, c02:Col<Pos>, c03:Col<Pos>, c04:Col<Pos>, c05:Col<Pos>, c06:Col<Pos>, c07:Col<Pos>,
+    c08:Col<Pos>, c09:Col<Pos>, c10:Col<Pos>, c11:Col<Pos>, c12:Col<Pos>, c13:Col<Pos>, c14:Col<Pos>, c15:Col<Pos>,
+    c16:Col<Pos>, c17:Col<Pos>, c18:Col<Pos>, c19:Col<Pos>, c20:Col<Pos>, c21:Col<Pos>, c22:Col<Pos>, c23:Col<Pos>,
+    c24:Col<Pos>, c25:Col<Pos>, c26:Col<Pos>, c27:Col<Pos>, c28:Col<Pos>, c29:Col<Pos>, c30:Col<Pos>, c31:Col<Pos>,
+    c32:Col<Pos>, c33:Col<Pos>, c34:Col<Pos>, c35:Col<Pos>, c36:Col<Pos>, c37:Col<Pos>, c38:Col<Pos>, c39:Col<Pos>,
+    c40:Col<Pos>, c41:Col<Pos>, c42:Col<Pos>, c43:Col<Pos>, c44:Col<Pos>, c45:Col<Pos>, c46:Col<Pos>, c47:Col<Pos>,
+    c48:Col<Pos>, c49:Col<Pos>, c50:Col<Pos>, c51:Col<Pos>, c52:Col<Pos>, c53:Col<Pos>, c54:Col<Pos>, c55:Col<Pos>,
+    c56:Col<Pos>, c57:Col<Pos>, c58:Col<Pos>, c59:Col<Pos>, c60:Col<Pos>, c61:Col<Pos>, c62:Col<Pos>, c63:Col<Pos>,
+    label:Col<Label>,
+}
+
+test "wide membership uses distinct dense archetypes for high columns" {
+    let w=World.new<WideTable>()
+    let low=w.spawn(1)
+    let high=w.spawn_members(single(64))
+    assert w.tables.len()==2 && !w.has(low,64) && !w.has(high,0)
+    assert w.set(high,64,0,.Text { v:"kept" })
+    assert w.prepare_members(0,single(64),single(0))==1
+    assert w.insert(high,1)
+    assert w.get(high,64,0) is .Some(.Text { v }) && v=="kept"
+    assert w.prepare_members(0,single(64),Membership {})==2
+    assert w.matches_members(high,single(64),single(2))
+    assert w.remove_members(high,single(64)) && !w.has(high,64)
+    assert w.tables[0].c00.len()==2 && w.tables[0].label.len()==0
+}
+
+test "sparse checkout preserves slots across pool growth and reverse lookup order" {
+    let w = World.new<Tab>()
+    let e = w.spawn(POS)
+    assert w.attach(e, Label { text: "initial" })
+    let access = [Access { path: Reflect.type_path<Label>(), write: true }].to_vec()
+    let job = w.checkout(access, true)
+    for i in 0..80 { let _ = ensure_pool(mut w, "test.Type$i") }
+    assert w.attach(e, Vel { v: math.Vec3.ONE })
+    job[0].write(e, Label { text: "updated" })
+    w.checkin(mut job, true)
+    assert w.component(e, Label {}) is .Some(label) && label.text == "updated"
+    assert w.component(e, Vel {}) is .Some(v) && v.v == math.Vec3.ONE
+    assert pool_index(w, "test.Type79") == 80
+}
+
+struct MotorSettings {
+    @ecs.Reflect(min: "0", max: "360", doc: "Maximum speed.") limit: f32 = 180.0,
+    enabled: bool = true,
+}
+struct RotorSettings { drive: MotorSettings = MotorSettings {}, axis: math.Vec3 = math.Vec3.ONE }
+@derive(ecs.Reflect, std.Default)
+struct TwinRotor { left: RotorSettings = RotorSettings {}, right: RotorSettings = RotorSettings {}, target: Entity = NONE }
+
+test "nested reflection preserves ordered leaf metadata and independent writes" {
+    let d = describe_type<TwinRotor>()
+    assert d.fields.len() == 7 && d.fields[0].name == "left.drive.limit"
+    assert d.fields[0].doc.contains("Maximum speed") && d.fields[0].max == 360.0
+    assert d.fields[2].name == "left.axis" && d.fields[2].kind == .Vec3
+    assert d.fields[6].kind == .Link && d.defaults[3] is .Float { v } && v == 180.0
+    let item = TwinRotor {}
+    assert Reflect.set(mut item, 4, .Bool { v: false })
+    assert !item.right.drive.enabled && item.left.drive.enabled
+    assert !Reflect.set(mut item, 4, .Text { v: "no" })
+    assert Reflect.get(item, 4) is .Bool { v: flag } && !flag
+}

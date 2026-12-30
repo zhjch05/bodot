@@ -1,0 +1,279 @@
+namespace rigid
+
+priv fn moving_body(mut s: Space, mode: Mode, at: math.Vec3, speed: f32, shape: Shape, tag: u32, sensor: bool) -> BodyId {
+    let id = s.spawn(Body { mode, v: v3(speed, 0.0, 0.0) }, at, math.Quat.IDENTITY)
+    let _ = s.attach(id, Part { shape, tag, sensor })
+    id
+}
+
+test "all three typed handles reject recycled slots" {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let a = s.spawn(Body {}, math.Vec3.ZERO, math.Quat.IDENTITY)
+        let .Some(p) = s.attach(a, Part {}) else { assert false; return }
+        let .Some(l) = s.connect(WORLD, a, Link {}) else { assert false; return }
+        assert s.detach(p) && !s.detach(p)
+        let .Some(q) = s.attach(a, Part {}) else { assert false; return }
+        assert p != q && s.part_index(p) is .None
+        assert s.despawn(a) && !s.despawn(a)
+        let b = s.spawn(Body {}, math.Vec3.ZERO, math.Quat.IDENTITY)
+        let .Some(k) = s.connect(WORLD, b, Link {}) else { assert false; return }
+        assert a != b && l != k && !s.disconnect(l) && s.disconnect(k)
+        assert s.attach(a, Part {}) is .None && s.connect(a, b, Link {}) is .None
+        assert s.part_index(q) is .None && !s.despawn(WORLD)
+    }
+}
+
+test "thin swept sensors emit one pair in either direction without impulses" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] { for moving_gate in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.gravity = math.Vec3.ZERO
+        let speed: f32 = if moving_gate { 0.0 } else { 400.0 }
+        let b = moving_body(mut s, .Free, v3(-1.0, 3.0, 0.0), speed, Shape { half: math.Vec3.splat(0.1) }, 1, false)
+        let _ = moving_body(mut s, if moving_gate { .Driven } else { .Fixed }, v3(0.0, 3.0, 0.0), speed - 400.0, Shape { kind: .Box, half: v3(0.01, 1.0, 1.0) }, 2, true)
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 2 && s.touches[0].began && !s.touches[1].began
+        for t in s.touches { assert t.a == 1 && t.b == 2 && t.sensor }
+        let .Some(i) = s.body_index(b) else { assert false; return }
+        assert s.bodies[i.to_u64()].v.x == speed
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 0
+    } }
+} }
+
+test "an entry at the end of a sweep persists until exit" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.gravity = math.Vec3.ZERO
+        let _ = moving_body(mut s, .Fixed, v3(0.0, 2.0, 0.0), 0.0, Shape {}, 2, true)
+        let a = moving_body(mut s, .Free, v3(-2.0, 2.0, 0.0), 240.0, Shape {}, 1, false)
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 1 && s.touches[0].began
+        let .Some(i) = s.body_index(a) else { assert false; return }
+        s.bodies[i.to_u64()].v = math.Vec3.ZERO
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 0
+        s.bodies[i.to_u64()].v = v3(240.0, 0.0, 0.0)
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 1 && !s.touches[0].began
+    }
+} }
+
+test "CCD consumes the remaining tick through multiple bounces" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.gravity = math.Vec3.ZERO
+        for x in [-1.1f32, 1.1] {
+            let _ = moving_body(mut s, .Fixed, v3(x, 2.0, 0.0), 0.0, Shape { kind: .Box, half: v3(0.1, 2.0, 2.0) }, 2, false)
+        }
+        let b = s.spawn(Body { v: v3(480.0, 0.0, 0.0) }, v3(0.0, 2.0, 0.0), math.Quat.IDENTITY)
+        let _ = s.attach(b, Part { shape: Shape { half: math.Vec3.splat(0.1) }, bounce: 1.0 })
+        s.step(1.0 / 120.0)
+        let .Some(i) = s.body_index(b) else { assert false; return }
+        // Four metres of travel, with reflections at x=0.9 and x=-0.9.
+        assert s.counts.slices >= 3
+        assert std.f32.abs(s.bodies[i.to_u64()].p.x - 0.4) < 0.002
+        assert std.f32.abs(s.bodies[i.to_u64()].v.x - 480.0) < 0.01
+    }
+} }
+
+test "convex casts respect filters, ignored owners and pure rotation" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.ground = false
+        let wall = moving_body(mut s, .Fixed, v3(1.0, 1.0, 0.0), 0.0, Shape { half: math.Vec3.splat(0.1) }, 7, false)
+        s.step(1.0 / 120.0)
+        let blade = Placed { shape: Shape { kind: .Box, half: v3(2.0, 0.05, 0.1) }, p: math.Vec3.ZERO, q: math.Quat.IDENTITY }
+        let turn = v3(0.0, 0.0, 1.5)
+        let .Some(h) = s.cast_shape(blade, math.Vec3.ZERO, turn, 1, WORLD) else { assert false; return }
+        assert std.f32.abs(len(sub(h.p, v3(1.0, 1.0, 0.0))) - 0.1) < 0.001
+        assert h.tag == 7 && std.f32.abs(h.fraction * 1.5 - 0.679) < 0.001
+        assert s.cast_shape(blade, math.Vec3.ZERO, turn, 1, wall) is .None
+        assert s.cast_shape(blade, math.Vec3.ZERO, turn, 2, WORLD) is .None
+    }
+} }
+
+test "generated axis aligned shape casts match analytic travel" (seed: u64, mut random: std.Tape) {
+    let s = Space.new()
+    s.flat = random.pick(2) == 1
+    s.ground = false
+    let offset = 2.0 + random.pick(800).to_f32() * 0.01
+    let r = 0.05 + random.pick(90).to_f32() * 0.01
+    let _ = moving_body(mut s, .Fixed, v3(offset, 0.0, 0.0), 0.0, Shape { kind: .Box, half: v3(0.25, 1.0, 1.0) }, 3, false)
+    // A single leaf keeps this property pure so Tape can shrink it on the VM.
+    s.fixed.items.push(Item { box: Bounds { lo: v3(offset - 0.25, -1.0, -1.0), hi: v3(offset + 0.25, 1.0, 1.0) }, id: 1 })
+    s.fixed.build()
+    let kinds = [Kind.Box, .Ball, .Capsule, .Cylinder]
+    let shape = Shape { kind: kinds[random.pick(4)], half: v3(r, 0.4, r) }
+    let cast = Placed { shape, p: math.Vec3.ZERO, q: math.Quat.IDENTITY }
+    let .Some(hit) = s.cast_shape(cast, v3(12.0, 0.0, 0.0), math.Vec3.ZERO, 1, WORLD) else { assert false; return }
+    if !(std.f32.abs(hit.t - (offset - 0.25 - r)) < 0.001 && hit.n.x < -0.99) { assert "$seed ${hit.t} ${hit.n.x} $offset $r" == "" }
+}
+
+test "generated thickness never changes planar mass or rotational response" (seed: u64, mut random: std.Tape) {
+    let s = Space.new()
+    s.flat = true
+    let x = 0.05 + 0.01 * random.pick(500).to_f32()
+    let y = 0.05 + 0.01 * random.pick(500).to_f32()
+    let z = 0.01 + 0.1 * random.pick(500).to_f32()
+    let id = moving_body(mut s, .Free, v3(x, y, z), 0.0, Shape { kind: .Box, half: v3(x, y, z) }, 1, false)
+    let .Some(i) = s.body_index(id) else { assert false; return }
+    let b = s.bodies[i.to_u64()]
+    let moment = (x * x + y * y) / 3.0
+    if b.p.z != 0.0 || std.f32.abs(moment * b.inv_i.zz - 1.0) > 0.00001 { assert "$seed $x $y $z" == "" }
+}
+
+test "a solid stops a projectile before a trigger beyond it" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let wall = Shape { kind: .Box, half: v3(0.02, 1.0, 1.0) }
+        let _ = moving_body(mut s, .Fixed, v3(0.0, 2.0, 0.0), 0.0, wall, 2, false)
+        let _ = moving_body(mut s, .Fixed, v3(0.5, 2.0, 0.0), 0.0, wall, 3, true)
+        let _ = moving_body(mut s, .Free, v3(-1.0, 2.0, 0.0), 400.0, Shape { half: math.Vec3.splat(0.1) }, 1, false)
+        s.step(1.0 / 120.0)
+        for t in s.touches { assert !t.sensor }
+        assert s.touches.len() > 0
+    }
+} }
+
+/// Two disjoint plates, the first duplicated to exercise the interval union.
+priv fn plates(mut s: Space) -> Shape {
+    let vertices = [v3(-1.0, -2.0, -1.0), v3(-1.0, 2.0, -1.0), v3(-1.0, 0.0, 1.0),
+        v3(1.0, -2.0, -1.0), v3(1.0, 2.0, -1.0), v3(1.0, 0.0, 1.0)]
+    let indices: [u32; 9] = [0, 1, 2, 3, 4, 5, 0, 1, 2]
+    s.solids.push(Solid.mesh(vertices[0..6], indices[0..9]))
+    Shape { kind: .Mesh, solid: 1 }
+}
+
+test "mesh sweeps select the earliest triangle and reject empty space" { provide { std.tasks.PoolTasks } {
+    for flat in [true, false] {
+        let s = Space.new()
+        s.flat = flat
+        s.ground = false
+        let shape = plates(mut s)
+        let _ = moving_body(mut s, .Fixed, math.Vec3.ZERO, 0.0, shape, 12, false)
+        s.step(1.0 / 120.0)
+        let cast = Placed { shape, p: v3(-4.0, 0.0, 0.0), q: math.Quat.IDENTITY }
+        let d = v3(8.0, 0.0, 0.0)
+        let .Some(hit) = s.cast_shape(cast, d, math.Vec3.ZERO, 1, WORLD) else { assert false; return }
+        assert hit.tag == 12 && std.f32.abs(hit.fraction - 0.25) < 0.0001 && hit.n.x < -0.99
+        cast.p = math.Vec3.ZERO
+        cast.p.x = 1.0
+        assert s.cast_shape(cast, v3(0.5, 0.0, 0.0), math.Vec3.ZERO, 1, WORLD) is .None
+        cast.p = v3(-4.0, 0.0, 5.0)
+        assert (s.cast_shape(cast, d, math.Vec3.ZERO, 1, WORLD) is .Some(_)) == flat
+    }
+} }
+
+test "disjoint sensor intervals survive one tick and duplicate triangles merge" { provide { std.tasks.PoolTasks } {
+    for flat in [true, false] { for mesh in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.ground = false
+        let shape = plates(mut s)
+        let _ = moving_body(mut s, .Fixed, math.Vec3.ZERO, 0.0, shape, 12, true)
+        let other = if mesh { shape } else { Shape { half: math.Vec3.splat(0.1) } }
+        let _ = moving_body(mut s, .Driven, v3(-4.0, 0.0, 0.0), 960.0, other, 8, false)
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == (if mesh { 6u64 } else { 4u64 })
+        for i in 0..s.touches.len() { assert s.touches[i].sensor && s.touches[i].began == (i % 2 == 0) }
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 0
+    } }
+} }
+
+test "a rotating trigger can cross a body twice without translation" { provide { std.tasks.PoolTasks } {
+    for flat in [true, false] {
+        let s = Space.new()
+        s.flat = flat
+        s.ground = false
+        let blade = s.spawn(Body { mode: .Driven, w: v3(0.0, 0.0, 754.0) }, math.Vec3.ZERO, math.Quat.IDENTITY)
+        let _ = s.attach(blade, Part { shape: Shape { kind: .Box, half: v3(2.0, 0.02, 0.5) }, sensor: true })
+        let _ = moving_body(mut s, .Fixed, math.Vec3.Y, 0.0, Shape { half: math.Vec3.splat(0.1) }, 2, false)
+        s.step(1.0 / 120.0)
+        assert s.touches.len() == 4
+        for i in 0..4 { assert s.touches[i].began == (i % 2 == 0) }
+    }
+} }
+
+test "mixed one and multi point landings agree across solver crews" { provide { std.tasks.PoolTasks } {
+    for flat in [true, false] {
+        let reference: Vec<math.Vec3> = []
+        for crew in [1u64, 4] {
+            let s = Space.new()
+            s.flat = flat
+            s.crew = crew
+            for i in 0..161 {
+                let kind = if i % 3 == 0 { Kind.Box } else { Kind.Ball }
+                let at = v3(i.to_f32() * 2.0, 0.53, 0.0)
+                let b = s.spawn(Body { v: v3(0.0, -20.0, 0.0) }, at, math.Quat.IDENTITY)
+                let _ = s.attach(b, Part { shape: Shape { kind, half: math.Vec3.splat(0.5) }, bounce: 0.5 })
+            }
+            for _tick in 0..5 { s.step(1.0 / 120.0) }
+            for i in 1..s.bodies.len() {
+                let b = s.bodies[i]
+                assert b.p.y >= 0.499 && b.v.y > 0.0 && b.v.y < 10.5
+                if crew == 1 { reference.push(b.p) }
+                else { assert b.p == reference[i - 1] }
+            }
+        }
+    }
+} }
+
+test "rolling drag slows a disk and sphere without reversing either" { provide { std.tasks.PoolTasks } {
+    for flat in [true, false] {
+        let s = Space.new()
+        s.flat = flat
+        let ball = s.spawn(Body { v: math.Vec3.X, w: v3(0.0, 0.0, -2.0) }, v3(0.0, 0.5, 0.0), math.Quat.IDENTITY)
+        let _ = s.attach(ball, Part { shape: Shape { half: math.Vec3.splat(0.5) }, roll: 0.05 })
+        for _tick in 0..120 { s.step(1.0 / 120.0) }
+        let .Some(i) = s.body_index(ball) else { assert false; return }
+        let body = s.bodies[i.to_u64()]
+        assert body.v.x > 0.0 && body.v.x < 0.95 && body.w.z < 0.0 && body.w.z > -1.9
+        assert std.f32.abs(body.v.x + 0.5 * body.w.z) < 0.01
+    }
+} }
+
+test "planar point impulses conserve momentum across unequal masses and slot reuse" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    s.ground = false
+    s.gravity = math.Vec3.ZERO
+    let disk = Part { shape: Shape { half: math.Vec3.splat(0.5) }, bounce: 1.0, friction: 0.0 }
+    for _trial in 0..3 {
+        let a = s.spawn(Body { mass: 1.0, v: v3(6.0, 0.0, 3.0) }, v3(-0.5, 0.0, 2.0), math.Quat.IDENTITY)
+        let b = s.spawn(Body { mass: 2.0 }, v3(0.5, 0.0, -1.0), math.Quat.IDENTITY)
+        let _ = s.attach(a, disk)
+        let _ = s.attach(b, disk)
+        s.step(1.0 / 120.0)
+        let .Some(i) = s.body_index(a) else { assert false; return }
+        let .Some(j) = s.body_index(b) else { assert false; return }
+        assert s.counts.contacts == 1 && s.counts.colours == 0
+        let (u, v) = (s.bodies[i.to_u64()].v, s.bodies[j.to_u64()].v)
+        assert std.f32.abs(u.x + 2.0) < 0.001 && std.f32.abs(v.x - 4.0) < 0.001
+        assert u.z == 0.0 && v.z == 0.0
+        assert s.despawn(a) && s.despawn(b)
+    }
+} }
+
+test "flat solver switches between a disk and a coupled box manifold" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    let disk = moving_body(mut s, .Free, v3(0.0, 0.5, 0.0), 0.0, Shape { half: math.Vec3.splat(0.5) }, 1, false)
+    s.step(1.0 / 120.0)
+    assert s.counts.contacts == 1 && s.counts.colours == 0
+    let box = moving_body(mut s, .Free, v3(3.0, 0.5, 0.0), 0.0, Shape { kind: .Box, half: math.Vec3.splat(0.5) }, 2, false)
+    s.step(1.0 / 120.0)
+    assert s.counts.contacts == 2 && s.counts.colours > 0
+    assert s.despawn(box)
+    s.step(1.0 / 120.0)
+    assert s.counts.contacts == 1 && s.counts.colours == 0
+    let .Some(i) = s.body_index(disk) else { assert false; return }
+    assert std.f32.abs(s.bodies[i.to_u64()].p.y - 0.5) < 0.001
+} }

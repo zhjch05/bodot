@@ -1,0 +1,71 @@
+/// Compiled queries cache table indices, never row addresses. Archetypes are
+/// append-only. An empty matching table can acquire rows again after a remask.
+namespace ecs
+
+struct Match {
+    table: u64,
+    seen: u64 = 0,
+    additional: Vec<u64> = [],
+    membership: u64 = 0,
+}
+
+struct Plan {
+    required: Membership,
+    excluded: Membership,
+    scanned: u64 = 0,
+    matches: Vec<Match> = [],
+}
+
+/// Each registered system owns one slot. Cache state travels with the world, so
+/// play snapshots and independent replays never share change cursors.
+pub fn World.prepare_query<T: Table + std.Storable>(mut w: World<T>, slot: u64, required: u64, excluded: u64) -> u64 {
+    w.prepare_members(slot,Membership { low:required },Membership { low:excluded })
+}
+
+/// Table-level filters only. Runtime pool membership varies per row.
+pub fn World.prepare_members<T: Table + std.Storable>(mut w: World<T>, slot:u64, required:Membership, excluded:Membership) -> u64 {
+    while w.plans.len() <= slot { w.plans.push(Plan { required: Membership {}, excluded: Membership {} }) }
+    if !w.plans[slot].required.same(required) || !w.plans[slot].excluded.same(excluded) {
+        w.plans[slot] = Plan { required:required.clone(), excluded:excluded.clone() }
+    }
+    for i in w.plans[slot].scanned..w.tables.len() {
+        let head=Table.head(w.tables[i])
+        if head.mask & required.low != required.low || head.mask & excluded.low != 0 { continue }
+        let ok=true
+        for k in 0..required.extra.len() {
+            let word=required.extra[k]
+            if word!=0 && (k>=head.extra.len() || head.extra[k]&word!=word) { ok=false; break }
+        }
+        for k in 0..excluded.extra.len() {
+            if k<head.extra.len() && head.extra[k]&excluded.extra[k]!=0 { ok=false; break }
+        }
+        if ok {
+            w.plans[slot].matches.push(Match { table: i })
+        }
+    }
+    w.plans[slot].scanned = w.tables.len()
+    w.plans[slot].matches.len()
+}
+
+@inline pub fn World.query_table<T: Table + std.Storable>(w: World<T>, slot: u64, index: u64) -> u64 {
+    w.plans[slot].matches[index].table
+}
+
+/// Change detection is per column and matching table. A structural change
+/// invalidates the cursor even if the new row arrived with default values.
+pub fn World.query_changed<T: Table + std.Storable>(mut w: World<T>, slot: u64, index: u64, stamp: u64) -> bool {
+    let table = w.query_table(slot, index)
+    let membership = Table.head(w.tables[table]).ids.stamp()
+    if w.plans[slot].matches[index].seen == stamp && w.plans[slot].matches[index].membership == membership { return false }
+    w.plans[slot].matches[index].seen = stamp
+    w.plans[slot].matches[index].membership = membership
+    true
+}
+
+pub fn World.reset_queries<T: Table + std.Storable>(mut w: World<T>) { w.plans.clear() }
+
+/// Borrow the additional change cursors by ownership transfer. Return them
+/// after probing the table so warmed multi-column queries reuse the buffer.
+pub fn World.exchange_cursors<T: Table + std.Storable>(mut w: World<T>, slot: u64, index: u64, mut cursors: Vec<u64>) {
+    std.mem.swap(mut w.plans[slot].matches[index].additional, mut cursors)
+}

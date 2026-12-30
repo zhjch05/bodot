@@ -1,0 +1,156 @@
+namespace bodot
+
+priv fn dimensions(path: str) -> (u32,u32) needs { std.sys.Fs } {
+    if path.len == 0 || path.starts_with("/") || path.contains("..") { return (0,0) }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return (0,0) }
+    let pic = try { image.decode(bytes.view_of(),image.Caps.default())? } catch { _ => return (0,0) }
+    (pic.w,pic.h)
+}
+
+/// Explicit preflight only. Neither rendering nor validation needs to mutate the world.
+fn inspect_scene(w: ecs.World<engine.Table>) -> Vec<engine.Problem> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out = engine.validate(w)
+    let known = Map.new<str,(u32,u32)>()
+    let tested = Map.new<str,str>()
+    for t in w.tables {
+        for i in 0..t.model.len() {
+            let path = t.model.all()[i].file
+            let reason = if tested.get_view(path.clone()) is .Some(prior) { prior.to_owned() } else {
+                let result = try { let _ = read_model(path)?; "" } catch { gltf.Bad { why } => why.clone() }
+                tested.insert(path.clone(),result.clone())
+                result
+            }
+            if reason.len>0 { out.push(engine.Problem { entity:t.head.ids.all()[i],field:"model.file",why:reason.clone() }) }
+        }
+        for n in 0..t.atlas.len()+t.text2d.len() {
+            let text=n>=t.atlas.len()
+            let i=if text { n-t.atlas.len() } else { n }
+            if text && render.system_text(t.text2d.all()[i]) { continue }
+            let a = if text { engine.Atlas { file:t.text2d.all()[i].font.clone(),columns:16,rows:6 } } else { t.atlas.all()[i].clone() }
+            let key = a.file.clone()
+            let (width,height) = if known.get_view(key.clone()) is .Some(pair) { pair.to_owned() } else {
+                let pair = dimensions(key)
+                known.insert(key.clone(),pair)
+                pair
+            }
+            let why = ""
+            if width == 0 || height == 0 || width > 16384 || height > 16384 { why = "cannot load $key" }
+            else if a.rects.len > 0 {
+                for r in a.layout().rects { if r.x+r.w > width || r.y+r.h > height { why = "rectangle outside $key"; break } }
+            } else if a.columns == 0 || a.rows == 0 || width % a.columns != 0 || height % a.rows != 0 { why = "grid does not divide $key" }
+            if why.len > 0 { out.push(engine.Problem { entity:t.head.ids.all()[i],field:if text { "text2d.font" } else { "atlas.file" },why }) }
+        }
+    }
+    out
+}
+
+fn report(problem: engine.Problem) -> str {
+    let severity = if problem.warning { "warning" } else { "error" }
+    "$severity #${problem.entity.ix} ${problem.field}: ${problem.why}"
+}
+
+/// Exercise a re-export under one cache key without writing into the project.
+/// Blender's -Y maps to +Z. The two blocks extend to z=1.5 and z=2.5.
+fn verify_reload() -> u8 needs { render.Mtl,std.Unsafe,std.sys.Fs,std.tasks.Tasks,std.sys.Stdio } fails { render.GpuError } {
+    let gpu=render.Renderer.new()?
+    let assets:Vec<Asset> = []
+    let p=engine.Physics.new()
+    let w=ecs.World.new<engine.Table>()
+    let key="block.glb"
+    if !engine.load(mut w,"spawn \"Block\" model.file=block.glb collider").ok { return 1 }
+    let eye=math.Vec3.new(0.0,0.0,6.0)
+    let view=render.View { eye,rot:math.Quat.IDENTITY,fov:50.0,grid:0.0 }
+    let last:Vec<u8> = []
+    let files=["demo/block-1.glb","demo/block-3.glb","demo/broken.glb"]
+    for i in 0..3 {
+        let log=load_version(mut assets,mut gpu,key,files[i])
+        for line in log { say(line) }
+        teach(mut assets,mut p)
+        p.step(mut w,engine.STEP)
+        let .Some(m)=assets[0].model else { return 1 }
+        let front=if i==0 { 1.5f32 } else { 2.5f32 }
+        if math.Vec3.distance(m.hi,math.Vec3.new(1.0,0.25,front))>0.001 ||
+            math.Vec3.distance(m.lo,math.Vec3.new(-1.0,-0.25,2.0-front))>0.001 ||
+            math.Vec3.distance(m.parts[0].surface.color,math.Vec3.new(0.8,0.3,0.1))>0.001 { say("bounds or material mismatch"); return 1 }
+        let .Some(hit)=p.cast(w,eye,math.Vec3.NEG_Z,0.0,10.0,ecs.NONE) else { say("missing collider"); return 1 }
+        if std.f32.abs(hit.distance+front-6.0)>0.001 { say("stale collision mesh"); return 1 }
+        let _=gpu.render(w,render.Scene { view,time:0.0,selected:[],strokes:[] },320,180)
+        let px=gpu.pixels()
+        if i>0 && (px.view_of()==last.view_of())!=(i==2) { say("unexpected rendered pixels"); return 1 }
+        last=move px
+    }
+    say("ok Blender GLB replacement and failed reload")
+    0
+}
+
+/// Check the renderer cache across filter changes, then compare a 60 Hz
+/// editor run to the exact gameplay driver on the same loaded scene.
+fn verify_play(path:str, project: Project) -> u8 needs { Scheduler, render.Mtl,std.Unsafe,std.sys.Fs,std.tasks.Tasks,std.sys.Stdio } fails { render.GpuError } {
+    let a=App.new()
+    a.w = project.world()
+    a.builtin = project.builtin
+    let src=scene_source(a.w,path)
+    let error=dependencies(mut a.w,src)
+    if error!="" { say(error); return 1 }
+    a.open_text(path,src)
+    if a.w.len()==0 { return 1 }
+    let initial=engine.save(a.w)
+    a.run_line("spawn \"Check round trip\"")
+    let text=engine.save(a.w)
+    let b=App.new()
+    b.w = a.w.empty_like()
+    b.builtin = project.builtin
+    b.open_text(path,text)
+    if engine.save(b.w)!=text || !undo(mut a) || engine.save(a.w)!=initial { say("round trip failed"); return 1 }
+    b.open_text(path,src)
+    let r=render.Renderer.new()?
+    let p=engine.Physics.new()
+    let q=engine.Physics.new()
+    for file in unloaded(a.w,a.assets) { let _=load_asset(mut a.assets,mut r,file) }
+    teach(mut a.assets,mut p)
+    for s in a.assets {
+        if s.model is .None { return 1 }
+    }
+    let known:Vec<SheetStamp> = []
+    engine.propagate(mut a.w)
+    let v=if engine.scene_rules(a.w).flat { flat_view(a.w) } else { a.view() }
+    if v.height>0.0 { let _=sync_atlases(a.w,mut r,mut known,mut a.sheets,0) }
+    let preferred = if v.height>0.0 { engine.SPRITE } else { engine.MESH }
+    let candidate = engine.first(a.w,preferred)
+    if candidate is .None { candidate = engine.first(a.w,engine.MESH) }
+    if candidate is .None { candidate = engine.first(a.w,engine.MODEL) }
+    let .Some(e) = candidate else { say("no drawable entity to isolate"); return 1 }
+    if v.height>0.0 && engine.first(a.w,engine.ATLAS) is .Some(sprite) {
+        a.sel=[sprite]
+        a.dock=.Sprites
+        a.dock_on=true
+        sync_preview(mut a,mut r,0)
+        if a.preview_ratio<=0.0 || r.sheet_address("/preview") is .None { say("preview unavailable"); return 1 }
+        a.sel.clear()
+    }
+    let original:Vec<u8> = []
+    for i in 0..3 {
+        let only:Vec<ecs.Entity> = if i==1 { [e] } else { [] }
+        let _=r.render(a.w,render.Scene { view:v,only,time:0.0,selected:[],strokes:[] },480,270)
+        let px=r.pixels()
+        if i==0 { original=move px }
+        else if (original.view_of()==px.view_of())!=(i==2) { say("isolation failed"); return 1 }
+    }
+    for file in unloaded(b.w,b.assets) { let _=load_asset(mut b.assets,mut r,file) }
+    teach(mut b.assets,mut q)
+    start_play(mut a)
+    start_play(mut b)
+    a.input.set('w',true)
+    b.input.set('w',true)
+    for i in 0..60 {
+        if i==12 { a.input.set(engine.KEY_SPACE,true); b.input.set(engine.KEY_SPACE,true) }
+        tick_project(project, mut a,mut p,2.0*engine.STEP)
+        fixed_tick(project, mut b,mut q)
+        fixed_tick(project, mut b,mut q)
+    }
+    if a.tick_id!=120 || engine.save(a.w)!=engine.save(b.w) || a.game.points!=b.game.points { say("cadence mismatch"); return 1 }
+    stop_play(mut a)
+    if engine.save(a.w)!=initial { say("stop mutated scene"); return 1 }
+    say("ok $path round trip, isolation, cadence and Stop")
+    0
+}

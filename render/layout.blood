@@ -1,0 +1,76 @@
+/// Structs shared with the GPU. `abi.Metal` turns each into its MSL declaration, so the two sides
+/// cannot drift apart.
+namespace render
+
+/// One drawn entity: 64 bytes.
+@repr(C, nopad) @derive(abi.Metal, Copy)
+pub struct Inst {
+    /// Position and bounding radius.
+    pub pos: simd<f32, 4>
+    pub rot: simd<f32, 4>
+    /// Scale and emissive strength. A negative strength means the model's own material.
+    pub scale: simd<f32, 4>
+    /// Linear color as float bits; `w` packs metallic and roughness, 8 bits each, then the mesh in 16.
+    pub mat: simd<u32, 4>
+}
+
+/// The material of one model part: 64 bytes.
+@repr(C, nopad) @derive(abi.Metal, Copy)
+pub struct Skin {
+    /// Linear color and alpha.
+    pub color: simd<f32, 4>
+    /// Emissive color; `w`: alpha below which a cut-out has a hole.
+    pub glow: simd<f32, 4>
+    /// Metallic, roughness, normal map strength, occlusion strength.
+    pub surf: simd<f32, 4>
+    /// Has a normal map, is unlit, is two-sided.
+    pub flags: simd<u32, 4>
+}
+
+@repr(C, nopad) @derive(abi.Metal, Copy)
+pub struct Lamp {
+    /// Position and range.
+    pub pos: simd<f32, 4>
+    pub color: simd<f32, 4>
+}
+
+/// A screen-space gizmo stroke in pixels.
+@repr(C, nopad) @derive(abi.Metal, Copy)
+pub struct Stroke {
+    pub seg: simd<f32, 4>
+    pub color: simd<f32, 4>
+    /// Half width at each end.
+    pub width: simd<f32, 4>
+}
+
+@repr(C, nopad) @derive(abi.Metal, Copy)
+pub struct Frame {
+    pub view_proj: [simd<f32, 4>; 4]
+    /// Three cascades, four columns each.
+    pub shadow: [simd<f32, 4>; 12]
+    /// Six planes for the camera, then six for each cascade.
+    pub planes: [simd<f32, 4>; 24]
+    /// World size of a shadow texel per cascade.
+    pub splits: simd<f32, 4>
+    /// Eye position and near plane.
+    pub eye: simd<f32, 4>
+    /// Camera basis; `w` of right and up hold the half-angle tangents.
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub fwd: simd<f32, 4>
+    /// Direction to the sun and its intensity.
+    pub sun: simd<f32, 4>
+    pub sun_color: simd<f32, 4>
+    /// `w`: ambient strength.
+    pub zenith: simd<f32, 4>
+    /// `w`: exposure.
+    pub horizon: simd<f32, 4>
+    /// `w`: fog density.
+    pub ground: simd<f32, 4>
+    /// Bloom, stars, grid opacity, time.
+    pub post: simd<f32, 4>
+    /// Target size in pixels, then its reciprocal.
+    pub size: simd<f32, 4>
+    /// Instances, lamps, selected instances, draw buckets per view.
+    pub counts: simd<u32, 4>
+}

@@ -1,0 +1,55 @@
+namespace render
+
+/// CPU-only snapshot for editor hit testing. GPU resources stay in Renderer.
+pub struct Sheet { pub path: str, pub aspect: f32 }
+
+pub fn Renderer.sheet_info(r: Renderer) -> Vec<Sheet> { r.sheets.clone() }
+
+fn sheet_id(sheets: Vec<Sheet>, path: str) -> u64 {
+    for i in 0..sheets.len() { if sheets[i].path == path { return i + 1 } }
+    0
+}
+
+/// Level zero only. The shader addresses individual texels within a cell.
+fn sheet_texture(dev: Obj, w: u64, h: u64, pixels: [u8]) -> Obj needs { Mtl } {
+    let d = Mtl.tex_desc(Mtl.tex_class(), 71, w, h, false)
+    Mtl.set_usage(d, 1)
+    Mtl.set_storage(d, 0)
+    let t = Mtl.texture(dev, d)
+    Mtl.write_pixels(t, Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, pixels, w * 4)
+    t
+}
+
+pub fn Renderer.add_sheet(mut r: Renderer, path: str, w: u64, h: u64, pixels: [u8]) -> bool needs { Mtl } {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || pixels.len != w * h * 4 { return false }
+    let texture = sheet_texture(r.dev, w, h, pixels)
+    let id = sheet_id(r.sheets, path)
+    let aspect = w.to_f32() / h.to_f32()
+    if id == 0 {
+        r.sheets.push(Sheet { path: path.clone(), aspect })
+        r.sheet_textures.push(texture)
+    } else {
+        Mtl.release(r.sheet_textures[id - 1])
+        r.sheets[id - 1].aspect = aspect
+        r.sheet_textures[id - 1] = texture
+    }
+    true
+}
+
+/// Sheet indices are local to a frame. Committed Metal command buffers retain
+/// textures until the GPU has finished reading them.
+pub fn Renderer.retain_sheets(mut r: Renderer, paths: Vec<str>) needs { Mtl } {
+    let old = std.mem.replace(mut r.sheets, [])
+    let textures = std.mem.replace(mut r.sheet_textures, [])
+    for i in 0..old.len() {
+        if old[i].path=="/preview" || paths.contains(old[i].path) {
+            r.sheets.push(old[i].clone())
+            r.sheet_textures.push(textures[i])
+        } else { Mtl.release(textures[i]) }
+    }
+}
+
+pub fn Renderer.sheet_address(r: Renderer, path: str) -> Option<u64> {
+    let id = sheet_id(r.sheets,path)
+    if id==0 { .None } else { .Some(Obj.address(r.sheet_textures[id-1])) }
+}

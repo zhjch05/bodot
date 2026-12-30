@@ -1,0 +1,338 @@
+/// Project-relative file assets and explicitly provided Blood assets share a
+/// namespace. Engine parsing itself requires no filesystem capabilities.
+namespace bodot
+
+pub fn Project.add_scene(mut p: Project, key: str, scene: engine.Scene) -> str {
+    if !key.starts_with("blood:") || !engine.valid_id(key[6..key.len].clone()) { return "expected blood:<asset>" }
+    if p.library.contains(key) { return "duplicate scene $key" }
+    let probe = p.world()
+    for d in scene.types {
+        let error = probe.register(d)
+        if error != "" { return error }
+    }
+    for d in scene.types { p.asset_types.push(d.clone()) }
+    p.schema = std.mem.replace(mut probe.schema, [])
+    p.library.insert(key.clone(), scene.text())
+    ""
+}
+
+fn scene_source(w: ecs.World<engine.Table>, path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("blood:") { return w.library.get_view(path).cloned().unwrap_or("") }
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+fn dependencies(mut w: ecs.World<engine.Table>, text: str) -> str needs { std.sys.Fs } {
+    let queue = [text.clone()].to_vec()
+    let seen = Set.new<str>()
+    let at = 0u64
+    while at < queue.len() {
+        let lines = queue[at].split("\n")
+        at += 1
+        let pending: Vec<str> = []
+        for line in lines {
+            let s = line.trim()
+            if !s.starts_with("mount ") { continue }
+            let words = engine.tokens(s)
+            if words.len()!=3 { return "expected mount <scope> <asset>" }
+            let path = ecs.unquote(words[2])
+            if seen.contains(path) { continue }
+            if !path.starts_with("blood:") && (!path.starts_with("scenes/") || path.contains("..") || !path.ends_with(".bdsn")) {
+                return "expected scenes/*.bdsn or blood:<asset>, got $path"
+            }
+            seen.insert(path.clone())
+            let src = if path.starts_with("blood:") { scene_source(w,path) } else { std.sys.Fs.read_text(path) ?? "" }
+            if src == "" { return "missing scene asset $path" }
+            w.library.insert(path.clone(),src.clone())
+            pending.push(move src)
+        }
+        for source in move pending { queue.push(move source) }
+    }
+    ""
+}
+
+@derive(std.Json)
+struct SceneDiagnostic { ok: bool, file: str, message: str, entities: u64 }
+
+@derive(std.Json)
+struct PropertySpec { name: str, doc: str, kind: str, default_value: str, min: f32, max: f32, choices: Vec<str>, when: str }
+@derive(std.Json)
+struct ComponentSpec { key: str, fields: Vec<PropertySpec> }
+
+fn scene_schema(w: ecs.World<engine.Table>) -> str {
+    let all: Vec<ComponentSpec> = []
+    let blank = engine.blanks()
+    for bit in 0..w.component_count() {
+        if ecs.flag(bit) == engine.GLOBAL { continue }
+        let fields = w.fields(bit)
+        let component = ComponentSpec { key:w.key(bit), fields:[] }
+        for i in 0..fields.len() {
+            let f = fields[i]
+            let kind = match f.kind {
+                .Float => "float", .Int => "int", .Bool => "bool", .Text => "text",
+                .Vec3 => "vec3", .Color => "color", .Angles => "angles", .Link => "entity", .Pick => "enum",
+            }
+            component.fields.push(PropertySpec { name:f.name.clone(),doc:f.doc.clone(),kind,default_value:engine.show_field(f,engine.original(blank,bit,i,f)),min:f.min,max:f.max,choices:engine.choices(f),when:f.when.clone() })
+        }
+        all.push(move component)
+    }
+    std.json.encode(all)
+}
+
+priv fn diagnostic(file:str, message:str, ok:bool, count:u64) -> u8 needs { std.sys.Stdio } {
+    say(std.json.encode(SceneDiagnostic { ok,file:file.clone(),message:message.clone(),entities:count }))
+    if ok { 0 } else { 1 }
+}
+
+fn scene_cli(p:Project, args:Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cmd = if args.len()>1 { args[1].clone() } else { "help" }
+    if cmd!="commit" && cmd!="revision" && cmd!="origin" && cmd!="pin" && cmd!="unpin" { return execute_scene(p,args,cmd) }
+    // Serialize coordinated writers before reading the current version. The
+    // second writer sees the first one's published fields and can rebase.
+    try {
+        std.sys.Fs.make_dir_all(HOME)?
+        let fd=std.sys.Fs.open(".bodot/scenes.lock",.ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd,.Exclusive)?
+        execute_scene(p,args,cmd)
+    } catch { _ => diagnostic("","cannot lock scene",false,0) }
+}
+
+fn execute_scene(p:Project,args:Vec<str>,cmd:str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let w = p.world()
+    if cmd=="schema" { say(scene_schema(w)); return 0 }
+    if cmd=="help" {
+        say("scene schema | origin FILE @id component.field | revision FILE [--pin] | pin REVISION | unpin REVISION | commit FILE REVISION PATCHFILE | check [FILE] | index FILE [component] | get FILE @id | apply FILE PATCHFILE | patch FILE @id field=value | expand FILE | migrate FILE | fmt FILE | snapshot FILE")
+        return 0
+    }
+    if cmd=="pin" || cmd=="unpin" {
+        if args.len()!=3 || !pin_revision(args[2],cmd=="pin") { return diagnostic("","expected an available revision",false,0) }
+        say(args[2])
+        return 0
+    }
+    let path = if args.len()>2 { args[2].clone() } else { p.scene.clone() }
+    let text = scene_source(w,path)
+    if text=="" { return diagnostic(path,"missing or empty scene",false,0) }
+    let error = dependencies(mut w,text)
+    if error!="" { return diagnostic(path,error,false,0) }
+    let r = engine.load(mut w,text)
+    if !r.ok { return diagnostic(path,r.text,false,0) }
+    let guard = scene_guard(w)
+    guard.expected = revision_of(guard,text)
+    if (cmd=="revision" || cmd=="origin") && !remember(w,text,guard.expected) {
+        return diagnostic(path,"cannot store merge base",false,w.len())
+    }
+    if cmd=="revision" {
+        if args.len()==4 && args[3]=="--pin" {
+            if !pin_revision(guard.expected,true) { return diagnostic(path,"cannot pin revision",false,w.len()) }
+        } else if args.len()!=3 { return diagnostic(path,"expected revision FILE [--pin]",false,w.len()) }
+        say(guard.expected)
+        return 0
+    }
+    if cmd=="origin" && args.len()==5 {
+        let result = field_origin(w,path,args[3],args[4])
+        if result=="" { return diagnostic(path,"unknown entity or field",false,w.len()) }
+        say(result)
+        return 0
+    }
+    if cmd=="check" {
+        for problem in inspect_scene(w) {
+            if !problem.warning { return diagnostic(path,"@${w.scene_id(problem.entity)} ${problem.field} ${problem.why}",false,w.len()) }
+        }
+        return diagnostic(path,"valid",true,w.len())
+    }
+    if cmd=="index" {
+        say(scene_index(w, if args.len()>3 { args[3].clone() } else { "" }))
+        return 0
+    }
+    if cmd=="get" && args.len()==4 {
+        let hits = engine.resolve(w,[],args[3])
+        if hits.len()!=1 { return diagnostic(path,"expected one entity",false,w.len()) }
+        say(engine.record(w,engine.blanks(),hits[0]))
+        return 0
+    }
+    let output = ""
+    if (cmd=="apply" && args.len()==4) || (cmd=="commit" && args.len()==5) {
+        if cmd=="commit" {
+            if !path.ends_with(".bdsn") || path.starts_with("blood:") { return diagnostic(path,"expected a .bdsn file",false,w.len()) }
+        }
+        if w.document.source=="" { return diagnostic(path,"migrate to v2 before applying edits",false,w.len()) }
+        let edits = try { std.sys.Fs.read_text(args[args.len()-1])? } catch { _ => return diagnostic(path,"cannot read patch file",false,w.len()) }
+        if cmd=="commit" {
+            for line in edits.split("\n") {
+                let s = line.trim()
+                if s!="" && !s.starts_with("//") && !s.starts_with("patch ") && !s.starts_with("entity ") && !s.starts_with("omit ") {
+                    return diagnostic(path,"commit accepts entity, patch and omit records",false,w.len())
+                }
+            }
+        }
+        let separator = if text.ends_with("\n") { "" } else { "\n" }
+        output = if cmd=="commit" { engine.merge_edits(text,edits) } else { "$text$separator$edits" }
+        if cmd=="commit" && args[3]!=guard.expected {
+            let base = p.world()
+            if !recall(mut base,args[3]) { return diagnostic(path,"conflict: unavailable merge base",false,w.len()) }
+            let local = base.empty_like()
+            let patched=engine.load(mut local,engine.merge_edits(base.document.source,edits))
+            if !patched.ok { return diagnostic(path,patched.text,false,w.len()) }
+            let plan=rebase_overlay(base,local,w,edits)
+            if plan.error.starts_with("{") { say(plan.error); return 1 }
+            if plan.error!="" { return diagnostic(path,plan.error,false,w.len()) }
+            output=plan.text.clone()
+        }
+        // A commit cannot introduce mounts. Validate against the exact assets
+        // we fingerprinted, then compare them again under the writer lock.
+        if cmd=="apply" {
+            let missing = dependencies(mut w,output)
+            if missing!="" { return diagnostic(path,missing,false,0) }
+        }
+        let checked = engine.load(mut w,output)
+        if !checked.ok { return diagnostic(path,checked.text,false,0) }
+    } else if cmd=="patch" && args.len()>=5 {
+        if !args[3].starts_with("@") || w.document.source=="" { return diagnostic(path,"expected a v2 @id",false,w.len()) }
+        let id=args[3][1..args[3].len].clone()
+        let .Some(e)=w.named(id) else { return diagnostic(path,"unknown entity",false,w.len()) }
+        let line="patch $id"
+        for i in 4..args.len() {
+            let word=args[i]
+            let key=assignment_key(word)
+            let dot=key.find(".") ?? key.len
+            if dot==key.len || word.contains("\n") || engine.tokens(word).len()!=1 {
+                return diagnostic(path,"expected one field per argument",false,w.len())
+            }
+            let .Some(bit)=w.lookup(key[0..dot].clone()) else { return diagnostic(path,"unknown component",false,w.len()) }
+            if !w.has(e,bit) { return diagnostic(path,"missing component",false,w.len()) }
+            line="$line $word"
+        }
+        output=engine.merge_edits(text,line)
+        let loaded = engine.load(mut w,output)
+        if !loaded.ok { return diagnostic(path,loaded.text,false,0) }
+    } else if cmd=="expand" || cmd=="migrate" { output=engine.expand_scene(w) }
+    else if cmd=="snapshot" { output=engine.snapshot(w) }
+    else if cmd=="fmt" {
+        let formatted = std.text.Builder.new()
+        for line in text.split("\n") {
+            let s = line.trim()
+            if s=="" { continue }
+            if s.starts_with("//") { formatted.push_line(s); continue }
+            let words=engine.tokens(s)
+            for i in 0..words.len() { if i>0 { formatted.push_str(" ") }; formatted.push_str(words[i]) }
+            formatted.push_str("\n")
+        }
+        output=formatted.finish()
+    } else { return diagnostic(path,"invalid arguments, see scene help",false,w.len()) }
+    if cmd=="apply" || cmd=="patch" || cmd=="commit" {
+        for problem in inspect_scene(w) {
+            if !problem.warning { return diagnostic(path,report(problem),false,w.len()) }
+        }
+    }
+    if cmd=="commit" {
+        let revision=revision_of(guard,output)
+        if !remember(w,output,revision) { return diagnostic(path,"cannot store merge base",false,w.len()) }
+        let error = publish_locked(path,output,guard,false)
+        if error!="" { return diagnostic(path,error,false,w.len()) }
+        say(revision)
+        return 0
+    }
+    try { std.sys.Stdio.write_out(output)? } catch { _ => return 1 }
+    0
+}
+
+@derive(std.Json)
+struct SceneIndexEntry { id: str, label: str, origin: str }
+
+fn scene_index(w: ecs.World<engine.Table>, component: str) -> str {
+    let out: Vec<SceneIndexEntry> = []
+    let target = if component == "" { "all" } else { "with:$component" }
+    let ids = engine.resolve(w,[],target)
+    ids.sort_by_key({ e => e.ix })
+    for e in ids {
+        let i = e.ix.to_u64()
+        let origin = if i < w.document.rows.len() && w.document.rows[i].entity == e {
+            w.document.rows[i].origin.clone()
+        } else { "" }
+        out.push(SceneIndexEntry { id:w.scene_id(e), label:engine.entity_name(w,e), origin })
+    }
+    std.json.encode(out)
+}
+
+/// A custom host gets the same schema and dependency resolver as the editor.
+/// Publish only a completely resolved world.
+pub fn Project.load_scene(p: Project, mut w: ecs.World<engine.Table>, path: str) -> engine.Reply needs { std.sys.Fs } {
+    let fresh = p.world()
+    let text = scene_source(fresh,path)
+    if text == "" { return engine.Reply { ok:false, text:"missing or empty scene $path", touched:[] } }
+    let error = dependencies(mut fresh,text)
+    if error != "" { return engine.Reply { ok:false, text:error, touched:[] } }
+    let loaded = engine.load(mut fresh,text)
+    if loaded.ok { fresh.document.revision = revision_of(scene_guard(fresh),text); w = move fresh }
+    loaded
+}
+
+/// A compatible field reload keeps the live world and its history. Only an
+/// unedited tab without history may fall back to a structural replacement.
+fn reload_fields(mut a: App, move next: ecs.World<engine.Table>) -> str {
+    if a.mode!=.Edit || a.h.is_open || a.agent.state!=.Idle || a.typing { return "finish the active edit first" }
+    if next.document.source=="" { return "conflict: expected a BDSN scene" }
+    if !a.dirty() && a.h.done.len()==0 && a.h.undone.len()==0 {
+        let changed=next.len()!=a.w.len()
+        for row in next.document.rows {
+            if a.w.named(row.id) is .Some(e) {
+                if !row.mask.same(a.w.members(e)) { changed=true; break }
+            } else { changed=true; break }
+        }
+        if changed {
+            let ids=mapped_ids(a.w,next,a.sel)
+            reset(mut a)
+            a.w=move next
+            a.sel=ids
+            return ""
+        }
+    }
+    let error=reconcile(mut a.w,mut a.h,mut a.sel,mut a.only,mut a.rev,mut a.saved,move next)
+    if error!="" { return error }
+    invalidate_scene(mut a)
+    a.log("reloaded ${a.path}")
+    ""
+}
+
+fn invalidate_scene(mut a: App) {
+    a.problems.clear()
+    a.folded.clear()
+    a.wired=(0,[],[])
+    a.wires.clear()
+    a.conflict=""
+    a.checkpoint="!"
+}
+
+fn poll_scene(p: Project, mut a: App) needs { std.sys.Fs } {
+    if a.w.document.source=="" || a.mode != .Edit || a.h.is_open || a.agent.state != .Idle || a.typing { return }
+    let text = scene_source(a.w,a.path)
+    if text=="" { return }
+    if a.w.document.revision=="" { return }
+    let changed = revision_of(scene_guard(a.w),text) != a.w.document.revision
+    for path in a.w.document.assets {
+        if path.starts_with("blood:") { continue }
+        if a.w.library.get_view(path) is .Some(old) && scene_source(a.w,path) != old { changed = true; break }
+    }
+    if !changed { return }
+    let error=a.reload_from(p)
+    if error!="" && error!=a.conflict { report_conflict(mut a,error) }
+}
+
+/// Refresh the active tab from its owning project, preserving compatible
+/// history. An empty result means success. Conflicting fields return JSON.
+pub fn App.reload_from(mut a: App, p: Project) -> str needs { std.sys.Fs } {
+    let next = p.world()
+    if next.schema.len()!=a.w.schema.len() { return "conflict: scene schema changed" }
+    for i in 0..next.schema.len() {
+        if next.schema[i].path!=a.w.schema[i].path { return "conflict: scene schema changed" }
+    }
+    let r=p.load_scene(mut next,a.path)
+    if !r.ok { return r.text.clone() }
+    reload_fields(mut a,move next)
+}
+
+fn report_conflict(mut a: App, error: str) {
+    a.conflict=error.clone()
+    a.log("! $error")
+    a.tell(.Bad,error)
+}

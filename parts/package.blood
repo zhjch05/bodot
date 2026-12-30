@@ -1,0 +1,10 @@
+/// `parts`: your game's components. Plain data with no engine access, so the engine can store it.
+Package {
+    name: "parts"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "ecs" }
+    ]
+}

@@ -1,0 +1,44 @@
+/// Resolve storage from the concrete table in the trait signature. Field names
+/// are scene keys and need not match the spelling of their component types.
+namespace ecs
+
+priv fn storage_name(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let .Trait { fns, .. } = std.meta.def_info(s, s.trait_def).shape else {
+        fail std.meta.Refused { field: "", reason: "expected a component trait" }
+    }
+    for method in fns {
+        if method.name != "column" || method.params.len() != 1 { continue }
+        let .Named { def, .. } = s.types[method.params[0].ty.id] else { continue }
+        let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { continue }
+        let name = ""
+        for field in fields {
+            let .Some(item) = std.meta.instance_item(s, field.ty, "ecs.Col") else { continue }
+            let .Named { def: component, .. } = s.types[item.id] else { continue }
+            if component.id != s.target.id { continue }
+            if name != "" { fail std.meta.Refused { field: field.name.clone(), reason: "multiple columns for the same component" } }
+            name = field.name.clone()
+        }
+        if name != "" { return name }
+    }
+    fail std.meta.Refused { field: "", reason: "include this component in a system callback" }
+}
+
+pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let name = storage_name(s)?
+    let swap = std.meta.declared_use(s, "ecs.exchange")?
+    let b = std.meta.builder(s)
+    let t = std.meta.param(mut b, 0)
+    let c = std.meta.param(mut b, 1)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "name", overflow: .Default, body: quote { $(name) } },
+        std.meta.ImplFn { name: "column", overflow: .Default, body: quote { $t.$(name) } },
+        std.meta.ImplFn { name: "swap", overflow: .Default, body: quote { $swap(mut $t.$(name), mut $c) } },
+    ])
+}
+
+/// Game data uses the same namespace for entity components and world resources.
+@deriver(expand_derives: [std.Default, ecs.Reflect])
+pub trait Component {}
+
+@deriver(expand_derives: [resources.Resource])
+pub trait Resource {}

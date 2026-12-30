@@ -1,0 +1,69 @@
+/// Offline shelf packing. Input order is the animation order, independent of
+/// physical placement. Keep one transparent pixel between neighbouring frames.
+namespace bodot
+
+struct Packed { picture: image.Image, rects: str }
+
+fn pack_frames(images: Vec<image.Image>, sources: Vec<engine.FrameRect>, width: u64) -> Option<Packed> {
+    if width == 0 || width > 16384 || images.len() == 0 || images.len() != sources.len() { return .None }
+    let order: Vec<u64> = []
+    let dest: Vec<engine.FrameRect> = []
+    for i in 0..sources.len() {
+        let a = sources[i]
+        if a.w == 0 || a.h == 0 || a.w.to_u64() > width || a.h > 16384 ||
+            a.x.to_u64() + a.w.to_u64() > images[i].w.to_u64() ||
+            a.y.to_u64() + a.h.to_u64() > images[i].h.to_u64() { return .None }
+        order.push(i)
+        dest.push(a)
+    }
+    order.sort_by_key({ i => (16384 - sources[i].h.to_u64()) << 32 | i })
+    let (x, y, used, height) = (0u64, 0u64, 0u64, 0u64)
+    for i in order {
+        let a = sources[i]
+        if x + a.w.to_u64() > width { x = 0; y = height + 1 }
+        dest[i].x = x.to_u32()
+        dest[i].y = y.to_u32()
+        used = std.num.max(used, x + a.w.to_u64())
+        height = std.num.max(height, y + a.h.to_u64())
+        if height > 16384 || used * height > 67108864 { return .None }
+        x += a.w.to_u64() + 1
+    }
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(used * height * 4, 0)
+    let rects: Vec<str> = []
+    for i in 0..dest.len() {
+        let a = sources[i]
+        let b = dest[i]
+        rects.push("${b.x},${b.y},${b.w},${b.h}")
+        for row in 0..a.h.to_u64() {
+            let src = ((a.y.to_u64() + row) * images[i].w.to_u64() + a.x.to_u64()) * 4
+            let dst = ((b.y.to_u64() + row) * used + b.x.to_u64()) * 4
+            for k in 0..a.w.to_u64() * 4 { pixels[dst + k] = images[i].pixels[src + k] }
+        }
+    }
+    .Some(Packed { picture: image.Image { w: used.to_u32(), h: height.to_u32(), pixels }, rects: join(rects, "/") })
+}
+
+fn pack_files(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4 || !args[1].ends_with(".png") { say("bodot pack OUTPUT.png MAX_WIDTH INPUT[#x,y,w,h] ..."); return 1 }
+    let images: Vec<image.Image> = []
+    let sources: Vec<engine.FrameRect> = []
+    for i in 3..args.len() {
+        let spec = args[i]
+        let end = spec.rfind("#") ?? spec.len
+        let path = spec[0..end].clone()
+        if path == args[1] { say("Use a different output path"); return 1 }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => { say("Cannot read $path"); return 1 } }
+        let pic = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { _ => { say("Cannot decode $path"); return 1 } }
+        if end < spec.len {
+            let l = engine.Atlas { rects: spec[end + 1..spec.len].clone() }.layout()
+            if l.rects.len() != 1 || !l.valid(0) { say("Invalid crop $spec"); return 1 }
+            sources.push(l.rects[0])
+        } else { sources.push(engine.FrameRect { w: pic.w, h: pic.h }) }
+        images.push(move pic)
+    }
+    let .Some(result) = pack_frames(images, sources, num(args[2], 0)) else { say("Check crop bounds and atlas size"); return 1 }
+    try { std.sys.Fs.write(args[1], image.png_encode(result.picture)?)? } catch { _ => { say("Could not write atlas"); return 1 } }
+    say("atlas.file=\"${args[1]}\" atlas.rects=\"${result.rects}\"")
+    0
+}

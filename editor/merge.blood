@@ -1,0 +1,236 @@
+/// Three-way field reconciliation. Only the scratch world is mutated until
+/// validation succeeds. Entity links compare by persistent ID, never by slot.
+namespace bodot
+
+@derive(std.Json)
+struct FieldConflict { ok: bool = false, message: str = "field conflict", id: str, field: str, base: str, local: str, external: str }
+
+struct ExternalEdit { e: ecs.Entity, bit: u64, field: u64, value: ecs.Value }
+struct MergePlan {
+    external: Vec<ExternalEdit> = [],
+    pending: bool = false,
+    reordered: bool = false,
+    error: str = "",
+}
+
+fn literal(w: ecs.World<engine.Table>, f: ecs.Field, v: ecs.Value) -> str {
+    if v is .Link { e } && w.alive(e) { return "@${w.scene_id(e)}" }
+    engine.show_field(f,v)
+}
+
+/// Reserve stable handles for entities that exist only on one side of an
+/// undo boundary. A local addition has no baseline and saves as an entity.
+fn history_target(old:ecs.World<engine.Table>, next:ecs.World<engine.Table>, e:ecs.Entity) -> Option<ecs.Entity> {
+    let id=old.scene_id(e)
+    let .Some(slot)=next.document.index.get_view(id) else { return next.named(id) }
+    .Some(next.document.rows[slot.to_u64()].entity)
+}
+
+fn relocate(old: ecs.World<engine.Table>, next: ecs.World<engine.Table>, v: ecs.Value) -> Option<ecs.Value> {
+    if v is .Link { e } && e!=ecs.NONE {
+        let .Some(target)=history_target(old,next,e) else { return .None }
+        return .Some(.Link { e:target })
+    }
+    .Some(v.clone())
+}
+
+priv fn stage_overlay(base:ecs.World<engine.Table>, old:ecs.World<engine.Table>, mut next:ecs.World<engine.Table>) -> MergePlan {
+    let edits=engine.document_delta(old,base.document)
+    let local=base.empty_like()
+    let loaded=engine.load(mut local,engine.merge_edits(base.document.source,edits))
+    if !loaded.ok { return MergePlan { error:"conflict: ${loaded.text}" } }
+    let overlay=rebase_overlay(base,local,next,edits)
+    if overlay.error!="" { return MergePlan { error:overlay.error.clone() } }
+    let merged=next.empty_like()
+    let checked=engine.load(mut merged,overlay.text)
+    if !checked.ok { return MergePlan { error:"conflict: ${checked.text}" } }
+    let plan=MergePlan { reordered:old.len()!=merged.len() }
+    let doc=next.document.clone()
+    doc.rows=[]
+    doc.index=Map.new<str,u32>()
+    for row in merged.document.rows {
+        let e=row.entity
+        let before=row.clone()
+        if next.document.index.get_view(row.id) is .Some(ix) {
+            before=next.document.rows[ix.to_u64()].clone()
+            before.entity=e
+        } else {
+            before.baseline=""
+            before.mask=ecs.Membership {}
+        }
+        doc.index.insert(row.id.clone(),e.ix)
+        doc.rows.push(move before)
+        let .Some(l)=old.named(row.id) else { plan.reordered=true; continue }
+        let mask=old.members(l)
+        if l!=e || !mask.same(row.mask) { plan.reordered=true }
+        if local.document.index.get_view(row.id) is .Some(li) && local.document.rows[li.to_u64()].baseline==row.baseline { continue }
+        for bit in 0..old.component_count() {
+            if !mask.has(bit) || !row.mask.has(bit) { continue }
+            let fields=old.fields(bit)
+            for f in 0..fields.len() {
+                let .Some(a)=ecs.World.get(old,l,bit,f) else { continue }
+                let .Some(b)=ecs.World.get(merged,e,bit,f) else { continue }
+                if literal(old,fields[f],a)==literal(merged,fields[f],b) { continue }
+                if fields[f].kind==.Pick { return MergePlan { error:"conflict: variant changed @${row.id}" } }
+                plan.external.push(ExternalEdit { e:l,bit,field:f,value:b.clone() })
+            }
+        }
+    }
+    for row in next.document.rows {
+        if doc.index.contains(row.id) { continue }
+        let tomb=row.clone()
+        tomb.entity=merged.handle(doc.rows.len().to_u32())
+        doc.index.insert(row.id.clone(),tomb.entity.ix)
+        doc.rows.push(move tomb)
+    }
+    for binding in old.document.bindings {
+        let .Some(e)=merged.named(old.scene_id(binding.e)) else { continue }
+        if binding.token!="" {
+            let key=assignment_key(binding.token)
+            if base.document.index.get_view(old.scene_id(binding.e)) is .Some(slot) {
+                let prior=engine.directive(base.document.rows[slot.to_u64()],key)
+                if prior==binding.token && engine.directive(doc.rows[e.ix.to_u64()],key)!=prior { continue }
+            }
+            doc.bind(e,binding.bit,binding.field,binding.token)
+        }
+    }
+    merged.document=move doc
+    // Pending deletes need a real free slot with a newer generation before
+    // subsequent spawns can reuse it. Undo can still revive the old handle.
+    for i in merged.len()..merged.document.rows.len() {
+        let tomb=merged.document.rows[i].entity
+        if !merged.revive(tomb,engine.NAME | engine.TRANSFORM) || !merged.despawn(tomb) {
+            return MergePlan { error:"conflict: cannot reserve deleted entity" }
+        }
+        plan.reordered=true
+    }
+    let result=engine.save(merged)
+    plan.pending=result!=next.document.source
+    if result!=overlay.text && plan.pending {
+        let verify=merged.empty_like()
+        if !engine.load(mut verify,result).ok || engine.expand_scene(verify)!=engine.expand_scene(merged) {
+            return MergePlan { error:"conflict: structural changes did not round trip" }
+        }
+    }
+    next=move merged
+    move plan
+}
+
+priv fn remap_cells(old:ecs.World<engine.Table>, next:ecs.World<engine.Table>, cells:Vec<ecs.Cell>) -> Option<Vec<ecs.Cell>> {
+    let out:Vec<ecs.Cell>=[]
+    for cell in cells {
+        let .Some(value)=relocate(old,next,cell.value) else { return .None }
+        out.push(ecs.Cell { bit:cell.bit,field:cell.field,value })
+    }
+    .Some(move out)
+}
+
+/// Keep captured values and handles in both directions. Carry unrelated
+/// external component bits through historical add/drop operations.
+priv fn rebase_stack(mut stack: Vec<ecs.Tx>, old: ecs.World<engine.Table>, next: ecs.World<engine.Table>, plan: MergePlan) -> bool {
+    let keep: Vec<ecs.Tx>=[]
+    for tx in stack {
+        let ops: Vec<ecs.Op>=[]
+        for op in tx.ops {
+            match op {
+                .Bind { e,bit,field,from,to } => {
+                    let .Some(target)=history_target(old,next,e) else { continue }
+                    ops.push(.Bind { e:target,bit,field,from:from.clone(),to:to.clone() })
+                }
+                .Set { e,bit,field,from,to } => {
+                    let .Some(target)=history_target(old,next,e) else { continue }
+                    let stale=old.has(e,bit) && !next.has(target,bit) && next.alive(target)
+                    for change in plan.external {
+                        if change.e==e && change.bit==bit && change.field==field { stale=true; break }
+                    }
+                    if stale { continue }
+                    let .Some(before)=relocate(old,next,from) else { return false }
+                    let .Some(after)=relocate(old,next,to) else { return false }
+                    ops.push(.Set { e:target,bit,field,from:before,to:after })
+                }
+                .Mask { e,from,to,cells } => {
+                    let .Some(target)=history_target(old,next,e) else { continue }
+                    let changed=old.members(e).toggled(next.members(target))
+                    if from.toggled(to).overlaps(changed) { return false }
+                    let .Some(data)=remap_cells(old,next,cells) else { return false }
+                    ops.push(.Mask { e:target,from:from.toggled(changed),to:to.toggled(changed),cells:data })
+                }
+                .Despawn { e,mask,cells } => {
+                    let .Some(target)=history_target(old,next,e) else { return false }
+                    let .Some(data)=remap_cells(old,next,cells) else { return false }
+                    ops.push(.Despawn { e:target,mask:mask.clone(),cells:data })
+                }
+                .Spawn { e,mask,cells } => {
+                    let .Some(target)=history_target(old,next,e) else { return false }
+                    let .Some(data)=remap_cells(old,next,cells) else { return false }
+                    ops.push(.Spawn { e:target,mask:mask.clone(),cells:data })
+                }
+            }
+        }
+        if ops.len()>0 { keep.push(ecs.Tx { label:tx.label.clone(),author:tx.author,revision:tx.revision,ops }) }
+    }
+    stack=move keep
+    true
+}
+
+fn mapped_ids(old: ecs.World<engine.Table>, next: ecs.World<engine.Table>, ids: Vec<ecs.Entity>) -> Vec<ecs.Entity> {
+    let out: Vec<ecs.Entity>=[]
+    for e in ids { if old.alive(e) && next.named(old.scene_id(e)) is .Some(id) { out.push(id) } }
+    move out
+}
+
+fn reconcile(mut w: ecs.World<engine.Table>, mut h: ecs.History, mut sel: Vec<ecs.Entity>, mut only: Vec<ecs.Entity>, mut rev:u64, mut saved:u64, move next: ecs.World<engine.Table>) -> str {
+    if h.is_open { return "conflict: finish the active transaction" }
+    let base=w.empty_like()
+    let src=if w.document.disk=="" { w.document.source.clone() } else { w.document.disk.clone() }
+    if w.document.revision!="" && revision_of(scene_guard(w),src)!=w.document.revision {
+        return "conflict: unavailable editor base"
+    }
+    if !engine.load(mut base,src).ok { return "conflict: invalid editor base" }
+    let plan=stage_overlay(base,w,mut next)
+    if plan.error!="" { return plan.error.clone() }
+    // Undone spawns have no live row. Reserve their ID for redo even if
+    // an external insertion now occupies the previous slot.
+    for tx in h.undone {
+        for op in tx.ops {
+            if op is .Spawn { e,.. } && !w.alive(e) {
+                let id=w.scene_id(e)
+                if next.document.index.contains(id) || next.document.reserved.contains(id) {
+                    return "conflict: redo would replace @$id"
+                }
+                let target=next.handle(next.document.rows.len().to_u32())
+                if !next.revive(target,engine.NAME | engine.TRANSFORM) || !next.despawn(target) { return "conflict: cannot reserve redo" }
+                next.document.index.insert(id.clone(),target.ix)
+                next.document.rows.push(ecs.Origin { id,entity:target,mask:ecs.Membership {},baseline:"",origin:"" })
+                plan.reordered=true
+            }
+        }
+    }
+    let history=h.clone()
+    if !rebase_stack(mut history.done,w,next,plan) || !rebase_stack(mut history.undone,w,next,plan) {
+        return "conflict: structural undo history requires manual reconciliation"
+    }
+    if plan.reordered {
+        sel=mapped_ids(w,next,sel)
+        only=mapped_ids(w,next,only)
+        w=move next
+    } else {
+        // Keep external deltas out of user history. Roll back even if a
+        // component rejects a write after the scratch validation.
+        let incoming=ecs.History.new()
+        for delta in plan.external {
+            if !incoming.set(mut w,delta.e,delta.bit,delta.field,delta.value) {
+                incoming.rollback(mut w)
+                return "conflict: incompatible field during reload"
+            }
+        }
+        w.document=std.mem.replace(mut next.document,ecs.Document {})
+        w.library=std.mem.replace(mut next.library,Map.new<str,str>())
+    }
+    h=move history
+    rev=if h.done.len()==0 { 0 } else { h.done[h.done.len()-1].revision }
+    if !plan.pending { saved=rev }
+    else if saved==rev { saved=0xffffffffffffffff }
+    w.document.rebased=true
+    ""
+}

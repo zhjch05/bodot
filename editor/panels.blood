@@ -1,0 +1,268 @@
+/// The window: top bar, islands, dividers and status bar. The view is a pure function of `App`;
+/// gestures come back as `Msg`.
+namespace bodot
+
+priv fn main_id() -> ui.Id { ui.Id.root().child("root").child("main").child("body") }
+/// The inspector's text field for a component field, wherever it is on screen.
+pub fn edit_id(bit: u64, field: u64) -> ui.Id { main_id().child("right").child("comps").child("c").index(bit).child("f").index(field).child("v").child("edit") }
+pub fn name_id() -> ui.Id { main_id().child("right").child("who").child("name") }
+pub fn palette_id() -> ui.Id { ui.Id.root().child("root").child("palette").child("box").child("line").child("q") }
+
+/// The viewport picture, which holds the keyboard while a game runs.
+pub fn view_id() -> ui.Id { main_id().child("mid").child("stage").child("view") }
+
+/// Viewport size in points: what the window leaves after bars and open docks.
+pub fn stage_size(a: App) -> math.Vec2 {
+    let w = a.win.x - GAP * 2.0 - (if a.left_on { a.lay.left + GAP } else { 0.0 }) - (if a.right_on { a.lay.right + GAP } else { 0.0 })
+    let h = a.win.y - TOP - STATUS - TABS - (if a.dock_on { a.lay.dock + GAP } else { 0.0 })
+    math.Vec2.new(std.f32.max(w, 64.0), std.f32.max(h, 64.0))
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let l = look(mut v)
+    keys(a, mut v)
+    v.stack("root", ui.Box { h: .Fill, style: l.root }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            top(a, mut v, l)
+            v.row("body", ui.Box { h: .Fill, pad: ui.Insets.xy(GAP, 0.0) }) { mut v =>
+                if a.left_on {
+                    left(a, mut v, l)
+                    divider(a, mut v, "d1", .Left)
+                }
+                v.col("mid", ui.Box { h: .Fill }) { mut v =>
+                    scene_tabs(a, mut v, l)
+                    stage(a, mut v, l)
+                    if a.dock_on {
+                        divider(a, mut v, "d2", .Bottom)
+                        dock(a, mut v, l)
+                    }
+                }
+                if a.right_on {
+                    divider(a, mut v, "d3", .Right)
+                    right(a, mut v, l)
+                }
+            }
+            status(a, mut v, l)
+        }
+        tint_panel(a, mut v, l)
+        menu(a, mut v, l)
+        palette(a, mut v, l)
+        closing(a, mut v, l)
+        hint_box(a, mut v, l)
+    }
+}
+
+/// A gap that can be dragged. It lights up under the pointer.
+pub fn divider(a: App, mut v: ui.View<Msg>, key: str, edge: Edge) {
+    let held = a.splitting == .Some(edge)
+    let tall = edge == .Left || edge == .Right
+    let hot = held || v.is_hovered(v.scope_id().child(key))
+    let glow = v.style(ui.Style { bg: .Some(rgb(BLUE, if hot { 0.8 } else { 0.0 })), corners: .Capsule })
+    v.row(key, ui.Box { w: if tall { px(GAP) } else { .Fill }, h: if tall { .Fill } else { px(GAP) }, align: .Center, justify: .Center }) { mut v =>
+        v.rect("g", ui.Box { w: if tall { px(2.0) } else { px(56.0) }, h: if tall { px(56.0) } else { px(2.0) }, style: glow })
+    }
+    v.on_click(.CloseMenu)
+    v.on_input { move ev =>
+        let x = ev.rect.x + ev.x
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { .. } => .Send(.Split(edge, .Start, x, y)),
+            .Move => .Send(if held { .Split(edge, .Move, x, y) } else { .Cursor(if tall { .ResizeEW } else { .ResizeNS }) }),
+            .Up { .. } | .Cancel => .Send(.Split(edge, .End, x, y)),
+            .Leave => .Send(.Cursor(.Default)),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn char_key(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
+
+priv fn keys(a: App, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    if a.grab is .Axis(_) {
+        for k in 0..10 { v.key(char_key('0'+k.to_u8()),none,.Delta("$k")) }
+        v.key(char_key('-'),none,.Delta("-"))
+        v.key(char_key('.'),none,.Delta("."))
+        v.key(.Backspace,none,.Delta("back"))
+        v.key(.Enter,none,.Delta("enter"))
+        v.key(.Escape,none,.Escape)
+        return
+    }
+    let cmd = ui.Mods { cmd: true }
+    if a.palette {
+        v.key(.Up, none, .FindMove(false))
+        v.key(.Down, none, .FindMove(true))
+    } else if !a.gaming() {
+        v.key(char_key('q'), none, .UseTool(.Select))
+        v.key(char_key('w'), none, .UseTool(.Move))
+        v.key(char_key('e'), none, .UseTool(.Rotate))
+        v.key(char_key('r'), none, .UseTool(.Scale))
+        v.key(char_key('f'), none, .Focus)
+        v.key(char_key('g'), none, .Grid)
+        v.key(char_key('n'), none, .Snap)
+        v.key(char_key('h'), none, if a.main_pick() is .Some(e) { .Hide(e) } else { .CloseMenu })
+        v.key(.F { n: 2 }, none, .RenameStart)
+        v.key(.Space, none, if a.mode == .Edit { .Play } else { .Pause })
+        v.key(.Backspace, none, .Delete)
+        v.key(.Delete, none, .Delete)
+    }
+    v.key(char_key('g'), cmd, .Lens)
+    v.key(char_key('r'), cmd, .Reload)
+    v.key(char_key('k'), cmd, .Palette)
+    v.key(char_key('z'), cmd, .Undo)
+    v.key(char_key('z'), ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(char_key('d'), cmd, .Duplicate)
+    v.key(char_key('s'), cmd, .Save)
+    v.key(char_key('n'), cmd, .New)
+    v.key(char_key('.'), cmd, .Zen)
+    v.key(char_key('p'), cmd, if a.mode == .Edit { .Play } else { .Stop })
+    v.key(.Escape, none, .Escape)
+    if a.agent.state == .Review { v.key(.Enter, cmd, .Accept) }
+}
+
+priv fn menu_head(a: App, mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: MenuKind) {
+    let open = if a.menu is .Some(m) { m.kind == kind } else { false }
+    let any = a.menu is .Some(_)
+    v.row(key, ui.Box { w: .Hug, h: px(26.0), align: .Center, style: if open { l.menu_open } else { l.menu_head } }) { mut v => word(mut v, "t", label, if open { l.ink } else { l.dim }) }
+    // With one menu open, sliding along the bar opens the others, as in a native menu bar.
+    v.on_input { move ev => match ev.kind {
+        .Down { .. } => .Send(if open { .CloseMenu } else { .OpenMenu(kind, ev.rect.x, TOP - 8.0) }),
+        .Move => if any && !open { .Send(.OpenMenu(kind, ev.rect.x, TOP - 8.0)) } else { .Pass },
+        _ => .Pass,
+    } }
+}
+
+priv fn top(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.row("top", ui.Box { h: px(TOP), align: .Center, pad: sides(LIGHTS, 10.0) }) { mut v =>
+        v.row("l", ui.Box { h: .Fill, gap: 1.0, align: .Center }) { mut v =>
+            icon(mut v, "logo", "bird.fill", 15.0, AMBER)
+            v.spacer("s", px(6.0), px(1.0))
+            menu_head(a, mut v, l, "scene", "Scene", .Scene)
+            menu_head(a, mut v, l, "edit", "Edit", .Edit)
+            menu_head(a, mut v, l, "create", "Create", .Create)
+            menu_head(a, mut v, l, "view", "View", .View)
+        }
+        v.row("run", ui.Box { w: .Hug, gap: 1.0, align: .Center, style: l.group }) { mut v =>
+            tap(mut v, l, "play", if a.mode == .Play { "pause.fill" } else { "play.fill" }, false, if a.mode == .Play { INK } else { GREEN }, if a.mode == .Play { "Pause" } else { "Play" }, "Space", if a.mode == .Play { .Pause } else { .Play })
+            if a.precision.len>0 { word(mut v,"delta",a.precision,l.bold) }
+            if a.only.len()>0 { text_button(mut v,"exit","Exit isolation",l.accent,.Isolate) }
+            if a.mode==.Pause { tap(mut v,l,"step","forward.frame",false,GREEN,"Step one tick","",.Step) }
+            tap(mut v, l, "stop", "stop.fill", false, if a.mode == .Edit { 0x4A505B } else { RED }, "Stop and restore the scene", "⌘P", .Stop)
+            if a.mode != .Edit { tap(mut v, l, "lens", "video.fill", a.lens, DIM, if a.lens { "Leave the game camera" } else { "Look through the game camera" }, "⌘G", .Lens) }
+            v.row("clock", ui.Box { w: px(62.0), h: px(26.0), align: .Center, justify: .Center }) { mut v => word(mut v, "t", stopwatch(a.time), if a.mode == .Edit { l.mono_dim } else { l.mono }) }
+        }
+        v.row("r", ui.Box { h: .Fill, gap: 2.0, align: .Center, justify: .End }) { mut v =>
+            code_chip(a, mut v, l)
+            v.row("find", ui.Box { w: px(210.0), h: px(28.0), align: .Center, gap: 7.0, pad: sides(9.0, 6.0), style: l.chip }) { mut v =>
+                icon(mut v, "i", "magnifyingglass", 11.0, DIM)
+                v.text("t", "Search or ask", l.dim)
+                v.space()
+                keycap(mut v, "k", "⌘K", l)
+            }
+            v.on_click(.Palette)
+            v.spacer("s", px(8.0), px(1.0))
+            tap(mut v, l, "undo", "arrow.uturn.backward", false, if a.h.done.len() > 0 { DIM } else { 0x434954 }, "Undo", "⌘Z", .Undo)
+            tap(mut v, l, "redo", "arrow.uturn.forward", false, if a.h.undone.len() > 0 { DIM } else { 0x434954 }, "Redo", "⇧⌘Z", .Redo)
+            v.spacer("s2", px(8.0), px(1.0))
+            tap(mut v, l, "tl", "sidebar.left", a.left_on, FAINT, "Scene", "", .Toggle(.Left))
+            tap(mut v, l, "tb", "rectangle.bottomthird.inset.filled", a.dock_on, FAINT, "Bottom", "", .Toggle(.Bottom))
+            tap(mut v, l, "tr", "sidebar.right", a.right_on, FAINT, "Inspector", "", .Toggle(.Right))
+        }
+    }
+}
+
+/// Shown when the game's source is newer than the running program.
+priv fn code_chip(a: App, mut v: ui.View<Msg>, l: Look) {
+    if a.code == .Current { return }
+    let (symbol, hex, label) = match a.code { .Building => ("hammer.fill", AMBER, "Building"), .Broken => ("exclamationmark.triangle.fill", RED, "Code errors"), _ => ("arrow.clockwise", GREEN, "Reload") }
+    v.row("code", ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 5.0, pad: sides(8.0, 8.0), style: l.chip }) { mut v =>
+        icon(mut v, "i", symbol, 11.0, hex)
+        word(mut v, "t", label, l.ink)
+        if a.code == .Ready { keycap(mut v, "k", "⌘R", l) }
+    }
+    v.on_click(.Reload)
+    v.spacer("cs", px(6.0), px(1.0))
+}
+
+/// 83.4 seconds as "1:23.4".
+pub fn stopwatch(t: f32) -> str {
+    let s = t.to_u64()
+    let r = s % 60
+    "${s / 60}:${if r < 10 { "0" } else { "" }}$r.${((t - s.to_f32()) * 10.0).to_u64() % 10}"
+}
+
+/// "scenes/ball-pit.bdsn" as "ball-pit".
+pub fn stem(path: str) -> str { path.replace("scenes/", "").replace(".bdsn", "") }
+
+priv fn scene_tabs(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.row("tabs", ui.Box { h: px(TABS), gap: 3.0, align: .Start }) { mut v =>
+        for i in 0..a.tabs.len() {
+            let on = i == a.tab
+            let id = v.id_at("t", i)
+            let hot = v.hover_within(id)
+            v.row_at("t", i, ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 6.0, pad: sides(10.0, 5.0), style: if on { l.tab_on } else { l.tab } }) { mut v =>
+                icon(mut v, "i", "cube.transparent", 11.0, if on { BLUE } else { FAINT })
+                word(mut v, "n", stem(a.tab_path(i)), if on { l.ink } else { l.dim })
+                // The unsaved dot turns into a close button under the pointer.
+                if a.tab_dirty(i) && !hot { v.row("d", ui.Box { w: px(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "i", "circle.fill", 6.0, AMBER) } }
+                else if on || hot { mini(mut v, l, "x", "xmark", FAINT, .CloseTab(i)) }
+                else { v.spacer("x0", px(20.0), px(20.0)) }
+            }
+            v.on_click(.Tab(i))
+        }
+        v.row("add", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center, style: l.tab }) { mut v => icon(mut v, "i", "plus", 11.0, FAINT) }
+        v.on_click(.New)
+    }
+}
+
+/// Bottom line: the latest message, then live numbers.
+priv fn status(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.row("status", ui.Box { h: px(STATUS), align: .Center, gap: 14.0, pad: ui.Insets.xy(GAP + 6.0, 0.0) }) { mut v =>
+        let (tone, word_) = if a.agent.state == .Building || a.agent.state == .Thinking { (AMBER, "Agent working") }
+            else if a.agent.state == .Review { (AMBER, "Waiting for your review") }
+            else if a.mode == .Play { (GREEN, "Playing") } else if a.mode == .Pause { (YELLOW, "Paused") } else { (BLUE, "Editing") }
+        v.row("m", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            icon(mut v, "i", "circle.fill", 6.0, tone)
+            word(mut v, "t", word_, l.dim)
+        }
+        if a.gaming() { v.text("log", "Esc to pause, ⌘P to stop${if a.pad { ". Controller connected" } else { "" }}", l.faint) }
+        else if a.console.len() > 0 { v.text("log", clip(a.console[a.console.len() - 1], 70), l.faint) }
+        v.space()
+        word(mut v, "n", "${group3(a.w.len())} entities", l.faint)
+        word(mut v, "d", "${group3(a.stats.drawn)} drawn", l.faint)
+        word(mut v, "t", "${group3(a.stats.triangles)} triangles", l.faint)
+        v.canvas("g", ui.Size { w: 72.0, h: 14.0 }, { mut c, _t => spark(a, mut c) })
+        let us = std.num.max(median(a.frame_us), 1)
+        v.text_box("f", "${fixed(us.to_f32() / 1000.0, 1)} ms", px(50.0), .Hug, l.mono_right)
+    }
+}
+
+priv fn spark(a: App, mut c: ui.canvas.Ctx) {
+    let n = std.num.min(a.frame_us.len(), 36)
+    for i in 0..n {
+        let us = a.frame_us[a.frame_us.len() - n + i].to_f32() / 1000.0
+        let h = std.f32.clamp(us / 16.7 * 13.0, 1.0, 13.0)
+        let x = i.to_f32() * 2.0 + 1.0
+        c.line(ui.canvas.Pt.new(x, 14.0), ui.canvas.Pt.new(x, 14.0 - h), ui.canvas.StrokeStyle { width: 1.2, ink: rgb(if us > 17.5 { RED } else if us > 9.5 { AMBER } else { GREEN }, 0.85) })
+    }
+}
+
+/// 1234567 as "1,234,567".
+pub fn group3(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len {
+        if i > 0 && (s.len - i) % 3 == 0 { out = out.concat(",") }
+        out = out.concat(s[i..i + 1])
+    }
+    out
+}
+
+pub fn clip(s: str, n: u64) -> str { if s.len <= n { s.clone() } else { s[0..s.floor_char_boundary(n)].clone().concat("…") } }
+
+pub fn median(xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    let s = xs.clone()
+    s.sort()
+    s[s.len() / 2]
+}

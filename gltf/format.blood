@@ -1,0 +1,108 @@
+/// The parts of a glTF document this reader uses. Everything else in a file is skipped.
+namespace gltf
+
+@derive(std.Json) priv struct BufferDoc { uri: Option<str> = .None, @std.Json(rename: "byteLength") size: u64 = 0 }
+
+@derive(std.Json) priv struct ViewDoc {
+    buffer: u64 = 0,
+    @std.Json(rename: "byteOffset") at: u64 = 0,
+    @std.Json(rename: "byteLength") size: u64 = 0,
+    @std.Json(rename: "byteStride") stride: u64 = 0,
+}
+
+@derive(std.Json) priv struct SparseDoc { count: u64 = 0 }
+
+@derive(std.Json) priv struct AccessorDoc {
+    @std.Json(rename: "bufferView") from: Option<u64> = .None,
+    @std.Json(rename: "byteOffset") at: u64 = 0,
+    @std.Json(rename: "componentType") kind: u64 = 0,
+    @std.Json(rename: "type") shape: str = "",
+    count: u64 = 0,
+    normalized: bool = false,
+    sparse: Option<SparseDoc> = .None,
+}
+
+@derive(std.Json) priv struct ImageDoc { uri: Option<str> = .None, @std.Json(rename: "bufferView") from: Option<u64> = .None, name: str = "" }
+
+@derive(std.Json) priv struct SourceDoc { source: Option<u64> = .None }
+@derive(std.Json) priv struct TextureExt { EXT_texture_webp: Option<SourceDoc> = .None }
+@derive(std.Json) priv struct TextureDoc { source: Option<u64> = .None, extensions: TextureExt = TextureExt {} }
+
+@derive(std.Json) priv struct MoveDoc { offset: Vec<f64> = [], scale: Vec<f64> = [], rotation: f64 = 0.0 }
+@derive(std.Json) priv struct SlotExt { KHR_texture_transform: Option<MoveDoc> = .None }
+
+/// A material's use of a texture. `scale` belongs to normal maps and `strength` to occlusion.
+@derive(std.Json) priv struct SlotDoc {
+    index: u64 = 0,
+    @std.Json(rename: "texCoord") set: u64 = 0,
+    scale: f64 = 1.0,
+    strength: f64 = 1.0,
+    extensions: SlotExt = SlotExt {},
+}
+
+@derive(std.Json) priv struct PbrDoc {
+    @std.Json(rename: "baseColorFactor") color: Vec<f64> = [],
+    @std.Json(rename: "baseColorTexture") base: Option<SlotDoc> = .None,
+    @std.Json(rename: "metallicFactor") metallic: f64 = 1.0,
+    @std.Json(rename: "roughnessFactor") roughness: f64 = 1.0,
+    @std.Json(rename: "metallicRoughnessTexture") rough: Option<SlotDoc> = .None,
+}
+
+@derive(std.Json) priv struct StrengthDoc { @std.Json(rename: "emissiveStrength") value: f64 = 1.0 }
+@derive(std.Json) priv struct ThroughDoc { @std.Json(rename: "transmissionFactor") value: f64 = 0.0 }
+@derive(std.Json) priv struct UnlitDoc {}
+@derive(std.Json) priv struct MaterialExt {
+    KHR_materials_unlit: Option<UnlitDoc> = .None,
+    KHR_materials_emissive_strength: Option<StrengthDoc> = .None,
+    KHR_materials_transmission: Option<ThroughDoc> = .None,
+}
+
+@derive(std.Json) priv struct MaterialDoc {
+    @std.Json(rename: "pbrMetallicRoughness") pbr: PbrDoc = PbrDoc {},
+    @std.Json(rename: "normalTexture") normal: Option<SlotDoc> = .None,
+    @std.Json(rename: "occlusionTexture") shade: Option<SlotDoc> = .None,
+    @std.Json(rename: "emissiveTexture") glow: Option<SlotDoc> = .None,
+    @std.Json(rename: "emissiveFactor") emissive: Vec<f64> = [],
+    @std.Json(rename: "alphaMode") alpha: str = "OPAQUE",
+    @std.Json(rename: "alphaCutoff") cutoff: f64 = 0.5,
+    @std.Json(rename: "doubleSided") two_sided: bool = false,
+    extensions: MaterialExt = MaterialExt {},
+}
+
+@derive(std.Json) priv struct AttributesDoc {
+    POSITION: Option<u64> = .None,
+    NORMAL: Option<u64> = .None,
+    TEXCOORD_0: Option<u64> = .None,
+    TEXCOORD_1: Option<u64> = .None,
+    COLOR_0: Option<u64> = .None,
+}
+
+@derive(std.Json) priv struct PrimitiveDoc { attributes: AttributesDoc = AttributesDoc {}, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u64 = 4 }
+@derive(std.Json) priv struct MeshDoc { primitives: Vec<PrimitiveDoc> = [] }
+
+@derive(std.Json) priv struct NodeDoc {
+    children: Vec<u64> = [],
+    mesh: Option<u64> = .None,
+    skin: Option<u64> = .None,
+    matrix: Vec<f64> = [],
+    translation: Vec<f64> = [],
+    rotation: Vec<f64> = [],
+    scale: Vec<f64> = [],
+}
+@derive(std.Json) priv struct SceneDoc { nodes: Vec<u64> = [] }
+@derive(std.Json) priv struct Skipped {}
+
+@derive(std.Json) priv struct Doc {
+    scene: u64 = 0,
+    scenes: Vec<SceneDoc> = [],
+    nodes: Vec<NodeDoc> = [],
+    meshes: Vec<MeshDoc> = [],
+    materials: Vec<MaterialDoc> = [],
+    textures: Vec<TextureDoc> = [],
+    images: Vec<ImageDoc> = [],
+    accessors: Vec<AccessorDoc> = [],
+    @std.Json(rename: "bufferViews") views: Vec<ViewDoc> = [],
+    buffers: Vec<BufferDoc> = [],
+    animations: Vec<Skipped> = [],
+    @std.Json(rename: "extensionsRequired") required: Vec<str> = [],
+}

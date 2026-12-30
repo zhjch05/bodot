@@ -1,0 +1,395 @@
+/// Shape casts, contact times and swept sensors share the same support maps.
+namespace rigid
+
+@derive(Copy)
+struct Path {
+    start: math.Vec3, q: math.Quat, offset: math.Vec3, local: math.Quat,
+    d: math.Vec3, turn: math.Vec3, shape: Shape, spin: f32,
+    triangle: u64 = 0,
+}
+
+priv fn path(s: Space, p: Part) -> Path {
+    let b = s.bodies[p.body.to_u64()]
+    let (d, turn) = if b.mode == .Fixed || b.asleep { (math.Vec3.ZERO, math.Vec3.ZERO) } else { take(s.del.view_of(), p.body.to_u64()) }
+    let offset = sub(p.p, b.com)
+    let radius = if p.shape.kind == .Ball { 0.0 } else if s.flat { reach2(s.solids, p.shape).1 } else { reach(s.solids, p.shape).1 }
+    Path { start: b.p, q: b.q, offset, local: p.q, d, turn, shape: p.shape, spin: len(turn) * (len(offset) + radius) }
+}
+
+priv fn pose_at(p: Path, t: f32) -> Placed {
+    let q = turned(p.q, mul(p.turn, t))
+    Placed { shape: p.shape, p: add(mad(p.start, p.d, t), rot(q, p.offset)), q: math.Quat.mul(q, p.local) }
+}
+
+priv fn extreme(s: Space, a: Placed, triangle: u64, n: math.Vec3) -> math.Vec3 {
+    let u = unrot(a.q, n)
+    let h = a.shape.half
+    let x = if u.x >= 0.0 { h.x } else { -h.x }
+    let y = if u.y >= 0.0 { h.y } else { -h.y }
+    let z = if u.z >= 0.0 { h.z } else { -h.z }
+    let p = match a.shape.kind {
+        .Ball => mul(u, h.x),
+        .Capsule => mad(v3(0.0, y, 0.0), u, h.x),
+        .Box => v3(x, y, z),
+        .Cylinder | .Cone => {
+            let rim = mul(unit_or(v3(u.x, 0.0, u.z), math.Vec3.ZERO), h.x)
+            if a.shape.kind == .Cylinder { add(rim, v3(0.0, y, 0.0)) }
+            else if dot(rim, u) > 2.0 * h.y * u.y { add(rim, v3(0.0, -h.y, 0.0)) }
+            else { v3(0.0, h.y, 0.0) }
+        }
+        .Hull => {
+            let m = s.solids[a.shape.solid.to_u64()]
+            if s.flat { support(m.outline.view_of(), u) } else { support(m.hull.verts.view_of(), u) }
+        }
+        .Mesh => {
+            let m = s.solids[a.shape.solid.to_u64()]
+            let best = m.verts[m.index[triangle].to_u64()]
+            for i in triangle + 1..triangle + 3 {
+                let v = m.verts[m.index[i].to_u64()]
+                if dot(v, u) > dot(best, u) { best = v }
+            }
+            best
+        }
+    }
+    add(a.p, rot(a.q, if s.flat { xy(p) } else { p }))
+}
+
+/// Find a separating plane by reducing a simplex of support differences.
+/// Only a positive measured gap advances time, never a distance estimate.
+priv fn plane(s: Space, a: Placed, b: Placed, source_tri: u64, tri: u64, mut witness: math.Vec3) -> Separation {
+    // A sphere and a box have an exact closest feature in box space.
+    // Use it even during rotation, keeping the angular closing bound below.
+    if a.shape.kind == .Box && b.shape.kind == .Ball || a.shape.kind == .Ball && b.shape.kind == .Box {
+        let swap = a.shape.kind == .Ball
+        let box = if swap { b } else { a }
+        let ball = if swap { a } else { b }
+        let h = box.shape.half
+        if s.flat { h.z = 1.0e30 }
+        let closest = near_box(h, unrot(box.q, sub(ball.p, box.p)))
+        let n = rot(box.q, closest.n)
+        witness = if swap { mad(ball.p, n, -ball.shape.half.x) } else { add(box.p, rot(box.q, closest.p)) }
+        return Separation { n: if swap { neg(n) } else { n }, gap: closest.d - ball.shape.half.x }
+    }
+    let v = sub(b.p, a.p)
+    if b.shape.kind == .Mesh {
+        let mesh = s.solids[b.shape.solid.to_u64()]
+        let corner = mesh.verts[mesh.index[tri].to_u64()]
+        v = add(v, rot(b.q, if s.flat { xy(corner) } else { corner }))
+    }
+    let points = [math.Vec3.ZERO; 4]
+    let source = [math.Vec3.ZERO; 4]
+    let count: u64 = 0
+    let best = Separation { gap: 0.0 }
+    let last: f32 = 1.0e30
+    loop {
+        // Stop at a repeated feature or when the nearest simplex no longer
+        // improves at float precision. No iteration count stands in for a hit.
+        let d2 = dot(v, v)
+        if count > 0 && !(d2 < last) { break }
+        if count > 0 { last = d2 }
+        let n = unit_or(v, math.Vec3.X)
+        let point = extreme(s, a, source_tri, n)
+        let p = sub(extreme(s, b, tri, neg(n)), point)
+        let gap = dot(n, p)
+        if gap > best.gap { best = Separation { n, gap } }
+        if gap > 0.5 * len(v) || count > 0 && len(v) < 1.0e-6 { break }
+        source[count] = point
+        points[count] = p
+        count += 1
+        if count == 1 { witness = point; v = p; continue }
+        if count == 2 {
+            let t = along(points[0], p, math.Vec3.ZERO)
+            v = mad(points[0], sub(p, points[0]), t)
+            witness = mad(source[0], sub(point, source[0]), t)
+            continue
+        }
+        // The previous simplex was closest on its own feature. Only faces
+        // containing the new support can improve it.
+        let least: f32 = 1.0e30
+        let (a0, a1, bits) = (0u64, 1u64, 0u8)
+        for i in 0..count - 1 {
+            let j = (i + 1) % (count - 1)
+            let (q, on) = near_tri(points[i], points[j], p, math.Vec3.ZERO)
+            if dot(q, q) < least { least = dot(q, q); v = q; a0 = i; a1 = j; bits = on }
+            if count == 3 { break }
+        }
+        let (x, y) = (points[a0], points[a1])
+        let (sx, sy) = (source[a0], source[a1])
+        // Carry the same barycentric coordinates back to the moving surface.
+        let (u, w) = (sub(y, x), sub(p, x))
+        let axis = cross(u, w)
+        let area = dot(axis, axis)
+        if area > 1.0e-24 {
+            let f = sub(v, x)
+            let t = dot(cross(f, w), axis) / area
+            let z = dot(cross(u, f), axis) / area
+            witness = mad(mad(sx, sub(sy, sx), t), sub(point, sx), z)
+        }
+        count = 0
+        if bits & 2 == 0 { points[count] = x; source[count] = sx; count += 1 }
+        if bits & 4 == 0 { points[count] = y; source[count] = sy; count += 1 }
+        if bits & 1 == 0 { points[count] = p; source[count] = point; count += 1 }
+        if least < 1.0e-12 { break }
+    }
+    best
+}
+
+/// One time of impact. n points from the moving shape toward the target.
+@derive(Copy)
+struct Impact { point: math.Vec3 = math.Vec3.ZERO, fraction: f32 = 2.0, n: math.Vec3 = math.Vec3.ZERO }
+
+/// Advance by the actual separating distance divided by an upper bound
+/// on closing speed. A cast reports an initial overlap. The contact solver
+/// already handles overlapping pairs at the beginning of a simulation slice.
+priv fn impact(s: Space, a: Path, b: Path, limit: f32, ground: bool, initial: bool) -> Impact {
+    let t: f32 = 0.0
+    let n = unit_or(sub(a.d, b.d), math.Vec3.Y)
+    loop {
+        let pa = pose_at(a, t)
+        let point = pa.p
+        let axis = if ground {
+            point = extreme(s, pa, a.triangle, math.Vec3.NEG_Y)
+            Separation { n: math.Vec3.NEG_Y, gap: point.y }
+        } else { plane(s, pa, pose_at(b, t), a.triangle, b.triangle, mut point) }
+        if axis.gap <= 0.00001 {
+            if t == 0.0 && !initial { return Impact {} }
+            return Impact { point, fraction: t, n: if ground { math.Vec3.NEG_Y } else { n } }
+        }
+        n = axis.n
+        let closing = dot(n, sub(a.d, b.d)) + a.spin + b.spin
+        if closing <= 1.0e-8 { return Impact {} }
+        let next = t + axis.gap / closing
+        if !(next <= limit) { return Impact {} }
+        if next <= t { return Impact { point, fraction: t, n } }
+        t = next
+    }
+}
+
+/// For each source triangle, cull target triangles with the target's BVH.
+/// A convex shape is one feature. Triangle indices are offsets into index.
+priv fn features(s: Space, a: Path, b: Path, ground: bool, visit: |Path, Path| -> ()) {
+    let count = if a.shape.kind == .Mesh { s.solids[a.shape.solid.to_u64()].index.len() / 3 } else { 1u64 }
+    for k in 0..count {
+        let x = a
+        x.triangle = k * 3
+        if ground || b.shape.kind != .Mesh { visit(x, b); continue }
+        let m = s.solids[b.shape.solid.to_u64()]
+        let w = pose_at(b, 0.0)
+        let p = pose_at(x, 0.0)
+        let origin = unrot(w.q, sub(p.p, w.p))
+        let q = math.Quat.mul(conj(w.q), p.q)
+        let box = Bounds { lo: origin, hi: origin }
+        if x.shape.kind == .Mesh {
+            let mesh = s.solids[x.shape.solid.to_u64()]
+            for i in x.triangle..x.triangle + 3 {
+                let v = mesh.verts[mesh.index[i].to_u64()]
+                let pt = add(origin, rot(q, if s.flat { xy(v) } else { v }))
+                if i == x.triangle { box = Bounds { lo: pt, hi: pt } }
+                else { box = Bounds { lo: low(box.lo, pt), hi: high(box.hi, pt) } }
+            }
+        } else { box = bounds_at(s.solids, x.shape, origin, q) }
+        let d = unrot(w.q, sub(x.d, b.d))
+        box = grow(Bounds { lo: add(box.lo, low(d, math.Vec3.ZERO)), hi: add(box.hi, high(d, math.Vec3.ZERO)) }, x.spin + b.spin + 0.00001)
+        m.tree.each(if s.flat { depthless(box) } else { box }, { id =>
+            let y = b
+            y.triangle = id.to_u64() * 3
+            visit(x, y)
+        })
+    }
+}
+
+priv fn against(s: Space, a: Path, b: Path, limit: f32, initial: bool, ground: bool) -> Impact {
+    if a.shape.kind != .Mesh && (ground || b.shape.kind != .Mesh) { return impact(s, a, b, limit, ground, initial) }
+    let best = Impact {}
+    features(s, a, b, ground, { x, y =>
+        let hit = impact(s, x, y, fmin(best.fraction, limit), ground, initial)
+        if hit.fraction < best.fraction { best = hit }
+    })
+    best
+}
+
+fn mesh_overlap(s: Space, a: Placed, b: Placed) -> bool {
+    against(s, frozen(a), frozen(b), 0.0, true, false).fraction == 0.0
+}
+
+priv fn span_of(s: Space, a: Path) -> Bounds {
+    let start = pose_at(a, 0.0)
+    let box = bounds_at(s.solids, a.shape, start.p, start.q)
+    let span = grow(Bounds { lo: add(box.lo, low(a.d, math.Vec3.ZERO)), hi: add(box.hi, high(a.d, math.Vec3.ZERO)) }, a.spin)
+    if s.flat { depthless(span) } else { span }
+}
+
+priv fn earlier(s: Space, i: u32, j: u32, a: Path, span: Bounds, limit: f32) -> f32 {
+    let other = s.parts[j.to_u64()]
+    if other.sensor || !meets(s, i, j) { return limit }
+    let b = path(s, other)
+    if j != 0 && !touch(span, span_of(s, b)) { return limit }
+    let hit = against(s, a, b, limit, false, j == 0)
+    fmin(limit, hit.fraction)
+}
+
+priv fn motion(s: Space, i: u64) -> f32 {
+    let b = s.bodies[i]
+    let (d, w) = take(s.del.view_of(), i)
+    len(d) + len(w) * b.sweep_arm
+}
+
+/// All bodies advance to the same instant. The next slice rebuilds contacts
+/// there, so a bounce can reach another surface within this very tick.
+fn continuous(mut s: Space, ms: Vec<Mover>, first: bool) -> f32 {
+    let travel: f32 = 0.0
+    let fast = false
+    for m in ms {
+        let k = m.id.to_u64()
+        let distance = motion(s, k)
+        travel = fmax(travel, distance)
+        if distance > 0.5 * s.bodies[k].small && s.bodies[k].small > 0.0 { fast = true }
+    }
+    let best: f32 = 1.0
+    if fast {
+        let sp = s
+        for m in ms {
+            let k = m.id.to_u64()
+            let b = s.bodies[k]
+            if b.small <= 0.0 || motion(s, k) <= 0.5 * b.small { continue }
+            // A contact already touching at t=0 can pivot into a different
+            // feature. Refresh its manifold along the arc, even without a new TOI.
+            let angle = len(take(s.del.view_of(), k).1)
+            if !first && angle > 0.01 && angle * b.sweep_arm > 0.1 * b.small && b.sweep_arm > 4.0 * b.small {
+                best = fmin(best, 0.01 / angle)
+            }
+            for i in b.parts {
+                let p = s.parts[i.to_u64()]
+                if p.sensor { continue }
+                let a = path(s, p)
+                let span = span_of(s, a)
+                if b.mode == .Free {
+                    if s.ground && span.lo.y <= 0.0 { best = earlier(s, i, 0, a, span, best) }
+                    s.fixed.each(span, { j => best = earlier(sp, i, j, a, span, best) })
+                }
+                s.loose.each(grow(span, travel), { j => best = earlier(sp, i, j, a, span, best) })
+            }
+        }
+    }
+    if s.sensors.len() > 0 { sweep_sensors(mut s, travel, best) }
+    best
+}
+
+priv fn frozen(p: Placed) -> Path {
+    Path { start: p.p, q: p.q, offset: math.Vec3.ZERO, local: math.Quat.IDENTITY, d: math.Vec3.ZERO, turn: math.Vec3.ZERO, spin: 0.0, shape: p.shape }
+}
+
+/// Sweep a convex shape or the triangles of a mesh through the current scene. The optional
+/// turn is a rotation vector in radians over the full translation.
+pub fn Space.cast_shape(s: Space, from: Placed, delta: math.Vec3, turn: math.Vec3, mask: u32, skip: BodyId) -> Option<Hit> {
+    if !math.Vec3.is_finite(delta) || !math.Vec3.is_finite(turn) || !math.Vec3.is_finite(from.p) { return .None }
+    if from.shape.kind == .Mesh && (from.shape.solid.to_u64() >= s.solids.len() || !s.solids[from.shape.solid.to_u64()].is_mesh()) { return .None }
+    if from.shape.kind == .Hull && (from.shape.solid.to_u64() >= s.solids.len() || s.solids[from.shape.solid.to_u64()].hull.verts.len() == 0) { return .None }
+    let .Some(ignore) = s.body_index(skip) else { return .None }
+    let a = frozen(from)
+    a.d = if s.flat { xy(delta) } else { delta }
+    a.turn = if s.flat { v3(0.0, 0.0, turn.z) } else { turn }
+    if s.flat { a.start = xy(a.start); a.q = planar_rotation(a.q) }
+    a.spin = if from.shape.kind == .Ball { 0.0 } else { len(a.turn) * (if s.flat { reach2(s.solids, a.shape).1 } else { reach(s.solids, a.shape).1 }) }
+    let span = span_of(s, a)
+    let candidates: Vec<u32> = []
+    if s.ground && span.lo.y <= 0.0 { candidates.push(0) }
+    s.fixed.each(span, { j => candidates.push(j) })
+    s.loose.each(span, { j => candidates.push(j) })
+    let best: f32 = 1.0
+    let result: Option<Hit> = .None
+    for j in candidates {
+        let p = s.parts[j.to_u64()]
+        if !p.alive || p.sensor || p.layer & mask == 0 || j != 0 && p.body == ignore { continue }
+        let b = frozen(placed(s, p))
+        let hit = against(s, a, b, best, true, j == 0)
+        if hit.fraction > best { continue }
+        best = hit.fraction
+        result = .Some(Hit { part: j, tag: p.tag, t: best * len(a.d), fraction: best, n: neg(hit.n), p: hit.point })
+    }
+    result
+}
+
+/// Rebase a path at either end of an interval. The angular vector is
+/// world-space, so reversing both velocities traverses the same arc.
+priv fn segment(p: Path, start: f32, direction: f32) -> Path {
+    Path { start: mad(p.start, p.d, start), q: turned(p.q, mul(p.turn, start)),
+        d: mul(p.d, direction), turn: mul(p.turn, direction), ..p }
+}
+
+/// A translating convex pair intersects over one interval. Cast from both
+/// ends to recover it. Subdivide rotations until the arc's chord error is
+/// within the cast tolerance. Empty branches need no further casts.
+priv fn intervals(s: Space, a: Path, b: Path, ground: bool, lo: f32, hi: f32, mut spans: Vec<u64>) {
+    let width = hi - lo
+    let first = impact(s, segment(a, lo, 1.0), segment(b, lo, 1.0), width, ground, true)
+    if first.fraction > width { return }
+    let mid = (lo + hi) * 0.5
+    let curvature = a.spin * len(a.turn) + b.spin * len(b.turn)
+    if curvature * width * width > 0.00008 && lo < mid && mid < hi {
+        intervals(s, a, b, ground, lo, mid, mut spans)
+        intervals(s, a, b, ground, mid, hi, mut spans)
+        return
+    }
+    let last = impact(s, segment(a, hi, -1.0), segment(b, hi, -1.0), width, ground, true)
+    let enter = fmin(hi, lo + first.fraction)
+    let leave = fmax(enter, hi - last.fraction)
+    // Positive IEEE floats sort as unsigned bits. Pack both endpoints so
+    // sorting also keeps each exit attached to its entry.
+    spans.push(enter.to_bits().to_u64() << 32 | leave.to_bits().to_u64())
+}
+
+/// A sensor can start and finish a crossing entirely between two samples.
+/// Test only the consumed part of this slice, then record the final overlap
+/// in the same contact cache used by discrete collision detection.
+priv fn sweep_sensors(mut s: Space, travel: f32, limit: f32) {
+    let candidates: Vec<u32> = []
+    let spans: Vec<u64> = []
+    for index in 0..s.sensors.len() {
+        let i = s.sensors[index]
+        let sensor = s.parts[i.to_u64()]
+        let a = path(s, sensor)
+        let span = span_of(s, a)
+        candidates.clear()
+        if s.bodies[sensor.body.to_u64()].mode != .Fixed {
+            s.fixed.each(span, { j => candidates.push(j) })
+            if s.ground && span.lo.y <= 0.0 { candidates.push(0) }
+        }
+        s.loose.each(grow(span, travel), { j => candidates.push(j) })
+        for j in candidates {
+            if j < i && s.parts[j.to_u64()].sensor || !meets(s, i, j) { continue }
+            let other = s.parts[j.to_u64()]
+            let b = path(s, other)
+            if a.d == b.d && a.spin == 0.0 && b.spin == 0.0 { continue }
+
+            let key = if j == 0 { i.to_u64() << 32 } else { pair_key(s, i, j) }
+            let old = if s.pairs.get_view(key) is .Some(k) { s.contacts[k.to_u64()].was } else { false }
+            spans.clear()
+            // Put a lone mesh on the target side to use its triangle tree.
+            let swap = j != 0 && a.shape.kind == .Mesh && b.shape.kind != .Mesh
+            let (source, target) = if swap { (b, a) } else { (a, b) }
+            features(s, source, target, j == 0, { x, y => intervals(s, x, y, j == 0, 0.0, limit, mut spans) })
+            spans.sort()
+            let pa = s.parts[key >> 32]
+            let pb = s.parts[key & 0xffffffff]
+            let inside = old
+            let until: f32 = 0.0
+            for span in spans {
+                let enter = f32.from_bits((span >> 32).to_u32())
+                let leave = f32.from_bits((span & 0xffffffff).to_u32())
+                if inside && enter > until {
+                    s.touches.push(event(pa, pb, false, true))
+                    inside = false
+                }
+                if !inside { s.touches.push(event(pa, pb, true, true)); inside = true }
+                until = fmax(until, leave)
+            }
+            if inside && until < limit { s.touches.push(event(pa, pb, false, true)); inside = false }
+            if old || inside {
+                let k = ensure_pair(mut s, key)
+                s.contacts[k].was = inside
+                s.contacts[k].touching = inside
+            }
+        }
+    }
+}

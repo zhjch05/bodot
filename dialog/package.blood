@@ -1,0 +1,13 @@
+/// `dialog`: the system's file chooser.
+Package {
+    name: "dialog"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "NSPasteboard", "generalPasteboard", "clearContents", "setString:forType:",
+            "NSOpenPanel", "NSString", "openPanel", "alloc", "initWithBytes:length:encoding:", "release",
+            "componentsSeparatedByString:", "setAllowedFileTypes:", "setMessage:", "setPrompt:", "runModal", "URL", "path", "UTF8String",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation"] }
+    }
+}

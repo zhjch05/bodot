@@ -1,0 +1,7 @@
+namespace studio
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, bodot.Host } {
+        return bodot.run(bodot.editor_project())
+    }
+}

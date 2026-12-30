@@ -1,0 +1,25 @@
+namespace cascade3d
+
+priv fn spin(w: ecs.World<engine.Table>, slot: u32) -> f32 {
+    let .Some(e) = w.at(slot) else { assert false; return 0.0 }
+    let .Some(loc) = w.find(e) else { assert false; return 0.0 }
+    w.tables[loc.table.to_u64()].body.all()[loc.row.to_u64()].turn.z
+}
+
+test "startup resets both paddles and a press reverses them once" {
+    let w = ecs.World.new<engine.Table>()
+    let loaded = engine.load(mut w, "spawn #0 \"Paddle -1\" body.mass=0\nspawn #1 \"Paddle 1\" body.mass=0\nspawn #2 \"Ball\" body.turn=(0, 0, 3)")
+    assert loaded.ok
+    let app = project()
+    app.start(mut w)
+    assert spin(w, 0) == -95.0 && spin(w, 1) == 95.0
+    let input = engine.Input.none()
+    input.set(engine.KEY_SPACE, true)
+    app.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    input.settle()
+    app.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    assert spin(w, 0) == 95.0 && spin(w, 1) == -95.0
+    assert spin(w, 2) == 3.0
+    app.start(mut w)
+    assert spin(w, 0) == -95.0 && spin(w, 1) == 95.0
+}

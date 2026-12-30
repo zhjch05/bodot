@@ -1,0 +1,332 @@
+/// Typed access is resolved once from the callback's component types.
+namespace bodot
+
+priv fn mask(name: str) -> u64 {
+    let .Some(bit) = ecs.bit_named<engine.Table>(name) else { return 0 }
+    ecs.flag(bit)
+}
+
+@derive(Copy, Eq)
+enum Action { Inspect, Probe, Serial, Extract, Worker, Restore }
+
+pub struct Query {
+    priv action: Action,
+    priv injected: bool = false,
+    priv system_name: str = "",
+    priv pools: Vec<ecs.Sparse> = [],
+    priv schema: Vec<ecs.Description> = [],
+    priv access: Vec<ecs.Access> = [],
+    priv source: view engine.Table,
+    priv table: engine.Table,
+    priv packet: engine.Table,
+    priv reads: u64 = 0,
+    priv writes: u64 = 0,
+    priv stamp: u64 = 0,
+    priv cursors: Vec<u64> = [],
+    priv probed: u64 = 0,
+    priv dirty: bool = false,
+    priv calls: u64 = 0,
+    pub input: engine.Input,
+    pub time: engine.Time,
+    priv invalid: bool = false,
+    priv deferred: bool = false,
+    priv exclusive: bool = false,
+    priv tables: Vec<engine.Table> = [],
+    priv grouped: bool = false,
+    priv optional: u64 = 0,
+    priv last_read: u64 = 0,
+    priv resource_reads: Vec<str> = [],
+    priv resource_writes: Vec<str> = [],
+    priv has_local: bool = false,
+    priv once_only: bool = false,
+    priv local: resources.State = resources.State.new(),
+    pub shared_state: Option<view resources.State> = .None,
+    priv resource: bool = false,
+    priv state: ecs.GameState = ecs.GameState {},
+    priv commands: engine.Commands = engine.Commands.new(),
+}
+
+fn blank_table() -> engine.Table { ecs.Table.make<engine.Table>(0) }
+/// Run once per stage, including in an empty world. The state belongs to this world.
+pub fn Query.once(mut q: Query, f: (mut resources.State, engine.Input, engine.Time, mut engine.Commands) -> ()) {
+    q.calls += 1
+    q.exclusive = true
+    if q.action == .Serial { f(mut q.state.data, q.input, q.time, mut q.commands) }
+}
+
+pub fn Query.read<C: engine.Component + std.Storable>(mut q: Query, f: (C) -> ()) {
+    run_read<C, Builtin<C>>(mut q, f)
+}
+
+priv fn run_read<C: std.Storable, SC: Source<C>>(mut q: Query, f: (C) -> ()) {
+    q.calls += 1
+    if q.action == .Inspect { q.reads = mask(Source.name<SC>()); return }
+    if q.action == .Probe { q.stamp = Source.column<SC>(q.source).stamp(); return }
+    if q.action == .Worker {
+        for row in Source.column<SC>(q.source).all() { f(row) }
+    } else if q.action == .Serial {
+        for row in Source.column<SC>(q.table).all() { f(row) }
+    }
+}
+
+pub fn Query.each<C: engine.Component + std.Storable>(mut q: Query, f: (ecs.Entity, mut C, mut engine.Commands) -> ()) {
+    run_each<C, Builtin<C>>(mut q, f)
+}
+
+priv fn run_each<C: std.Storable, SC: Source<C>>(mut q: Query, f: (ecs.Entity, mut C, mut engine.Commands) -> ()) {
+    q.calls += 1
+    q.deferred = true
+    if q.action == .Inspect { q.writes = mask(Source.name<SC>()); return }
+    if q.action == .Extract || q.action == .Restore { exchange<C, SC>(mut q); return }
+    let data = ecs.Col.new<C>()
+    Source.swap<SC>(mut q.table, mut data)
+    let rows = data.edit()
+    for i in 0..rows.len() {
+        let entity = if q.action == .Worker { q.source.head.ids.all()[i] } else { q.table.head.ids.all()[i] }
+        f(entity, mut rows[i], mut q.commands)
+    }
+    Source.swap<SC>(mut q.table, mut data)
+}
+
+pub fn Query.write_pair<A: engine.Component + std.Storable, B: engine.Component + std.Storable>(mut q: Query, f: (mut A, mut B) -> ()) {
+    run_write_pair<A, Builtin<A>, B, Builtin<B>>(mut q, f)
+}
+
+priv fn run_write_pair<A: std.Storable, SA: Source<A>, B: std.Storable, SB: Source<B>>(mut q: Query, f: (mut A, mut B) -> ()) {
+    q.calls += 1
+    if q.action == .Inspect {
+        let a = mask(Source.name<SA>())
+        let b = mask(Source.name<SB>())
+        q.invalid = a == 0 || b == 0 || a == b
+        q.writes = a | b
+        return
+    }
+    if q.action == .Extract || q.action == .Restore { exchange<A, SA>(mut q); exchange<B, SB>(mut q); return }
+    let left = ecs.Col.new<A>()
+    let right = ecs.Col.new<B>()
+    Source.swap<SA>(mut q.table, mut left)
+    Source.swap<SB>(mut q.table, mut right)
+    let xs = left.edit()
+    let ys = right.edit()
+    for i in 0..xs.len() { f(mut xs[i], mut ys[i]) }
+    Source.swap<SA>(mut q.table, mut left)
+    Source.swap<SB>(mut q.table, mut right)
+}
+
+
+fn query(action: Action, source: engine.Table, input: engine.Input, dt: f32) -> Query {
+    Query { action, source, input, time: engine.Time { delta: dt }, table: blank_table(), packet: blank_table() }
+}
+
+priv fn exchange<C: std.Storable, SC: Source<C>>(mut q: Query) {
+    let data = ecs.Col.new<C>()
+    Source.swap<SC>(mut q.table, mut data)
+    Source.swap<SC>(mut q.packet, mut data)
+    Source.swap<SC>(mut q.table, mut data)
+}
+
+pub fn Query.write<C: engine.Component + std.Storable>(mut q: Query, f: (mut C) -> ()) {
+    run_write<C, Builtin<C>>(mut q, f)
+}
+
+priv fn run_write<C: std.Storable, SC: Source<C>>(mut q: Query, f: (mut C) -> ()) {
+    q.calls += 1
+    if q.action == .Inspect { q.writes = mask(Source.name<SC>()); return }
+    if q.action == .Extract || q.action == .Restore { exchange<C, SC>(mut q); return }
+    let data = ecs.Col.new<C>()
+    Source.swap<SC>(mut q.table, mut data)
+    let rows = data.edit()
+    for i in 0..rows.len() { f(mut rows[i]) }
+    Source.swap<SC>(mut q.table, mut data)
+}
+
+pub fn Query.read_write<A: engine.Component + std.Storable, B: engine.Component + std.Storable>(mut q: Query, f: (A, mut B) -> ()) {
+    run_read_write<A, Builtin<A>, B, Builtin<B>>(mut q, f)
+}
+
+priv fn run_read_write<A: std.Storable, SA: Source<A>, B: std.Storable, SB: Source<B>>(mut q: Query, f: (A, mut B) -> ()) {
+    q.calls += 1
+    if q.action == .Inspect {
+        q.reads = mask(Source.name<SA>())
+        q.writes = mask(Source.name<SB>())
+        q.invalid = q.reads == 0 || q.writes == 0
+        return
+    }
+    if q.action == .Probe { q.stamp = Source.column<SA>(q.source).stamp(); return }
+    if q.action == .Extract || q.action == .Restore { exchange<B, SB>(mut q); return }
+    let data = ecs.Col.new<B>()
+    Source.swap<SB>(mut q.table, mut data)
+    let dst = data.edit()
+    if q.action == .Worker {
+        let src = Source.column<SA>(q.source).all()
+        for i in 0..dst.len() { f(src[i], mut dst[i]) }
+    } else {
+        let src = Source.column<SA>(q.table).all()
+        for i in 0..dst.len() { f(src[i], mut dst[i]) }
+    }
+    Source.swap<SB>(mut q.table, mut data)
+}
+
+fn eligible(s: System, input: engine.Input, dt: f32) -> bool {
+    if s.pressed is .Some(key) { if !input.hit(key) { return false } }
+    if s.when is .Some(test_input) { return test_input(input, engine.Time { delta: dt }) }
+    true
+}
+
+fn active(pools: Vec<ecs.Sparse>, s: System, slot: u64, index: u64, mut w: ecs.World<engine.Table>, i: u64) -> bool {
+    if w.tables[i].head.ids.len() == 0 { return false }
+    if pools.len() > 0 {
+        let any = false
+        for e in w.tables[i].head.ids.all() {
+            if accepts(pools, e) { any = true; break }
+        }
+        if !any { return false }
+    }
+    if !s.changed { return true }
+    let cursors: Vec<u64> = []
+    w.exchange_cursors(slot, index, mut cursors)
+    let q = query(.Probe, w.tables[i], engine.Input.none(), 0.0)
+    q.cursors = move cursors
+    let bind = s.bind
+    bind(mut q)
+    for item in pools {
+        probe_stamp(mut q, item.stamp())
+    }
+    for path in s.resource_reads { probe_stamp(mut q, w.state.data.stamp(path)) }
+    let stamp = q.stamp
+    let dirty = q.dirty
+    let updated = std.mem.replace(mut q.cursors, [])
+    w.exchange_cursors(slot, index, mut updated)
+    w.query_changed(slot, index, stamp) || dirty
+}
+
+priv fn local_slot(mut w: ecs.World<engine.Table>, slot: u64, mut local: resources.State) {
+    while w.state.locals.len() <= slot { w.state.locals.push(resources.State.new()) }
+    std.mem.swap(mut local, mut w.state.locals[slot])
+}
+
+priv fn invoke_serial(s: System, mut q: Query, mut state: resources.State) {
+    let bind = s.bind
+    if s.resource || s.exclusive { std.mem.swap(mut state, mut q.state.data) }
+    bind(mut q)
+    if s.resource || s.exclusive { std.mem.swap(mut state, mut q.state.data) }
+}
+
+fn dispatch(s: System, slot: u64, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32, mut commands: engine.Commands) {
+    if !eligible(s, input, dt) { return }
+    let count = if s.once_only { 0u64 } else { w.prepare_query(slot, (s.reads & ~s.optional) | s.writes | s.with, s.without) }
+    let blank = blank_table()
+    let q = query(.Serial, blank, input, dt)
+    if s.access.len() != 0 { q.pools = w.checkout(s.access, false) }
+    if s.has_local { local_slot(mut w, slot, mut q.local) }
+    if s.grouped {
+        std.mem.swap(mut w.tables, mut q.tables)
+        invoke_serial(s, mut q, mut w.state.data)
+        std.mem.swap(mut w.tables, mut q.tables)
+    } else if s.once_only { invoke_serial(s, mut q, mut w.state.data) }
+    else {
+        for index in 0..count {
+            let i = w.query_table(slot, index)
+            if !active(q.pools, s, slot, index, mut w, i) { continue }
+            q.table = std.mem.replace(mut w.tables[i], blank_table())
+            invoke_serial(s, mut q, mut w.state.data)
+            w.tables[i] = std.mem.replace(mut q.table, blank_table())
+        }
+    }
+    if s.has_local { local_slot(mut w, slot, mut q.local) }
+    w.checkin(mut q.pools, false)
+    commands.append(mut q.commands)
+}
+
+/// Exchange only the writable columns. Read-only inputs stay in the world
+/// throughout the batch and are shared by all workers until the join.
+fn prepare_job(s: System, slot: u64, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32, mut jobs: Vec<Job>) {
+    if !eligible(s, input, dt) { return }
+    let count = if s.once_only { 0u64 } else { w.prepare_query(slot, (s.reads & ~s.optional) | s.writes | s.with, s.without) }
+    let blank = blank_table()
+    let q = query(.Extract, blank, input, dt)
+    let bind = s.bind
+    let job = Job { slot }
+    if s.access.len() != 0 { job.pools = w.checkout(s.access, true) }
+    if !s.once_only {
+        for index in 0..count {
+            let i = w.query_table(slot, index)
+            if !active(job.pools, s, slot, index, mut w, i) { continue }
+            q.table = std.mem.replace(mut w.tables[i], blank_table())
+            bind(mut q)
+            w.tables[i] = std.mem.replace(mut q.table, blank_table())
+            job.tables.push(Partition { index: i, columns: std.mem.replace(mut q.packet, blank_table()) })
+        }
+    }
+    if !s.once_only && job.tables.len() == 0 { w.checkin(mut job.pools, true); return }
+    if s.resource_writes.len() != 0 { resources.transfer(mut w.state.data, mut job.state, s.resource_writes, false) }
+    if s.has_local { local_slot(mut w, slot, mut job.local) }
+    jobs.push(move job)
+}
+
+fn execute_job(w: ecs.World<engine.Table>, input: engine.Input, dt: f32, mut job: Job) needs { Scheduler } {
+    let system = Scheduler.fetch(job.slot)
+    let bind = system.bind
+    if job.tables.len() == 0 {
+        let blank = blank_table()
+        let q = query(.Worker, blank, input, dt)
+        q.shared_state = .Some(w.state.data)
+        run_packet(bind, mut q, mut job)
+    }
+    for k in 0..job.tables.len() {
+        let q = query(.Worker, w.tables[job.tables[k].index], input, dt)
+        q.table = std.mem.replace(mut job.tables[k].columns, blank_table())
+        q.shared_state = .Some(w.state.data)
+        run_packet(bind, mut q, mut job)
+        job.tables[k].columns = std.mem.replace(mut q.table, blank_table())
+    }
+}
+
+priv fn run_packet(bind: fn(mut Query) -> (), mut q: Query, mut job: Job) {
+    std.mem.swap(mut job.state, mut q.state.data)
+    std.mem.swap(mut job.pools, mut q.pools)
+    std.mem.swap(mut job.local, mut q.local)
+    bind(mut q)
+    std.mem.swap(mut job.state, mut q.state.data)
+    std.mem.swap(mut job.pools, mut q.pools)
+    std.mem.swap(mut job.local, mut q.local)
+    job.commands.append(mut q.commands)
+}
+
+fn restore_job(s: System, mut w: ecs.World<engine.Table>, mut job: Job) {
+    let blank = blank_table()
+    w.checkin(mut job.pools, true)
+    if s.resource_writes.len() != 0 {
+        resources.transfer(mut job.state, mut w.state.data, s.resource_writes, true)
+    }
+    if s.has_local { local_slot(mut w, job.slot, mut job.local) }
+    let q = query(.Restore, blank, engine.Input.none(), 0.0)
+    let bind = s.bind
+    for k in 0..job.tables.len() {
+        let i = job.tables[k].index
+        q.table = std.mem.replace(mut w.tables[i], blank_table())
+        q.packet = std.mem.replace(mut job.tables[k].columns, blank_table())
+        bind(mut q)
+        w.tables[i] = std.mem.replace(mut q.table, blank_table())
+    }
+}
+
+pub fn Query.observe<C: engine.Component + std.Storable>(mut q: Query, f: (ecs.Entity, C, mut engine.Commands) -> ()) {
+    run_observe<C, Builtin<C>>(mut q, f)
+}
+
+priv fn run_observe<C: std.Storable, SC: Source<C>>(mut q: Query, f: (ecs.Entity, C, mut engine.Commands) -> ()) {
+    q.calls += 1
+    q.deferred = true
+    if q.action == .Inspect { q.reads = mask(Source.name<SC>()); return }
+    if q.action == .Probe { q.stamp = Source.column<SC>(q.source).stamp(); return }
+    let commands = std.mem.replace(mut q.commands, engine.Commands.new())
+    if q.action == .Worker {
+        let rows = Source.column<SC>(q.source).all()
+        for i in 0..rows.len() { f(q.source.head.ids.all()[i], rows[i], mut commands) }
+    } else if q.action == .Serial {
+        let rows = Source.column<SC>(q.table).all()
+        for i in 0..rows.len() { f(q.table.head.ids.all()[i], rows[i], mut commands) }
+    }
+    q.commands = move commands
+}

@@ -1,0 +1,246 @@
+/// The outside door for agents: a Unix socket speaking the same command language the editor uses.
+/// `bodot ctl` is the client; anything that can write lines to a socket works as well.
+///
+/// A request is a verb line, optional command lines, and a closing line holding a single dot. The
+/// reply is text, after which the editor hangs up. `propose` asks the user; `run` applies at once.
+/// Both land in the same undo history as every other edit.
+namespace bodot
+
+pub const HOME: str = ".bodot"
+pub const SOCKET: str = ".bodot/agent.sock"
+
+/// Connections are parallel columns, which lets one be read while its buffer grows.
+pub struct Link { priv listener: Vec<std.os.Fd>, priv fds: Vec<std.os.Fd>, priv bufs: Vec<std.bytes.Bytes>, priv ages: Vec<u64>, priv waiting: bool }
+
+/// Opens the socket, readable only by this user. A second editor in the same folder goes without.
+pub fn Link.open() -> Link needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let out = Link { listener: [], fds: [], bufs: [], ages: [], waiting: false }
+    try { if !std.sys.Fs.exists(HOME)? { std.sys.Fs.create_dir(HOME)? } } catch { _ => return out }
+    if ask_socket("ping\n.\n") is .Some(_) { return out }
+    // Nobody answered, so any file here was left by an editor that crashed.
+    try { std.sys.Fs.remove(SOCKET)? } catch { _ => () }
+    try {
+        let fd = std.sys.Unix.listen_with_mode(SOCKET, 8, 0o600)?
+        out.listener.push(move fd)
+        std.sys.Net.set_nonblocking(out.listener[0], true)?
+    } catch { _ => () }
+    out
+}
+
+pub fn Link.close(move k: Link) needs { std.sys.Net, std.sys.Fs } {
+    for fd in move k.fds { std.sys.Net.close_quiet(move fd) }
+    let mine = k.listener.len() > 0
+    for fd in move k.listener { std.sys.Net.close_quiet(move fd) }
+    if mine { try { std.sys.Fs.remove(SOCKET)? } catch { _ => () } }
+}
+
+/// Serves whatever arrived since the last frame. Never blocks.
+pub fn Link.serve(mut k: Link, mut a: App) needs { std.sys.Unix, std.sys.Net } {
+    if k.listener.len() > 0 && k.fds.len() < 8 {
+        try {
+            let fd = std.sys.Unix.accept(k.listener[0])?
+            k.fds.push(move fd)
+            k.bufs.push(std.bytes.Bytes.new())
+            k.ages.push(0)
+            std.sys.Net.set_nonblocking(k.fds[k.fds.len() - 1], true)?
+        } catch { _ => () }
+    }
+    let i: u64 = 0
+    while i < k.fds.len() {
+        let open = true
+        let got = std.bytes.Bytes.new()
+        try { let n = std.sys.Net.recv_upto(k.fds[i], mut got, 65536)?; open = n > 0 } catch { _ => () }
+        k.bufs[i].push_bytes(got.view_of())
+        k.ages[i] += 1
+        let text = text_of(k.bufs[i])
+        if text.ends_with("\n.\n") {
+            let reply = answer(mut a, text[0..text.len - 3].clone())
+            try { std.sys.Net.set_nonblocking(k.fds[i], false)?; std.sys.Net.send(k.fds[i], std.bytes.of_str(reply).view_of())? } catch { _ => () }
+            open = false
+        }
+        // About ten seconds of silence, or a megabyte without an ending, is not a client.
+        if open && k.ages[i] < 1200 && text.len < 1048576 { i += 1; continue }
+        try {
+            let fd = k.fds.swap_remove(i)?
+            std.sys.Net.close_quiet(move fd)
+            let _ = k.bufs.swap_remove(i)?
+            let _ = k.ages.swap_remove(i)?
+        } catch { _ => return }
+    }
+}
+
+/// Handles one request.
+pub fn answer(mut a: App, request: str) -> str {
+    let lines: Vec<str> = []
+    for x in request.split("\n") { if x.trim().len > 0 { lines.push(x.trim().clone()) } }
+    if lines.len() == 0 { return "empty request\n" }
+    let first = lines[0].clone()
+    let cut = first.find(" ") ?? first.len
+    let verb = first[0..cut].clone()
+    let rest = first[cut..first.len].trim().clone()
+    lines = tail(lines, 1)
+    match verb {
+        "conflict" => if a.conflict=="" { "none\n" } else { a.conflict.concat("\n") }
+        "ping" => "bodot\n"
+        "help" => HELP.clone()
+        "schema" => if rest=="json" { scene_schema(a.w) } else { engine.world_schema(a.w) }
+        "origin" => {
+            let words = engine.tokens(rest)
+            if words.len()!=2 { return "expected @id component.field\n" }
+            let found = live_origin(a,words[0],words[1])
+            if found=="" { return "unknown entity or field\n" }
+            found.concat("\n")
+        }
+        "index" => scene_index(a.w,rest)
+        "get" => {
+            let hits = engine.resolve(a.w,a.sel,rest)
+            if hits.len()!=1 { return "expected one entity\n" }
+            engine.record(a.w,engine.blanks(),hits[0]).concat("\n")
+        }
+        "scene" => engine.save(a.w)
+        "selection" => {
+            let b = std.text.Builder.new()
+            let blank = engine.blanks()
+            for e in a.sel { b.push_str(if a.w.document.source=="" { engine.describe(a.w, blank, e) } else { engine.record(a.w,blank,e) }); b.push_str("\n") }
+            b.finish()
+        }
+        "stats" => "frame_p95_us ${percentile(a.frame_us,95)}\ngpu_p95_us ${percentile(a.gpu_us,95)}\nframe_samples ${a.frame_us.len()}\ngpu_samples ${a.gpu_us.len()}\ntick ${a.tick_id}\nframe_us ${median(a.frame_us)}\ngpu_us ${a.stats.gpu_us}\nsim_us ${a.sim_us}\ninstances ${a.stats.instances}\ndrawn ${a.stats.drawn}\ntriangles ${a.stats.triangles}\nbodies ${a.bodies.bodies}\nawake ${a.bodies.awake}\ncontacts ${a.bodies.contacts}\n"
+        "atomic" => {
+            if a.mode != .Edit || a.h.is_open { return "finish the current edit first\n" }
+            if rest.len>0 { let ordered:Vec<str> = [rest.clone()]; for line in lines { ordered.push(line.clone()) }; lines=move ordered }
+            let r=engine.batch(mut a.w,mut a.h,a.sel,lines)
+            if r.ok {
+                let keep: Vec<ecs.Entity> = []
+                for e in a.sel { if a.w.alive(e) { keep.push(e) } }
+                a.sel=move keep
+                if a.h.done.len()>0 { a.rev=a.h.done[a.h.done.len()-1].revision }
+                "ok ${r.text}\n"
+            } else { "error ${r.text}\n" }
+        }
+        "pause" => { if a.mode==.Play { a.mode=.Pause; a.input.clear() }; "ok\n" }
+        "step" => { if a.mode!=.Pause { return "pause first\n" }; a.pending_steps+=1; "queued\n" }
+        "run" => {
+            if rest.len > 0 { lines.push(rest) }
+            if a.mode != .Edit { return "the scene is playing; send stop first\n" }
+            a.settle_agent()
+            a.h.begin(if lines.len() == 1 { lines[0] } else { "${lines.len()} commands" }, .Agent)
+            let b = std.text.Builder.new()
+            for line in lines {
+                let r = engine.run(mut a.w, mut a.h, a.sel, line)
+                b.push_str(if r.ok { "ok " } else { "error " })
+                b.push_str(r.text)
+                b.push_str("\n")
+            }
+            a.commit()
+            b.finish()
+        }
+        "propose" => {
+            if a.mode != .Edit { return "the scene is playing; send stop first\n" }
+            if lines.len() == 0 { return "propose needs command lines\n" }
+            a.settle_agent()
+            a.agent.start(mut a.h, engine.Plan { summary: if rest.len > 0 { rest } else { "Proposed changes" }, lines: lines.clone() })
+            "waiting for the user\n"
+        }
+        "ask" => { ask(mut a, rest); "${a.agent.summary}\n" }
+        "verdict" => match a.agent.state { .Idle | .Note => "settled\n", .Review => "waiting for the user\n", _ => "building\n" }
+        "undo" => if undo(mut a) { "ok\n" } else { "nothing to undo\n" }
+        "play" => { if a.mode==.Edit { start_play(mut a) } else { a.mode=.Play }; "ok\n" }
+        "stop" => { stop_play(mut a); "ok\n" }
+        "keys" => {
+            if a.mode != .Play { return "send play first\n" }
+            // The named keys are down from now on, and every other key is up.
+            a.input.clear()
+            for k in rest.split(" ") {
+                match k { "space" => a.input.set(engine.KEY_SPACE, true), "enter" => a.input.set(engine.KEY_ENTER, true), x => if x.len == 1 { a.input.set(x.byte(0), true) } }
+            }
+            "ok\n"
+        }
+        "hud" => "phase ${match a.game.phase { .Playing => "playing", .Won => "won", .Lost => "lost" }}\ntaken ${a.game.taken}\ntotal ${a.game.total}\npoints ${a.game.points}\ntime ${a.game.time}\n"
+        "models" => if a.models.len() == 0 { "none; use import\n" } else { join(a.models, "\n").concat("\n") }
+        "import" => { a.todo.push(.AddModel(rest.trim().clone())); "ok; see log\n" }
+        "log" => {
+            let b = std.text.Builder.new()
+            for i in a.console.len().saturating_sub(60)..a.console.len() { b.push_line(a.console[i]) }
+            b.finish()
+        }
+        "code" => match a.code { .Current => "current\n", .Building => "building\n", .Broken => "errors; see log\n", .Ready => "ready; send reload\n" }
+        "reload" => {
+            if a.code != .Ready { return "no new build is ready; see code\n" }
+            if a.agent.state == .Review || a.agent.state == .Building { return "a change is waiting for the user\n" }
+            a.todo.push(.Reload)
+            "ok\n"
+        }
+        _ => "unknown request $verb; try help\n"
+    }
+}
+
+const HELP: str = """
+    bodot ctl VERB [TEXT] [- to read command lines from stdin]
+      schema [json]       every component, field and range
+      index [component]   stable ids and origins as JSON
+      conflict            last save or reload conflict in the active tab
+      origin @id FIELD    field value and source chain as JSON
+      get @id             resolved scene entity
+      scene               the whole scene as command lines
+      selection           what the user has selected
+      atomic              run a batch or roll it back on error
+      pause / step        pause playback or advance a paused tick
+      stats               frame timing and p95
+      run COMMAND         apply now, as one undo step credited to the agent
+      propose LABEL -     preview command lines and let the user accept or reject
+      verdict             whether the user has answered a proposal
+      ask TEXT            the editor's own planner
+      undo, play, stop
+      keys w d space      hold these keys in the running game; no keys lets go
+      hud                 score, time and whether the round is won or lost
+      code                whether the game's source is built: current, building, errors or ready
+      reload              switch to the newly built game code
+      models              model files in the project
+      import PATH         copy a .glb or .gltf into the project and add it to the scene
+      log                 the last console lines, including build errors
+
+    """
+
+/// Client side: sends one request and returns the reply, or nothing when no editor is listening.
+pub fn ask_socket(request: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(SOCKET)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+        let buf = std.bytes.Bytes.new()
+        loop { if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { break } }
+        .Some(text_of(buf))
+    } catch { _ => .None }
+}
+
+/// Starts the user's own `claude` command in the background, with no tools and no saved session.
+pub fn Link.ask_model(mut k: Link, mut a: App, request: str) needs { std.sys.Fs, std.sys.Process } {
+    try {
+        std.sys.Fs.write_atomic("$HOME/brief.txt", std.bytes.of_str(brief(a.w, a.sel, a.models, request)).view_of())?
+        try { std.sys.Fs.remove("$HOME/reply.txt")? } catch { _ => () }
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, "cd $HOME && (claude -p --tools '' --no-session-persistence < brief.txt > reply.part 2>&1; mv reply.part reply.txt) > /dev/null 2>&1 < /dev/null &")
+        let _ = std.sys.Process.run(c)?
+        k.waiting = true
+    } catch { _ => { a.agent.state = .Idle; a.log("! could not start claude") } }
+}
+
+/// Picks up the model's answer once it has been written.
+pub fn Link.poll_model(mut k: Link, mut a: App) needs { std.sys.Fs } {
+    if !k.waiting { return }
+    let text = try { if !std.sys.Fs.exists("$HOME/reply.txt")? { return }; std.sys.Fs.read_text("$HOME/reply.txt")? } catch { _ => "" }
+    k.waiting = false
+    // Rejecting or starting something else while it was thinking drops the answer.
+    if a.agent.state != .Thinking { return }
+    let lines = commands_in(text)
+    if lines.len() == 0 {
+        a.agent.state = .Idle
+        a.log("! the model sent no commands: ${clip(text.trim(), 160)}")
+        a.dock = .Console
+        return
+    }
+    let label = clip(a.agent.request, 60)
+    a.agent.start(mut a.h, engine.Plan { summary: label, lines })
+}
+fn Link.owns_workspace(k: Link) -> bool { k.listener.len()>0 }

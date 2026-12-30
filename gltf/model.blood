@@ -1,0 +1,500 @@
+/// Turns a glTF document into meshes ready to upload.
+///
+/// Files come from anywhere, so every count, offset and index in them is checked before use.
+namespace gltf
+
+/// No texture.
+pub const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+pub enum Blend { Opaque, Cut, Glass }
+
+/// A metallic-roughness material. Textures are indices into `Model.pictures`.
+@derive(Copy)
+pub struct Surface {
+    /// Linear.
+    pub color: math.Vec3 = math.Vec3.ONE,
+    pub alpha: f32 = 1.0,
+    pub glow: math.Vec3 = math.Vec3.ZERO,
+    pub metallic: f32 = 1.0,
+    pub roughness: f32 = 1.0,
+    pub bump: f32 = 1.0,
+    pub shade: f32 = 1.0,
+    pub cutoff: f32 = 0.5,
+    pub blend: Blend = .Opaque,
+    pub two_sided: bool = false,
+    pub unlit: bool = false,
+    pub base_map: u32 = NONE,
+    /// Roughness in green, metallic in blue.
+    pub rough_map: u32 = NONE,
+    pub normal_map: u32 = NONE,
+    pub shade_map: u32 = NONE,
+    pub glow_map: u32 = NONE,
+}
+
+/// RGBA pixels, eight bits a channel.
+pub struct Picture { pub w: u32, pub h: u32, pub srgb: bool, pub pixels: Vec<u8> }
+
+/// Triangles that share a surface, stored around their own centre so that culling is tight.
+pub struct Part {
+    /// Position and normal, six floats a vertex.
+    pub verts: Vec<f32>,
+    /// Texture coordinates as float bits, then linear colour as RGBA8: three words a vertex.
+    pub paint: Vec<u32>,
+    pub index: Vec<u32>,
+    pub center: math.Vec3,
+    pub radius: f32,
+    pub half: math.Vec3,
+    pub surface: Surface,
+}
+
+pub struct Model {
+    pub parts: Vec<Part>,
+    pub pictures: Vec<Picture>,
+    pub lo: math.Vec3,
+    pub hi: math.Vec3,
+    /// What the file has that was left out, for people to read.
+    pub notes: Vec<str>,
+}
+
+pub fn Model.triangles(m: Model) -> u64 { let n: u64 = 0; for p in m.parts { n += p.index.len() / 3 }; n }
+
+/// Why a file could not be read.
+pub struct Bad { pub why: str }
+
+/// A file a model refers to, by the name it uses.
+pub struct Extra { pub name: str, pub bytes: Vec<u8> }
+
+/// Parts larger than this are not merged further, which keeps large scenes easy to cull.
+priv const MERGE: u64 = 65536
+priv const MAX_VERTS: u64 = 24000000
+priv const MAX_NODES: u64 = 200000
+
+priv fn u16_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | b[i + 1].to_u32() << 8 }
+priv fn u32_at(b: [u8], i: u64) -> u32 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
+
+/// Splits a `.glb` into its JSON and binary chunks; a `.gltf` is all JSON.
+priv fn split(b: [u8]) -> (str, Vec<u8>) fails { Bad } {
+    let glb = b.len() >= 20 && u32_at(b, 0) == 0x46546c67
+    let json: Vec<u8> = []
+    let bin: Vec<u8> = []
+    if glb {
+        if u32_at(b, 4) != 2 { fail Bad { why: "this is glTF ${u32_at(b, 4)}; only version 2 is supported" } }
+        let at: u64 = 12
+        while at + 8 <= b.len() {
+            let n = u32_at(b, at).to_u64()
+            let kind = u32_at(b, at + 4)
+            if n > b.len() - at - 8 { fail Bad { why: "the file is cut short" } }
+            let body = b[at + 8..at + 8 + n]
+            if kind == 0x4e4f534a && json.len() == 0 { json.push_bytes(body) } else if kind == 0x004e4942 && bin.len() == 0 { bin.push_bytes(body) }
+            at += 8 + n
+        }
+    } else { json.push_bytes(b) }
+    let text = try { std.bytes.Bytes.from_vec(move json).into_str()? } catch { _ => fail Bad { why: "not a glTF file" } }
+    (text, move bin)
+}
+
+priv fn parse(text: str) -> Doc fails { Bad } {
+    let d = try { std.json.decode<Doc>(text)? } catch { std.json.Bad { at, field, .. } => fail Bad { why: "not a valid glTF file: ${field ?? "syntax"} at byte $at" } }
+    for x in d.required {
+        let fine = x.starts_with("KHR_materials_") || x == "KHR_texture_transform" || x == "KHR_lights_punctual" || x == "KHR_mesh_quantization" || x == "EXT_texture_webp"
+        if !fine { fail Bad { why: "it needs $x, which is not supported. Export again without that compression or extension" } }
+    }
+    d
+}
+
+/// `%20` and friends.
+priv fn plain(uri: str) -> str {
+    if !uri.contains("%") { return uri.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < uri.len {
+        let c = uri.byte(i)
+        if c == '%' && i + 2 < uri.len && hex(uri.byte(i + 1)) is .Some(a) && hex(uri.byte(i + 2)) is .Some(b) { out.push(a * 16 + b); i += 3 } else { out.push(c); i += 1 }
+    }
+    try { std.bytes.Bytes.from_vec(move out).into_str()? } catch { _ => uri.clone() }
+}
+
+priv fn hex(c: u8) -> Option<u8> { if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None } }
+
+/// Names of the other files `bytes` needs. A name that leaves the model's own folder is refused.
+pub fn needs_files(bytes: [u8]) -> Vec<str> fails { Bad } {
+    let (text, _bin) = split(bytes)?
+    let d = parse(text)?
+    let out: Vec<str> = []
+    let uris: Vec<str> = []
+    for b in d.buffers { if b.uri is .Some(u) { uris.push(u.clone()) } }
+    for i in d.images { if i.uri is .Some(u) { uris.push(u.clone()) } }
+    for u in uris {
+        if u.starts_with("data:") { continue }
+        let name = plain(u)
+        if name.starts_with("/") || name.contains("..") || name.contains(":") || name.contains("\\") { fail Bad { why: "it refers to '$name', outside its own folder" } }
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn data_uri(u: str) -> Vec<u8> fails { Bad } {
+    let at = u.find(";base64,") ?? u.len
+    if at == u.len { fail Bad { why: "embedded data is not base64" } }
+    let body = std.bytes.of_str(u[at + 8..u.len].clone())
+    try { std.enc.base64_decode_vec(body.view_of(), .Standard)? } catch { _ => fail Bad { why: "embedded data is damaged" } }
+}
+
+priv fn bytes_of(uri: str, extras: Vec<Extra>) -> Option<Vec<u8>> fails { Bad } {
+    if uri.starts_with("data:") { return .Some(data_uri(uri)?) }
+    let name = plain(uri)
+    for x in extras { if x.name == name { return .Some(x.bytes.clone()) } }
+    .None
+}
+
+/// An accessor whose whole range is known to lie inside its buffer.
+@derive(Copy)
+priv struct Lane { buffer: u64, at: u64, stride: u64, count: u64, kind: u64, wide: u64, unit: bool }
+
+priv fn lane(d: Doc, bufs: Vec<Vec<u8>>, i: u64) -> Lane fails { Bad } {
+    if i >= d.accessors.len() { fail Bad { why: "accessor $i does not exist" } }
+    let a = d.accessors[i]
+    if a.sparse is .Some(_) { fail Bad { why: "it uses sparse data, which is not supported" } }
+    let .Some(vi) = a.from else { fail Bad { why: "accessor $i has no data; the model may be compressed" } }
+    if vi >= d.views.len() || d.views[vi].buffer >= bufs.len() { fail Bad { why: "accessor $i points nowhere" } }
+    let v = d.views[vi]
+    let size: u64 = match a.kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => fail Bad { why: "accessor $i has an unknown number type" } }
+    let wide: u64 = match a.shape { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => fail Bad { why: "accessor $i has an unexpected shape" } }
+    let have = bufs[v.buffer].len()
+    let stride = if v.stride == 0 { size * wide } else { v.stride }
+    // Each figure is bounded by the buffer first, so the arithmetic after it cannot overflow.
+    if v.at > have || v.size > have || a.at > have || a.count > have || stride > 4096 { fail Bad { why: "accessor $i reaches past the end of its data" } }
+    let end = if a.count == 0 { 0 } else { v.at + a.at + stride * (a.count - 1) + size * wide }
+    if end > have || a.count > 0 && end > v.at + v.size { fail Bad { why: "accessor $i reaches past the end of its data" } }
+    Lane { buffer: v.buffer, at: v.at + a.at, stride, count: a.count, kind: a.kind, wide, unit: a.normalized }
+}
+
+/// An optional attribute, if it covers every vertex.
+priv fn side_lane(d: Doc, bufs: Vec<Vec<u8>>, i: Option<u64>, count: u64, wide: u64) -> Option<Lane> fails { Bad } {
+    let .Some(k) = i else { return .None }
+    let l = lane(d, bufs, k)?
+    if l.count >= count && l.wide >= wide { .Some(l) } else { .None }
+}
+
+priv fn number(b: [u8], at: u64, kind: u64, unit: bool) -> f32 {
+    match kind {
+        5126 => { let f = std.f32.from_bits(u32_at(b, at)); if std.f32.is_finite(f) { f } else { 0.0 } }
+        5121 => if unit { b[at].to_f32() / 255.0 } else { b[at].to_f32() },
+        5123 => if unit { u16_at(b, at).to_f32() / 65535.0 } else { u16_at(b, at).to_f32() },
+        5120 => { let x = b[at].to_i32() - (if b[at] > 127 { 256 } else { 0 }); if unit { std.f32.max(x.to_f32() / 127.0, -1.0) } else { x.to_f32() } }
+        5122 => { let r = u16_at(b, at).to_i32(); let x = r - (if r > 32767 { 65536 } else { 0 }); if unit { std.f32.max(x.to_f32() / 32767.0, -1.0) } else { x.to_f32() } }
+        _ => u32_at(b, at).to_f32(),
+    }
+}
+
+priv fn width_of(kind: u64) -> u64 { match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, _ => 4 } }
+
+priv fn vec3_at(b: [u8], l: Lane, i: u64) -> math.Vec3 {
+    let at = l.at + i * l.stride
+    let s = width_of(l.kind)
+    math.Vec3.new(number(b, at, l.kind, l.unit), number(b, at + s, l.kind, l.unit), number(b, at + s * 2, l.kind, l.unit))
+}
+
+priv fn f(xs: Vec<f64>, i: u64, fallback: f32) -> f32 { if i < xs.len() { xs[i].to_f32() } else { fallback } }
+
+priv fn column(m: Vec<f64>, k: u64) -> math.Vec4 { math.Vec4.new(m[k].to_f32(), m[k + 1].to_f32(), m[k + 2].to_f32(), m[k + 3].to_f32()) }
+
+priv fn local(n: NodeDoc) -> math.Mat4 {
+    let m = n.matrix
+    if m.len() == 16 {
+        return math.Mat4.from_cols(column(m, 0), column(m, 4), column(m, 8), column(m, 12))
+    }
+    math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(f(n.scale, 0, 1.0), f(n.scale, 1, 1.0), f(n.scale, 2, 1.0)),
+        math.Quat.normalize_or_identity(math.Quat { x: f(n.rotation, 0, 0.0), y: f(n.rotation, 1, 0.0), z: f(n.rotation, 2, 0.0), w: f(n.rotation, 3, 1.0) }),
+        math.Vec3.new(f(n.translation, 0, 0.0), f(n.translation, 1, 0.0), f(n.translation, 2, 0.0)))
+}
+
+/// Moves texture coordinates: rotate, scale, then offset.
+@derive(Copy)
+priv struct Shift { ox: f32 = 0.0, oy: f32 = 0.0, sx: f32 = 1.0, sy: f32 = 1.0, turn: f32 = 0.0 }
+
+priv struct Look { surface: Surface, shift: Shift, uv_set: u64 }
+
+/// Which pictures the materials use, and as colour or as data.
+priv struct Wanted { image: u64, srgb: bool }
+
+priv fn want(d: Doc, mut out: Vec<Wanted>, slot: Option<SlotDoc>, srgb: bool, set: u64) -> u32 {
+    let .Some(s) = slot else { return NONE }
+    if s.set != set || s.index >= d.textures.len() { return NONE }
+    let t = d.textures[s.index]
+    let source = if t.source is .Some(i) { i } else if t.extensions.EXT_texture_webp is .Some(w) && w.source is .Some(i) { i } else { return NONE }
+    if source >= d.images.len() { return NONE }
+    for i in 0..out.len() { if out[i].image == source && out[i].srgb == srgb { return i.to_u32() } }
+    out.push(Wanted { image: source, srgb })
+    (out.len() - 1).to_u32()
+}
+
+priv fn unit(x: f64) -> f32 { std.f32.clamp(x.to_f32(), 0.0, 1.0) }
+
+priv fn look(d: Doc, m: MaterialDoc, mut out: Vec<Wanted>) -> Look {
+    let p = m.pbr
+    // One set of coordinates per part: the colour texture's, or the first one another texture uses.
+    let lead = if p.base is .Some(_) { p.base } else if m.normal is .Some(_) { m.normal } else if p.rough is .Some(_) { p.rough } else { m.glow }
+    let set: u64 = if lead is .Some(s) { s.set } else { 0 }
+    let shift = Shift {}
+    if lead is .Some(s) && s.extensions.KHR_texture_transform is .Some(t) {
+        shift = Shift { ox: f(t.offset, 0, 0.0), oy: f(t.offset, 1, 0.0), sx: f(t.scale, 0, 1.0), sy: f(t.scale, 1, 1.0), turn: t.rotation.to_f32() }
+    }
+    let boost = if m.extensions.KHR_materials_emissive_strength is .Some(s) { std.f32.clamp(s.value.to_f32(), 0.0, 100.0) } else { 1.0 }
+    let through = if m.extensions.KHR_materials_transmission is .Some(t) { unit(t.value) } else { 0.0 }
+    let alpha = std.f32.clamp(f(p.color, 3, 1.0), 0.0, 1.0)
+    Look {
+        shift, uv_set: set,
+        surface: Surface {
+            color: math.Vec3.new(f(p.color, 0, 1.0), f(p.color, 1, 1.0), f(p.color, 2, 1.0)),
+            // Light passing through is approximated by blending.
+            alpha: alpha * (1.0 - 0.8 * through),
+            glow: math.Vec3.scale(math.Vec3.new(f(m.emissive, 0, 0.0), f(m.emissive, 1, 0.0), f(m.emissive, 2, 0.0)), boost),
+            metallic: unit(p.metallic), roughness: unit(p.roughness),
+            bump: if m.normal is .Some(s) { s.scale.to_f32() } else { 1.0 },
+            shade: if m.shade is .Some(s) { unit(s.strength) } else { 1.0 },
+            cutoff: unit(m.cutoff),
+            blend: if m.alpha == "BLEND" || through > 0.0 { .Glass } else if m.alpha == "MASK" { .Cut } else { .Opaque },
+            two_sided: m.two_sided, unlit: m.extensions.KHR_materials_unlit is .Some(_),
+            base_map: want(d, mut out, p.base, true, set), rough_map: want(d, mut out, p.rough, false, set),
+            normal_map: want(d, mut out, m.normal, false, set), shade_map: want(d, mut out, m.shade, false, set),
+            glow_map: want(d, mut out, m.glow, true, set),
+        },
+    }
+}
+
+/// A part being gathered, in model space.
+priv struct Heap { look: u64, verts: Vec<f32>, paint: Vec<u32>, index: Vec<u32> }
+
+priv fn heap_for(mut all: Vec<Heap>, look: u64, more: u64) -> u64 {
+    for i in 0..all.len() { if all[i].look == look && all[i].verts.len() / 6 + more <= MERGE { return i } }
+    all.push(Heap { look, verts: [], paint: [], index: [] })
+    all.len() - 1
+}
+
+/// Triangle corners of a primitive as vertex numbers.
+priv fn corners(d: Doc, bufs: Vec<Vec<u8>>, p: PrimitiveDoc, count: u64) -> Vec<u32> fails { Bad } {
+    let raw: Vec<u32> = []
+    if p.indices is .Some(i) {
+        let l = lane(d, bufs, i)?
+        let b = bufs[l.buffer].view_of()
+        for k in 0..l.count {
+            let at = l.at + k * l.stride
+            let v = match l.kind { 5121 => b[at].to_u32(), 5123 => u16_at(b, at), 5125 => u32_at(b, at), _ => fail Bad { why: "indices have the wrong number type" } }
+            if v.to_u64() >= count { fail Bad { why: "an index points past the last vertex" } }
+            raw.push(v)
+        }
+    } else { for k in 0..count { raw.push(k.to_u32()) } }
+    if p.mode == 4 { raw.truncate(raw.len() / 3 * 3); return raw }
+    let out: Vec<u32> = []
+    if raw.len() < 3 { return out }
+    for k in 0..raw.len() - 2 {
+        let (a, b, c) = if p.mode == 6 { (raw[0], raw[k + 1], raw[k + 2]) } else if k % 2 == 0 { (raw[k], raw[k + 1], raw[k + 2]) } else { (raw[k + 1], raw[k], raw[k + 2]) }
+        out.push(a); out.push(b); out.push(c)
+    }
+    out
+}
+
+priv fn xyz(v: math.Vec4) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+
+priv fn add_primitive(d: Doc, bufs: Vec<Vec<u8>>, p: PrimitiveDoc, m: math.Mat4, looks: Vec<Look>, mut all: Vec<Heap>) fails { Bad } {
+    let .Some(pi) = p.attributes.POSITION else { return }
+    let pos = lane(d, bufs, pi)?
+    if pos.wide != 3 { fail Bad { why: "positions are not 3D" } }
+    let which = std.num.min(p.material ?? looks.len(), looks.len() - 1)
+    let lk = looks[which]
+    let uv_at = if lk.uv_set == 1 { p.attributes.TEXCOORD_1 } else { p.attributes.TEXCOORD_0 }
+    let uv = side_lane(d, bufs, uv_at, pos.count, 2)?
+    let nrm = side_lane(d, bufs, p.attributes.NORMAL, pos.count, 3)?
+    let tint = side_lane(d, bufs, p.attributes.COLOR_0, pos.count, 3)?
+    let tri = corners(d, bufs, p, pos.count)?
+    if tri.len() == 0 { return }
+    // Without normals the surface is faceted, so no two triangles share a vertex.
+    let flat = nrm is .None
+    let n = if flat { tri.len() } else { pos.count }
+    let hi = heap_for(mut all, which, n)
+    let base = (all[hi].verts.len() / 6).to_u32()
+    // Normals follow the cofactor matrix, which also holds up under uneven and mirrored scale.
+    let (a, b, c) = (xyz(m.x_axis), xyz(m.y_axis), xyz(m.z_axis))
+    let (na, nb, nc) = (math.Vec3.cross(b, c), math.Vec3.cross(c, a), math.Vec3.cross(a, b))
+    let mirrored = math.Vec3.dot(a, na) < 0.0
+    let side: f32 = if mirrored { -1.0 } else { 1.0 }
+    let cs = std.f32.cos(lk.shift.turn)
+    let sn = std.f32.sin(lk.shift.turn)
+    for k in 0..n {
+        let i = if flat { tri[k].to_u64() } else { k }
+        let q = math.Mat4.transform_point3(m, vec3_at(bufs[pos.buffer].view_of(), pos, i))
+        let normal = math.Vec3.Y
+        if nrm is .Some(l) {
+            let v = vec3_at(bufs[l.buffer].view_of(), l, i)
+            normal = math.Vec3.scale(math.Vec3.add(math.Vec3.scale(na, v.x), math.Vec3.add(math.Vec3.scale(nb, v.y), math.Vec3.scale(nc, v.z))), side)
+        } else {
+            let t = k / 3 * 3
+            let bb = bufs[pos.buffer].view_of()
+            let o = math.Mat4.transform_point3(m, vec3_at(bb, pos, tri[t].to_u64()))
+            let e1 = math.Mat4.transform_point3(m, vec3_at(bb, pos, tri[t + 1].to_u64()))
+            let e2 = math.Mat4.transform_point3(m, vec3_at(bb, pos, tri[t + 2].to_u64()))
+            normal = math.Vec3.scale(math.Vec3.cross(math.Vec3.sub(e1, o), math.Vec3.sub(e2, o)), side)
+        }
+        normal = math.Vec3.normalize_or_zero(normal)
+        if math.Vec3.dot(normal, normal) < 0.5 { normal = math.Vec3.Y }
+        let u: f32 = 0.0
+        let v: f32 = 0.0
+        if uv is .Some(l) {
+            let at = l.at + i * l.stride
+            let bb = bufs[l.buffer].view_of()
+            let x = number(bb, at, l.kind, l.unit) * lk.shift.sx
+            let y = number(bb, at + width_of(l.kind), l.kind, l.unit) * lk.shift.sy
+            u = cs * x + sn * y + lk.shift.ox
+            v = cs * y - sn * x + lk.shift.oy
+        }
+        let rgba: u32 = 0xffff_ffff
+        if tint is .Some(l) {
+            let col = vec3_at(bufs[l.buffer].view_of(), l, i)
+            let al = if l.wide == 4 { number(bufs[l.buffer].view_of(), l.at + i * l.stride + 3 * width_of(l.kind), l.kind, l.unit) } else { 1.0 }
+            rgba = byte(col.x) | byte(col.y) << 8 | byte(col.z) << 16 | byte(al) << 24
+        }
+        for x in [q.x, q.y, q.z, normal.x, normal.y, normal.z] { all[hi].verts.push(x) }
+        for x in [u.to_bits(), v.to_bits(), rgba] { all[hi].paint.push(x) }
+    }
+    for k in 0..tri.len() / 3 {
+        // A mirrored part would otherwise be inside out.
+        for j in if mirrored { [0u64, 2, 1] } else { [0u64, 1, 2] } {
+            all[hi].index.push(base + (if flat { (k * 3 + j).to_u32() } else { tri[k * 3 + j] }))
+        }
+    }
+}
+
+priv fn byte(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn finish(move h: Heap, looks: Vec<Look>) -> Part {
+    let lo = math.Vec3.splat(1.0e30)
+    let hi = math.Vec3.splat(-1.0e30)
+    let n = h.verts.len() / 6
+    for i in 0..n {
+        let p = math.Vec3.new(h.verts[i * 6], h.verts[i * 6 + 1], h.verts[i * 6 + 2])
+        lo = math.Vec3.min(lo, p)
+        hi = math.Vec3.max(hi, p)
+    }
+    let c = math.Vec3.scale(math.Vec3.add(lo, hi), 0.5)
+    let far: f32 = 0.0
+    for i in 0..n {
+        let p = math.Vec3.sub(math.Vec3.new(h.verts[i * 6], h.verts[i * 6 + 1], h.verts[i * 6 + 2]), c)
+        h.verts[i * 6] = p.x
+        h.verts[i * 6 + 1] = p.y
+        h.verts[i * 6 + 2] = p.z
+        far = std.f32.max(far, math.Vec3.dot(p, p))
+    }
+    Part { verts: h.verts.clone(), paint: h.paint.clone(), index: h.index.clone(), center: c, radius: std.f32.sqrt(far), half: math.Vec3.scale(math.Vec3.sub(hi, lo), 0.5), surface: looks[h.look].surface }
+}
+
+priv fn note(mut m: Vec<str>, text: str) { if !m.contains(text) { m.push(text.clone()) } }
+
+/// Reads a `.glb` or `.gltf`. `extras` holds the files `needs_files` named; a missing picture is
+/// noted and left out, while missing geometry fails.
+pub fn read(bytes: [u8], extras: Vec<Extra>) -> Model needs { std.tasks.Tasks } fails { Bad } {
+    let (text, bin) = split(bytes)?
+    let d = parse(text)?
+    let notes: Vec<str> = []
+    let bufs: Vec<Vec<u8>> = []
+    for i in 0..d.buffers.len() {
+        let b = d.buffers[i]
+        if b.uri is .Some(u) {
+            let .Some(x) = bytes_of(u, extras)? else { fail Bad { why: "its data file '${plain(u)}' is missing" } }
+            bufs.push(move x)
+        } else if i == 0 { bufs.push(bin.clone()) } else { fail Bad { why: "buffer $i has no data" } }
+    }
+    let wanted: Vec<Wanted> = []
+    let looks: Vec<Look> = []
+    for m in d.materials { looks.push(look(d, m, mut wanted)) }
+    // What a primitive without a material gets.
+    looks.push(Look { surface: Surface { color: math.Vec3.splat(0.8), metallic: 0.0, roughness: 0.6 }, shift: Shift {}, uv_set: 0 })
+    if d.animations.len() > 0 { note(mut notes, "Animations are not played yet") }
+
+    // Walk the node tree with an explicit stack; a cycle runs into the limit instead of forever.
+    let heaps: Vec<Heap> = []
+    let stack: Vec<(u64, math.Mat4)> = []
+    if d.scene < d.scenes.len() { for n in d.scenes[d.scene].nodes { stack.push((n, math.Mat4.IDENTITY)) } } else {
+        let child: Vec<bool> = []
+        for _n in d.nodes { child.push(false) }
+        for n in d.nodes { for c in n.children { if c < child.len() { child[c] = true } } }
+        for i in 0..d.nodes.len() { if !child[i] { stack.push((i, math.Mat4.IDENTITY)) } }
+    }
+    let visits: u64 = 0
+    let total: u64 = 0
+    while stack.len() > 0 {
+        let (ni, up) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        visits += 1
+        if visits > MAX_NODES { fail Bad { why: "its node tree is too large or loops" } }
+        if ni >= d.nodes.len() { continue }
+        let n = d.nodes[ni]
+        let at = math.Mat4.mul(up, local(n))
+        for c in n.children { stack.push((c, at)) }
+        let .Some(mi) = n.mesh else { continue }
+        if mi >= d.meshes.len() { continue }
+        // A skinned mesh is placed by its bones; at rest that is where its vertices already are.
+        let place = if n.skin is .Some(_) { math.Mat4.IDENTITY } else { at }
+        for p in d.meshes[mi].primitives {
+            if p.mode < 4 || p.mode > 6 { note(mut notes, "Points and lines are left out"); continue }
+            add_primitive(d, bufs, p, place, looks, mut heaps)?
+            total = 0
+            for h in heaps { total += h.verts.len() / 6 }
+            if total > MAX_VERTS { fail Bad { why: "it has more than $MAX_VERTS vertices" } }
+        }
+    }
+    let parts: Vec<Part> = []
+    let lo = math.Vec3.splat(1.0e30)
+    let hi = math.Vec3.splat(-1.0e30)
+    for h in move heaps {
+        let p = finish(move h, looks)
+        lo = math.Vec3.min(lo, math.Vec3.sub(p.center, p.half))
+        hi = math.Vec3.max(hi, math.Vec3.add(p.center, p.half))
+        parts.push(move p)
+    }
+    if parts.len() == 0 { fail Bad { why: "it has no triangles" } }
+
+    let files: Vec<Vec<u8>> = []
+    for x in wanted { files.push(picture_bytes(d, bufs, extras, x.image)) }
+    // Decoding dominates load time, and each picture is independent.
+    let ready: Vec<Option<image.Image>> = std.tasks.par_map(files.view_of(), { b => try { Option<image.Image>.Some(image.decode(b.view_of(), image.Caps.default())?) } catch { _ => Option<image.Image>.None } })
+    let pictures: Vec<Picture> = []
+    let slot: Vec<u32> = []
+    let i: u64 = 0
+    for r in move ready {
+        if r is .Some(img) {
+            slot.push(pictures.len().to_u32())
+            pictures.push(Picture { w: img.w, h: img.h, srgb: wanted[i].srgb, pixels: img.pixels.clone() })
+        } else {
+            slot.push(NONE)
+            note(mut notes, "Texture '${picture_name(d, wanted[i].image)}' could not be read; use PNG or JPEG")
+        }
+        i += 1
+    }
+    for k in 0..parts.len() {
+        let s = parts[k].surface
+        parts[k].surface = Surface { base_map: kept(slot, s.base_map), rough_map: kept(slot, s.rough_map), normal_map: kept(slot, s.normal_map), shade_map: kept(slot, s.shade_map), glow_map: kept(slot, s.glow_map), ..s }
+    }
+    Model { parts, pictures, lo, hi, notes }
+}
+
+priv fn kept(slot: Vec<u32>, m: u32) -> u32 { if m == NONE { NONE } else { slot[m.to_u64()] } }
+
+priv fn picture_name(d: Doc, i: u64) -> str {
+    let m = d.images[i]
+    if m.uri is .Some(u) && !u.starts_with("data:") { plain(u) } else if m.name.len > 0 { m.name.clone() } else { "image $i" }
+}
+
+/// The encoded picture, or nothing when the file does not have it.
+priv fn picture_bytes(d: Doc, bufs: Vec<Vec<u8>>, extras: Vec<Extra>, i: u64) -> Vec<u8> {
+    let m = d.images[i]
+    if m.uri is .Some(u) { return try { bytes_of(u, extras)? ?? [] } catch { _ => [] } }
+    let out: Vec<u8> = []
+    if m.from is .Some(vi) && vi < d.views.len() {
+        let v = d.views[vi]
+        if v.buffer < bufs.len() && v.at <= bufs[v.buffer].len() && v.size <= bufs[v.buffer].len() - v.at { out.push_bytes(bufs[v.buffer][v.at..v.at + v.size]) }
+    }
+    out
+}

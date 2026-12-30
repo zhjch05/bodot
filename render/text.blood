@@ -1,0 +1,51 @@
+/// Shape complete UTF-8 lines, including fallback fonts and bidirectional runs.
+/// Keep the resulting coverage mask in the same cache as sprite textures.
+namespace render
+
+pub fn system_text(label: engine.Text2d) -> bool {
+    if label.font == "system" { return true }
+    for i in 0..label.value.len { if label.value.byte(i) >= 128 { return true } }
+    false
+}
+
+pub fn line_key(line: str) -> str { "/text/".concat(line) }
+
+pub fn Renderer.add_line(mut r: Renderer, line: str) -> bool needs { Mtl } {
+    let pool = Mtl.pool_push()
+    defer { if pool is .Some(p) { Mtl.pool_pop(p) } }
+    let attrs = Mtl.new(Mtl.dictionary_class())
+    defer Mtl.release(attrs)
+    let key = ns("NSFont")
+    defer Mtl.release(key)
+    Mtl.put(attrs, Mtl.font(Mtl.font_class(), 64.0), key)
+    let foreground = ns("NSColor")
+    defer Mtl.release(foreground)
+    Mtl.put(attrs, Mtl.white(Mtl.color_class()), foreground)
+    let text = ns(line)
+    defer Mtl.release(text)
+    let styled = Mtl.attributed(Mtl.alloc(Mtl.attributed_class()), text, attrs)
+    defer Mtl.release(styled)
+    let .Some(run) = Mtl.line(styled) else { return false }
+    defer Mtl.free_line(run)
+    let advance = Mtl.line_width(run, 0, 0, 0)
+    if !(advance > 0.0 && advance <= 16368.0) { return false }
+    let w = advance.to_u64() + 16
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(w * 96 * 4, 0)
+    let rgb = Mtl.rgb()
+    defer Mtl.free_rgb(rgb)
+    let .Some(ctx) = Mtl.bitmap(mut pixels.view_of_mut(), w, 96, 8, w * 4, rgb, 1) else { return false }
+    Mtl.baseline(ctx, 8.0, 26.0)
+    Mtl.draw_line(run, ctx)
+    Mtl.free_context(ctx)
+    // Metal blends straight alpha. Retain the RGB of color emoji.
+    for i in 0..w * 96 {
+        let alpha = pixels[4 * i + 3].to_u32()
+        if alpha == 0 || alpha == 255 { continue }
+        for k in 0..3 {
+            let c = pixels[4 * i + k].to_u32()
+            pixels[4 * i + k] = std.num.min(255u32, (c * 255 + alpha / 2) / alpha).to_u8()
+        }
+    }
+    r.add_sheet(line_key(line), w, 96, pixels.view_of())
+}

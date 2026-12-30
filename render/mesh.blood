@@ -1,0 +1,178 @@
+/// Procedural unit meshes: six shapes at three levels of detail in one vertex and one index buffer.
+namespace render
+
+pub const LODS: u64 = 3
+pub const SHAPE_COUNT: u64 = 6
+
+/// Bounding-sphere radius of each unit shape.
+pub const RADIUS: [f32; 6] = [0.867, 0.5, 0.7072, 0.7072, 0.5, 0.7072]
+
+@derive(Copy)
+pub struct Range { pub start: u32 = 0, pub count: u32 = 0, pub base: i32 = 0 }
+
+/// Interleaved position and normal, six floats a vertex.
+pub struct Geometry { pub verts: Vec<f32>, pub index: Vec<u32>, pub ranges: Vec<Range> }
+
+priv fn vert(mut g: Geometry, p: math.Vec3, n: math.Vec3) {
+    g.verts.push(p.x); g.verts.push(p.y); g.verts.push(p.z)
+    g.verts.push(n.x); g.verts.push(n.y); g.verts.push(n.z)
+}
+
+priv fn count(g: Geometry) -> u32 { (g.verts.len() / 6).to_u32() }
+
+/// Two counter-clockwise triangles for each cell of a `(cols + 1) x (rows + 1)` vertex grid.
+priv fn grid(mut g: Geometry, first: u32, cols: u32, rows: u32, flip: bool) {
+    for r in 0..rows { for c in 0..cols {
+        let a = first + r * (cols + 1) + c
+        let b = a + 1
+        let d = a + cols + 1
+        let e = d + 1
+        let q = if flip { [a, b, d, b, e, d] } else { [a, d, b, b, d, e] }
+        for i in 0..6 { g.index.push(q[i]) }
+    } }
+}
+
+/// Cube with rounded edges, which catch highlights a sharp cube never shows.
+priv fn cube(mut g: Geometry, steps: u32) {
+    let r: f32 = if steps == 0 { 0.0 } else { 0.028 }
+    let inner = 0.5 - r
+    let line: Vec<f32> = []
+    if steps == 0 { line = [-0.5, 0.5] } else {
+        for i in 0..steps + 1 { line.push(-inner - r * std.f32.tan(0.7853982 * (steps - i).to_f32() / steps.to_f32())) }
+        for i in 0..steps + 1 { line.push(inner + r * std.f32.tan(0.7853982 * i.to_f32() / steps.to_f32())) }
+    }
+    let k = line.len().to_u32()
+    let normals: [math.Vec3; 6] = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    for f in 0..6 {
+        let n = normals[f]
+        let t = if f < 2 { math.Vec3.Y } else if f < 4 { math.Vec3.Z } else { math.Vec3.X }
+        let b = math.Vec3.cross(n, t)
+        let first = count(g)
+        for y in 0..k.to_u64() { for x in 0..k.to_u64() {
+            let p = math.Vec3.add(math.Vec3.scale(n, 0.5), math.Vec3.add(math.Vec3.scale(t, line[x]), math.Vec3.scale(b, line[y])))
+            if steps == 0 { vert(mut g, p, n); continue }
+            let core = math.Vec3.clamp(p, math.Vec3.splat(-inner), math.Vec3.splat(inner))
+            let m = math.Vec3.normalize_or_zero(math.Vec3.sub(p, core))
+            vert(mut g, math.Vec3.add(core, math.Vec3.scale(m, r)), m)
+        } }
+        grid(mut g, first, k - 1, k - 1, true)
+    }
+}
+
+/// Surface of revolution about Y through `(radius, height, normal radius, normal height)` rows.
+/// Repeat a row with another normal to make a hard edge.
+priv fn lathe(mut g: Geometry, rows: Vec<[f32; 4]>, segs: u32) {
+    for r in 0..rows.len() - 1 {
+        // A segment between two identical points only marks a crease.
+        if rows[r][0] == rows[r + 1][0] && rows[r][1] == rows[r + 1][1] { continue }
+        let first = count(g)
+        for k in 0..2 {
+            let q = rows[r + k]
+            for s in 0..segs + 1 {
+                let a = s.to_f32() / segs.to_f32() * 6.2831853
+                let c = std.f32.cos(a)
+                let d = std.f32.sin(a)
+                vert(mut g, math.Vec3.new(q[0] * c, q[1], q[0] * d), math.Vec3.normalize_or_zero(math.Vec3.new(q[2] * c, q[3], q[2] * d)))
+            }
+        }
+        grid(mut g, first, segs, 1, true)
+    }
+}
+
+priv fn sphere_rows(n: u32) -> Vec<[f32; 4]> {
+    let rows: Vec<[f32; 4]> = []
+    for i in 0..n + 1 {
+        let a = i.to_f32() / n.to_f32() * 3.1415927
+        let s = std.f32.sin(a)
+        let c = std.f32.cos(a)
+        rows.push([s * 0.5, c * 0.5, s, c])
+    }
+    rows
+}
+
+priv fn torus(mut g: Geometry, segs: u32, sides: u32) {
+    let rows: Vec<[f32; 4]> = []
+    for i in 0..sides + 1 {
+        let a = i.to_f32() / sides.to_f32() * 6.2831853
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        rows.push([0.37 + 0.13 * c, -0.13 * s, c, -s])
+    }
+    lathe(mut g, rows, segs)
+}
+
+/// Builds every shape at every level, ranges ordered `shape * LODS + lod`.
+pub fn build() -> Geometry {
+    let g = Geometry { verts: [], index: [], ranges: [] }
+    for shape in 0..SHAPE_COUNT { for lod in 0..LODS {
+        let base = count(g)
+        let start = g.index.len().to_u32()
+        let part = Geometry { verts: [], index: [], ranges: [] }
+        let segs: u32 = [56u32, 24, 10][lod]
+        if shape == 0 { cube(mut part, [3u32, 1, 0][lod]) }
+        else if shape == 1 { lathe(mut part, sphere_rows([32u32, 12, 6][lod]), segs) }
+        else if shape == 2 {
+            vert(mut part, math.Vec3.new(-0.5, 0.0, -0.5), math.Vec3.Y)
+            vert(mut part, math.Vec3.new(0.5, 0.0, -0.5), math.Vec3.Y)
+            vert(mut part, math.Vec3.new(-0.5, 0.0, 0.5), math.Vec3.Y)
+            vert(mut part, math.Vec3.new(0.5, 0.0, 0.5), math.Vec3.Y)
+            grid(mut part, 0, 1, 1, false)
+        }
+        else if shape == 3 { lathe(mut part, [[0.0, 0.5, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [0.5, 0.5, 1.0, 0.0], [0.5, -0.5, 1.0, 0.0], [0.5, -0.5, 0.0, -1.0], [0.0, -0.5, 0.0, -1.0]], segs) }
+        else if shape == 4 { torus(mut part, segs, [24u32, 10, 5][lod]) }
+        else { lathe(mut part, [[0.0, 0.5, 0.894, 0.447], [0.5, -0.5, 0.894, 0.447], [0.5, -0.5, 0.0, -1.0], [0.0, -0.5, 0.0, -1.0]], segs) }
+        for v in part.verts { g.verts.push(v) }
+        for i in part.index { g.index.push(i) }
+        g.ranges.push(Range { start, count: part.index.len().to_u32(), base: base.to_i32() })
+    } }
+    g
+}
+
+/// Build one indexed draw range using the same layout as the built-in LODs.
+priv fn surface_range(move g:Geometry) -> Option<Geometry> {
+    if g.index.len()==0 { return .None }
+    let n=g.index.len().to_u32()
+    g.ranges.push(Range { count:n })
+    .Some(move g)
+}
+
+/// Profile rows go top to bottom and contain radius, height, radial normal
+/// and vertical normal. Duplicate a point with a new normal for a crease.
+pub fn revolve(profile:Vec<[f32;4]>, sides:u32) -> Option<Geometry> {
+    if profile.len()<2 || sides<3 || sides>65535 || profile.len()*(sides.to_u64()+1)>4000000 { return .None }
+    for row in profile {
+        for x in row { if !std.f32.is_finite(x) { return .None } }
+        if row[0]<0.0 || row[2]*row[2]+row[3]*row[3]<0.0000001 { return .None }
+    }
+    let g=Geometry { verts:[],index:[],ranges:[] }
+    lathe(mut g,profile,sides)
+    surface_range(move g)
+}
+
+/// Open circular sweep. Transport the cross section between tangents without
+/// a fixed up vector, so a vertical path is valid too.
+pub fn tube(path:Vec<math.Vec3>, radius:f32, sides:u32) -> Option<Geometry> {
+    if path.len()<2 || sides<3 || sides>65535 || path.len()*(sides.to_u64()+1)>4000000 ||
+        !std.f32.is_finite(radius) || radius<=0.0 { return .None }
+    let g=Geometry { verts:[],index:[],ranges:[] }
+    let u=math.Vec3.X
+    let prior=math.Vec3.ZERO
+    for i in 0..path.len() {
+        if !math.Vec3.is_finite(path[i]) { return .None }
+        let next=if i+1==path.len() { prior } else { math.Vec3.normalize_or_zero(math.Vec3.sub(path[i+1],path[i])) }
+        let t=math.Vec3.normalize_or_zero(math.Vec3.add(prior,next))
+        if next==math.Vec3.ZERO || t==math.Vec3.ZERO { return .None }
+        if i==0 && std.f32.abs(t.x)>0.9 { u=math.Vec3.Y }
+        let v=math.Vec3.normalize_or_zero(math.Vec3.cross(t,u))
+        if v==math.Vec3.ZERO { return .None }
+        u=math.Vec3.cross(v,t)
+        for j in 0..sides+1 {
+            let angle=(j%sides).to_f32()*6.2831853/sides.to_f32()
+            let n=math.Vec3.add(math.Vec3.scale(u,std.f32.cos(angle)),math.Vec3.scale(v,std.f32.sin(angle)))
+            vert(mut g,math.Vec3.add(path[i],math.Vec3.scale(n,radius)),n)
+        }
+        prior=next
+    }
+    grid(mut g,0,sides,path.len().to_u32()-1,true)
+    surface_range(move g)
+}

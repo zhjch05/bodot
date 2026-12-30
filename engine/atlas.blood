@@ -1,0 +1,108 @@
+/// Pure scene layout. Cell indices are independent of pixels and GPU state.
+namespace engine
+
+@derive(Copy)
+pub struct FrameRect { pub x: u32 = 0, pub y: u32 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+priv fn rectangle(s: str) -> FrameRect {
+    let v: [u32; 4] = [0,0,0,0]
+    let i: u64 = 0
+    for field in s.split(",") {
+        if i == 4 { return FrameRect {} }
+        let n = try { std.text.parse_u64(field.trim())? } catch { _ => return FrameRect {} }
+        if n > 16384 { return FrameRect {} }
+        v[i] = n.to_u32()
+        i += 1
+    }
+    if i != 4 || v[0] + v[2] > 16384 || v[1] + v[3] > 16384 { return FrameRect {} }
+    FrameRect { x: v[0], y: v[1], w: v[2], h: v[3] }
+}
+
+/// Preserve indices even when an entry is malformed.
+pub struct Layout { pub size: u32, pub rects: Vec<FrameRect> }
+
+pub fn Atlas.layout(a: Atlas) -> Layout {
+    let rects: Vec<FrameRect> = []
+    if a.rects.len > 0 {
+        for item in a.rects.split("/") { rects.push(rectangle(item)) }
+        return Layout { size: rects.len().to_u32(), rects }
+    }
+    let size = if a.columns > 65535 || a.rows > 65535 { 0u32 } else { a.columns * a.rows }
+    Layout { size, rects }
+}
+
+pub fn Layout.valid(l: Layout, id: u32) -> bool {
+    if id >= l.size { return false }
+    if l.rects.len() == 0 { return true }
+    let r = l.rects[id.to_u64()]
+    r.w > 0 && r.h > 0
+}
+
+pub fn Atlas.cell(a: Atlas, time: f32) -> Option<u32> {
+    let layout = a.layout()
+    let .Some(i) = a.index(time, layout.size) else { return .None }
+    if layout.valid(i) { .Some(i) } else { .None }
+}
+
+pub fn Atlas.index(a: Atlas, time: f32, size: u32) -> Option<u32> {
+    if a.frame >= size { return .None }
+    let n = std.num.min(std.num.max(1u32, a.frames), size - a.frame)
+    let ticks = time * a.fps
+    if n == 1 || !(ticks > 0.0 && ticks < 1.0e18) { return .Some(a.frame) }
+    .Some(a.frame + (ticks.to_u64() % n.to_u64()).to_u32())
+}
+
+@derive(Copy)
+pub struct Tile { pub x: u64, pub y: u64, pub frame: u32 }
+
+/// Scan without allocating a substring or entity for every tile.
+/// The origin is the centre of the top left cell. Rows grow down.
+pub fn Tilemap.tiles(map: Tilemap) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let (x, y, number) = (0u64, 0u64, 0u64)
+    let (valid, digits) = (true, false)
+    for i in 0..map.cells.len + 1 {
+        let c = if i == map.cells.len { '/' } else { map.cells.byte(i) }
+        if c == ',' || c == '/' {
+            if valid && digits { out.push(Tile { x, y, frame: number.to_u32() }) }
+            if c == '/' { x = 0; y += 1 } else { x += 1 }
+            valid = true
+            digits = false
+            number = 0
+        } else if c >= '0' && c <= '9' && valid {
+            number = number * 10 + (c - '0').to_u64()
+            digits = true
+            valid = number <= 0xffffffff
+        } else if c != ' ' { valid = false }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct TileBox { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// Coalesce solid runs, extending identical spans on consecutive rows.
+/// Never bridge a hole, an invalid frame or a missing row.
+pub fn Tilemap.boxes(map: Tilemap, layout: Layout) -> Vec<TileBox> {
+    let tiles = map.tiles()
+    let out: Vec<TileBox> = []
+    let last = Map.new<u64, u64>()
+    let i: u64 = 0
+    while i < tiles.len() {
+        let start = tiles[i]
+        i += 1
+        if !layout.valid(start.frame) { continue }
+        let width: u64 = 1
+        while i < tiles.len() && tiles[i].y == start.y && tiles[i].x == start.x + width && layout.valid(tiles[i].frame) {
+            width += 1
+            i += 1
+        }
+        if last.get_view(start.x) is .Some(at) {
+            let k = at
+            if out[k].w == width && out[k].y + out[k].h == start.y { out[k].h += 1; continue }
+        }
+        last.insert(start.x, out.len())
+        out.push(TileBox { x: start.x, y: start.y, w: width, h: 1 })
+    }
+    out
+}

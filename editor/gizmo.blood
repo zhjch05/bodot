@@ -1,0 +1,417 @@
+/// Viewport interaction: picking, camera navigation and transform gizmos.
+namespace bodot
+
+/// Nearest drawn entity under a viewport point.
+fn pick_app(a: App, x: f32, y: f32) -> Option<ecs.Entity> {
+    let v = a.view()
+    if v.height > 0.0 { return render.pick_only(a.w, v, x, y, a.stage, a.sheets,a.only) }
+    pick_filtered(a.w, a.assets, v, x, y, a.stage,a.only)
+}
+
+pub fn pick(w: ecs.World<engine.Table>, assets: Vec<Asset>, v: render.View, x: f32, y: f32, size: math.Vec2) -> Option<ecs.Entity> {
+    if v.height > 0.0 { return render.pick_sprite(w, v, x, y, size) }
+    pick_filtered(w,assets,v,x,y,size,[])
+}
+
+fn pick_filtered(w: ecs.World<engine.Table>, assets: Vec<Asset>, v: render.View, x: f32, y: f32, size: math.Vec2, only: Vec<ecs.Entity>) -> Option<ecs.Entity> {
+    let ray = v.ray(x, y, size.x, size.y)
+    let best: f32 = 1000000.0
+    let hit: Option<ecs.Entity> = .None
+    for t in w.tables {
+        let models = ecs.matches(t, engine.MODEL | engine.TRANSFORM, engine.HIDDEN)
+        if !models && !ecs.matches(t, engine.DRAWN, engine.HIDDEN) { continue }
+        for r in 0..t.head.ids.len() {
+            if !engine.visible(t,r,only) { continue }
+            let x = if t.global.len() > 0 { engine.Transform { position: t.global.all()[r].position, rotation: t.global.all()[r].rotation, scale: t.global.all()[r].scale } } else { t.transform.all()[r] }
+            if models {
+                let Option.Some { value: k } = find_asset(assets, t.model.all()[r].file) else { continue }
+                let (o, d) = inside(ray, x)
+                // A model that failed to load shows as a cube.
+                let far = if assets[k].model is .Some(m) { ray_model(m, o, d) } else { surface(ray, x, 0) }
+                if far is .Some(q) && q < best { best = q; hit = .Some(t.head.ids.all()[r]) }
+                continue
+            }
+            let shape = std.num.min(t.mesh.all()[r].shape, 5).to_u64()
+            // Reject on the bounding sphere before the exact test in local space.
+            let rad = render.RADIUS[shape] * std.f32.max(std.f32.abs(x.scale.x), std.f32.max(std.f32.abs(x.scale.y), std.f32.abs(x.scale.z)))
+            let to = math.Vec3.sub(x.position, ray.origin)
+            let along = math.Vec3.dot(to, ray.dir)
+            if math.Vec3.dot(to, to) - along * along > rad * rad || along + rad < 0.0 { continue }
+            if surface(ray, x, shape) is .Some(d) && d < best { best = d; hit = .Some(t.head.ids.all()[r]) }
+        }
+    }
+    hit
+}
+
+/// The ray in an entity's own space. Its direction is not unit length there, so distances along it
+/// are still world distances.
+priv fn inside(ray: math.Ray, x: engine.Transform) -> (math.Vec3, math.Vec3) {
+    let inv = math.Quat.conjugate(x.rotation)
+    let s = math.Vec3.max(math.Vec3.abs(x.scale), math.Vec3.splat(0.0001))
+    (math.Vec3.div(math.Quat.mul_vec3(inv, math.Vec3.sub(ray.origin, x.position)), s), math.Vec3.div(math.Quat.mul_vec3(inv, ray.dir), s))
+}
+
+/// Distance along `ray` to an entity's surface: exact for spheres and boxes, boxes for the rest.
+priv fn surface(ray: math.Ray, x: engine.Transform, shape: u64) -> Option<f32> {
+    let (o, d) = inside(ray, x)
+    if shape == 1 {
+        let a = math.Vec3.dot(d, d)
+        let b = math.Vec3.dot(o, d)
+        let q = b * b - a * (math.Vec3.dot(o, o) - 0.25)
+        if q < 0.0 { return .None }
+        let t = (-b - std.f32.sqrt(q)) / a
+        return if t > 0.0 { .Some(t) } else { .None }
+    }
+    let half = if shape == 2 { math.Vec3.new(0.5, 0.0005, 0.5) } else if shape == 4 { math.Vec3.new(0.5, 0.13, 0.5) } else { math.Vec3.splat(0.5) }
+    // Slab test.
+    let near: f32 = 0.0
+    let far: f32 = 1000000.0
+    for i in 0..3 {
+        let q = axis_of(o, i)
+        let e = axis_of(d, i)
+        let r = axis_of(half, i)
+        if std.f32.abs(e) < 0.0000001 { if std.f32.abs(q) > r { return .None } else { continue } }
+        let t0 = (-r - q) / e
+        let t1 = (r - q) / e
+        near = std.f32.max(near, std.f32.min(t0, t1))
+        far = std.f32.min(far, std.f32.max(t0, t1))
+    }
+    if near <= far && near > 0.0 { .Some(near) } else { .None }
+}
+
+priv const AXES: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+
+/// Where the gizmo sits and how long an axis is in world units, constant on screen.
+priv fn anchor(a: App) -> Option<(math.Vec3, f32)> {
+    if a.tool == .Select || a.agent.state == .Review { return .None }
+    let .Some(e) = a.main_pick() else { return .None }
+    if a.w.mask(e) & engine.TRANSFORM == 0 { return .None }
+    let .Some(l)=a.w.find(e) else { return .None }
+    if !engine.visible(a.w.tables[l.table.to_u64()],l.row.to_u64(),a.only) { return .None }
+    let .Some(t) = engine.world_transform(a.w, e) else { return .None }
+    let v = a.view()
+    let point=pivot_position(a,t.position)
+    if v.height > 0.0 { return .Some((point, v.height * 0.15)) }
+    let z = math.Vec3.dot(math.Vec3.sub(point, v.eye), v.fwd())
+    .Some((point, std.f32.max(z, 0.2) * 0.15))
+}
+
+priv fn pivot_position(a: App, active: math.Vec3) -> math.Vec3 {
+    if a.pivot!=2 { return active }
+    let sum=math.Vec3.ZERO
+    let n=0.0f32
+    for e in a.sel {
+        if engine.world_transform(a.w,e) is .Some(t) { sum=math.Vec3.add(sum,t.position); n+=1.0 }
+    }
+    if n==0.0 { active } else { math.Vec3.scale(sum,1.0/n) }
+}
+
+priv fn basis(a: App) -> math.Quat {
+    if a.grab is .Axis(_) { return a.orientation }
+    if (a.local_axes || a.tool==.Scale) && a.main_pick() is .Some(e) && engine.world_transform(a.w,e) is .Some(t) { return t.rotation }
+    math.Quat.IDENTITY
+}
+
+priv fn direction(q: math.Quat, axis:u64) -> math.Vec3 { math.Quat.mul_vec3(q,AXES[axis%3]) }
+
+priv fn seg_dist(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let ab = math.Vec2.sub(b, a)
+    let t = std.f32.clamp(math.Vec2.dot(math.Vec2.sub(p, a), ab) / std.f32.max(math.Vec2.dot(ab, ab), 0.001), 0.0, 1.0)
+    math.Vec2.distance(p, math.Vec2.add(a, math.Vec2.scale(ab, t)))
+}
+
+/// Point `i` of 48 on the ring around `axis`.
+priv fn ring(q:math.Quat, at: math.Vec3, axis: u64, r: f32, i: u64) -> math.Vec3 {
+    let a = i.to_f32() / 48.0 * 6.2831853
+    let u = direction(q,axis+1)
+    let w = direction(q,axis+2)
+    math.Vec3.add(at, math.Vec3.add(math.Vec3.scale(u, std.f32.cos(a) * r), math.Vec3.scale(w, std.f32.sin(a) * r)))
+}
+
+/// Gizmo handle under the pointer: an axis, or 3 for the centre handle.
+pub fn handle_at(a: App, p: math.Vec2) -> Option<u64> {
+    let orientation=basis(a)
+    let .Some((at, len)) = anchor(a) else { return .None }
+    let v = a.view()
+    let .Some(o) = v.project(at, a.stage.x, a.stage.y) else { return .None }
+    let best: f32 = 9.0
+    let hit: Option<u64> = .None
+    for i in 0..3 {
+        if v.height > 0.0 && (a.tool == .Rotate) != (i == 2) { continue }
+        if a.tool == .Rotate {
+            for k in 0..48 {
+                if v.project(ring(orientation,at, i, len, k), a.stage.x, a.stage.y) is .Some(s) && v.project(ring(orientation,at, i, len, k + 1), a.stage.x, a.stage.y) is .Some(e) {
+                    let d = seg_dist(p, s, e)
+                    if d < best { best = d; hit = .Some(i) }
+                }
+            }
+        } else if v.project(math.Vec3.add(at, math.Vec3.scale(direction(orientation,i), len)), a.stage.x, a.stage.y) is .Some(tip) {
+            // The first pixels belong to the centre handle.
+            let d = seg_dist(p, math.Vec2.lerp(o, tip, 0.16), tip)
+            if d < best { best = d; hit = .Some(i) }
+        }
+    }
+    if hit is .None && a.tool != .Rotate && math.Vec2.distance(p, o) < 10.0 { return .Some(3) }
+    hit
+}
+
+pub fn touch(mut a: App, t: Touch) {
+    match t {
+        .Down { x, y, pan, orbit, .. } => {
+            let p = math.Vec2.new(x, y)
+            a.from = p
+            a.last = p
+            a.moved = 0.0
+            let hit = if pan || orbit { Option<u64>.None } else { handle_at(a, p) }
+            if hit is .Some(axis) {
+                a.settle_agent()
+                a.h.begin("${if a.tool == .Move { "Move" } else if a.tool == .Rotate { "Rotate" } else { "Scale" }} ${a.sel.len()}", .User)
+                a.orientation=basis(a)
+                if anchor(a) is .Some((center,_len)) { a.origin=center }
+                a.grab = .Axis(axis)
+                a.precision=""
+                a.base.clear()
+                for e in a.sel { a.base.push(local(a.w, e)) }
+            } else { a.grab = if pan { .Pan } else { .Orbit } }
+        }
+        .Move { x, y, snap } => {
+            // Moving a paused game's camera means leaving it for the free one.
+            if a.grab == .Pan || a.grab == .Orbit && a.moved > 3.0 { a.leave_lens() }
+            let p = math.Vec2.new(x, y)
+            let d = math.Vec2.sub(p, a.last)
+            a.last = p
+            a.moved += math.Vec2.length(d)
+            match a.grab {
+                .Nothing => a.hover = handle_at(a, p),
+                .Orbit => if a.moved > 3.0 {
+                    if engine.scene_rules(a.w).flat { slide(mut a, -d.x, d.y); return }
+                    a.goal.yaw -= d.x * 0.006
+                    a.goal.pitch = std.f32.clamp(a.goal.pitch - d.y * 0.006, -1.55, 1.2)
+                },
+                .Pan => slide(mut a, -d.x, d.y),
+                .Axis(axis) => if a.precision.len==0 { drag_axis(mut a, axis, p, snap != a.snap) },
+            }
+        }
+        .Up { x, y, add } => {
+            if a.grab is .Axis(_) { a.commit(); a.precision="" }
+            else if a.moved <= 3.0 && a.grab == .Orbit {
+                let hit = pick_app(a, x, y)
+                if hit is .Some(e) { if add { toggle_pick(mut a, e) } else { a.sel = [e] } }
+                else if !add { a.sel.clear() }
+            }
+            a.grab = .Nothing
+        }
+        .Wheel { dx, dy, pan } => {
+            a.leave_lens()
+            if pan { slide(mut a, dx, -dy) }
+            else { a.goal.dist = std.f32.clamp(a.goal.dist * std.f32.exp(dy * 0.006), 0.6, 400.0) }
+        }
+    }
+}
+
+priv fn local(w: ecs.World<engine.Table>, e: ecs.Entity) -> engine.Transform {
+    if w.find(e) is .Some(l) && l.row.to_u64() < w.tables[l.table.to_u64()].transform.len() { w.tables[l.table.to_u64()].transform.all()[l.row.to_u64()] } else { engine.Transform {} }
+}
+
+/// Moves the camera focus across the view plane by pixels.
+priv fn slide(mut a: App, dx: f32, dy: f32) {
+    if engine.scene_rules(a.w).flat {
+        let units = a.goal.dist / a.stage.y
+        a.goal.focus = math.Vec3.add(a.goal.focus, math.Vec3.new(dx * units, dy * units, 0.0))
+        return
+    }
+    let v = a.goal.view()
+    let k = a.goal.dist * 0.93 / a.stage.y
+    a.goal.focus = math.Vec3.add(a.goal.focus, math.Vec3.add(math.Vec3.scale(v.right(), dx * k), math.Vec3.scale(v.up(), dy * k)))
+}
+
+priv fn snap_to(x: f32, on: bool, step: f32) -> f32 { if on { std.f32.floor(x / step + 0.5) * step } else { x } }
+
+priv fn drag_axis(mut a: App, axis: u64, p: math.Vec2, snap: bool) {
+    if a.base.len() == 0 { return }
+    let v = a.view()
+    let at=a.origin
+    let .Some(o) = v.project(at, a.stage.x, a.stage.y) else { return }
+    let d = math.Vec2.sub(p, a.from)
+    let shift = math.Vec3.ZERO
+    let turn = math.Quat.IDENTITY
+    let grow = math.Vec3.ONE
+    if a.tool == .Rotate {
+        let was = math.Vec2.sub(a.from, o)
+        let now = math.Vec2.sub(p, o)
+        let ang = std.f32.atan2(was.x * now.y - was.y * now.x, math.Vec2.dot(was, now))
+        let facing = math.Vec3.dot(direction(a.orientation,axis), v.fwd())
+        turn = math.Quat.from_axis_angle(direction(a.orientation,axis), snap_to(if facing > 0.0 { ang } else { -ang }, snap, a.steps.y * 0.017453292))
+    } else if axis == 3 {
+        if a.tool == .Scale { grow = math.Vec3.splat(std.f32.max(1.0 + (d.x - d.y) * 0.008, 0.02)) }
+        else {
+            let k = if v.height > 0.0 { v.height / a.stage.y } else { math.Vec3.dot(math.Vec3.sub(at, v.eye), v.fwd()) * 0.9326 / a.stage.y }
+            shift = math.Vec3.add(math.Vec3.scale(v.right(), d.x * k), math.Vec3.scale(v.up(), -d.y * k))
+        }
+    } else {
+        // Pixels per metre along the axis turn pointer travel into world travel.
+        let .Some(tip) = v.project(math.Vec3.add(at, direction(a.orientation,axis)), a.stage.x, a.stage.y) else { return }
+        let dir = math.Vec2.sub(tip, o)
+        let per = math.Vec2.dot(dir, dir)
+        if per < 4.0 { return }
+        let amount = math.Vec2.dot(d, dir) / per
+        if a.tool == .Move { shift = math.Vec3.scale(direction(a.orientation,axis), snap_to(amount, snap, a.steps.x)) }
+        else {
+            let k = std.f32.max(1.0 + snap_to(amount, snap, a.steps.z), 0.02)
+            grow = math.Vec3.new(if axis == 0 { k } else { 1.0 }, if axis == 1 { k } else { 1.0 }, if axis == 2 { k } else { 1.0 })
+        }
+    }
+    apply_delta(mut a,shift,turn,grow)
+}
+
+fn precise(mut a: App, axis:u64, key:str) {
+    if axis==3 && a.tool!=.Scale { return }
+    if key=="enter" {
+        a.commit()
+        a.grab=.Nothing
+        a.precision=""
+        return
+    }
+    if key=="back" {
+        if a.precision.len>0 { a.precision=a.precision[0..a.precision.len-1].clone() }
+    } else if a.precision.len<15 && !(key=="." && a.precision.contains(".")) && !(key=="-" && a.precision.len>0) {
+        a.precision=a.precision.concat(key)
+    }
+    let x = if ecs.parse(.Float,a.precision) is .Some(.Float { v }) { v } else if a.tool==.Scale { 1.0 } else { 0.0 }
+    if !std.f32.is_finite(x) { return }
+    let dir=AXES[axis%3]
+    let factor=if axis==3 { math.Vec3.splat(x) } else { math.Vec3.add(math.Vec3.ONE, math.Vec3.scale(dir,x-1.0)) }
+    let world=direction(a.orientation,axis)
+    apply_delta(mut a,math.Vec3.scale(world,x),math.Quat.from_axis_angle(world,x*0.017453292),factor)
+}
+
+priv fn apply_delta(mut a:App,shift:math.Vec3,turn:math.Quat,grow:math.Vec3) {
+    let ids = a.sel.clone()
+    for i in 0..ids.len() {
+        if i >= a.base.len() { break }
+        let b = a.base[i]
+        // A selected ancestor already moves its subtree.
+        let carried=false
+        for root in ids { if engine.ancestor(a.w,ids[i],root) { carried=true; break } }
+        if carried { continue }
+        let delta=shift
+        let spin=turn
+        let parent=engine.parent_of(a.w,ids[i])
+        let t=engine.world_transform(a.w,parent) ?? engine.Transform {}
+        if a.tool!=.Move && a.pivot!=0 {
+            let offset=math.Vec3.sub(engine.compose(t,b).position,a.origin)
+            let next=if a.tool==.Rotate { math.Quat.mul_vec3(turn,offset) } else {
+                let in_axes=math.Quat.mul_vec3(math.Quat.conjugate(a.orientation),offset)
+                math.Quat.mul_vec3(a.orientation,math.Vec3.mul(grow,in_axes))
+            }
+            delta=math.Vec3.sub(next,offset)
+        }
+        if parent!=ecs.NONE {
+            let inv=math.Quat.conjugate(t.rotation)
+            delta=math.Vec3.div(math.Quat.mul_vec3(inv,delta),t.scale)
+            if !math.Vec3.is_finite(delta) { continue }
+            spin=math.Quat.mul(math.Quat.mul(inv,turn),t.rotation)
+        }
+        if a.tool!=.Move && a.pivot!=0 {
+            let _=ecs.History.set(mut a.h,mut a.w,ids[i],1,0,.Vec3 { v:math.Vec3.add(b.position,delta) })
+        }
+        let (field, value): (u64, ecs.Value) = if a.tool == .Move { (0, .Vec3 { v: math.Vec3.add(b.position, delta) }) }
+            else if a.tool == .Rotate { (1, ecs.Prop.read(math.Quat.normalize_or_identity(math.Quat.mul(spin, b.rotation)))) }
+            else { (2, .Vec3 { v: math.Vec3.mul(b.scale, grow) }) }
+        let _ = ecs.History.set(mut a.h, mut a.w, ids[i], 1, field, value)
+    }
+}
+
+priv fn stroke(p: math.Vec2, q: math.Vec2, c: math.Vec3, alpha: f32, wa: f32, wb: f32, k: f32) -> render.Stroke {
+    render.Stroke {
+        seg: std.simd.f32x4.from_array([p.x * k, p.y * k, q.x * k, q.y * k]),
+        color: std.simd.f32x4.from_array([c.x, c.y, c.z, alpha]),
+        width: std.simd.f32x4.from_array([wa * k, wb * k, 0.0, 0.0]),
+    }
+}
+
+/// Gizmo and light markers as strokes; `k` converts points to pixels.
+pub fn strokes(a: App, k: f32) -> Vec<render.Stroke> {
+    let out: Vec<render.Stroke> = []
+    if a.mode == .Play { return out }
+    let v = a.view()
+    let w = a.stage.x
+    let h = a.stage.y
+    if a.grid && v.height > 0.0 && !a.lens && h > 0.0 {
+        let step = h / v.height
+        while step < 24.0 { step *= 5.0 }
+        let ink = math.Vec3.splat(0.68)
+        let x = w * 0.5 - v.eye.x * h / v.height
+        let y = h * 0.5 + v.eye.y * h / v.height
+        x -= std.f32.floor(x / step) * step
+        y -= std.f32.floor(y / step) * step
+        while x < w { out.push(stroke(math.Vec2.new(x, 0.0), math.Vec2.new(x, h), ink, 0.12, 0.5, 0.5, k)); x += step }
+        while y < h { out.push(stroke(math.Vec2.new(0.0, y), math.Vec2.new(w, y), ink, 0.12, 0.5, 0.5, k)); y += step }
+    }
+    for t in a.w.tables {
+        if !ecs.matches(t, engine.LIGHT | engine.TRANSFORM, engine.MESH | engine.MODEL | engine.HIDDEN) { continue }
+        for r in 0..t.light.len() {
+            if out.len() > 200 { break }
+            if !engine.visible(t,r,a.only) { continue }
+            let .Some(x)=engine.world_transform(a.w,t.head.ids.all()[r]) else { continue }
+            let .Some(p) = v.project(x.position, w, h) else { continue }
+            let c = t.light.all()[r].color
+            for i in 0..8 {
+                let s = i.to_f32() * 0.7853982
+                let d = math.Vec2.new(std.f32.cos(s), std.f32.sin(s))
+                out.push(stroke(math.Vec2.add(p, math.Vec2.scale(d, 7.0)), math.Vec2.add(p, math.Vec2.scale(d, 10.0)), c, 0.8, 0.8, 0.8, k))
+            }
+            out.push(stroke(p, p, c, 0.95, 3.5, 3.5, k))
+        }
+    }
+    for (p, q) in a.wires { if out.len() < 1400 && v.project(p, w, h) is .Some(s) && v.project(q, w, h) is .Some(e) { out.push(stroke(s, e, math.Vec3.new(0.25, 1.0, 0.55), 0.55, 0.7, 0.7, k)) } }
+    // Each joint is a line from where it holds to what it holds on to.
+    for e in a.sel {
+        let .Some(l) = a.w.find(e) else { continue }
+        let t = a.w.tables[l.table.to_u64()]
+        if !engine.visible(t,l.row.to_u64(),a.only) || l.row.to_u64() >= t.joint.len() { continue }
+        let j = t.joint.all()[l.row.to_u64()]
+        let .Some(x) = engine.world_transform(a.w, e) else { continue }
+        let hold = math.Vec3.add(x.position, math.Quat.mul_vec3(x.rotation, math.Vec3.mul(j.anchor, x.scale)))
+        let along: Option<math.Vec3> = match j.kind { .Hinge(h) => .Some(h.axis), .Slider(d) => .Some(d.axis), _ => .None }
+        let amber = math.Vec3.new(1.0, 0.62, 0.12)
+        let .Some(s) = v.project(hold, w, h) else { continue }
+        out.push(stroke(s, s, amber, 1.0, 4.0, 4.0, k))
+        for far in [x.position, if engine.world_transform(a.w, j.to) is .Some(u) { u.position } else { hold }] { if v.project(far, w, h) is .Some(q) { out.push(stroke(s, q, amber, 0.8, 1.0, 1.0, k)) } }
+        if along is .Some(axis) {
+            let line = math.Vec3.scale(math.Vec3.normalize_or_zero(math.Quat.mul_vec3(x.rotation, axis)), 0.6)
+            if v.project(math.Vec3.sub(hold, line), w, h) is .Some(p) && v.project(math.Vec3.add(hold, line), w, h) is .Some(q) { out.push(stroke(p, q, math.Vec3.new(1.0, 0.85, 0.4), 1.0, 1.6, 1.6, k)) }
+        }
+    }
+    let orientation=basis(a)
+    let .Some((at, len)) = anchor(a) else { return out }
+    let .Some(o) = v.project(at, w, h) else { return out }
+    let tint: [math.Vec3; 3] = [math.Vec3.new(1.0, 0.09, 0.13), math.Vec3.new(0.18, 0.75, 0.12), math.Vec3.new(0.05, 0.28, 1.0)]
+    for i in 0..3 {
+        if v.height > 0.0 && (a.tool == .Rotate) != (i == 2) { continue }
+        let hot = a.grab == .Axis(i) || a.grab == .Nothing && a.hover == .Some(i)
+        let c = if hot { math.Vec3.new(1.0, 0.75, 0.1) } else { tint[i] }
+        if a.tool == .Rotate {
+            for j in 0..48 {
+                let p = ring(orientation,at, i, len, j)
+                let q = ring(orientation,at, i, len, j + 1)
+                if v.project(p, w, h) is .Some(s) && v.project(q, w, h) is .Some(e) {
+                    // The far half of each ring fades, which makes its tilt readable.
+                    let front = math.Vec3.dot(math.Vec3.sub(p, at), v.fwd()) < 0.02 * len
+                    out.push(stroke(s, e, c, if front { 1.0 } else { 0.18 }, 1.4, 1.4, k))
+                }
+            }
+            continue
+        }
+        let .Some(tip) = v.project(math.Vec3.add(at, math.Vec3.scale(direction(orientation,i), len)), w, h) else { continue }
+        let start = math.Vec2.lerp(o, tip, 0.14)
+        let neck = math.Vec2.lerp(o, tip, 0.8)
+        out.push(stroke(start, if a.tool == .Move { neck } else { tip }, c, 1.0, 1.5, 1.5, k))
+        if a.tool == .Move { out.push(stroke(neck, tip, c, 1.0, 5.5, 0.4, k)) } else { out.push(stroke(tip, tip, c, 1.0, 5.0, 5.0, k)) }
+    }
+    if a.tool != .Rotate {
+        let hot = a.grab == .Axis(3) || a.hover == .Some(3)
+        out.push(stroke(o, o, if hot { math.Vec3.new(1.0, 0.75, 0.1) } else { math.Vec3.splat(0.9) }, 0.95, 4.0, 4.0, k))
+    }
+    out
+}

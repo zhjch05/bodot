@@ -1,0 +1,791 @@
+/// Physics as systems over components. `Body`, `Collider`, `Joint` and `Lock` are all the state
+/// there is to see: change them from a script, the inspector or an agent and the next step obeys,
+/// because this compares each one with what it last wrote.
+///
+/// The solver itself lives in `rigid` and knows nothing of entities.
+namespace engine
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// What physics remembers about an entity it simulates.
+@derive(Copy)
+priv struct Rec {
+    priv gen: u32 = 0,
+    priv body: rigid.BodyId = rigid.WORLD,
+    priv epoch: u64 = 0,
+    /// Digest of its shape, to rebuild only when that changes.
+    priv key: u64 = 0,
+    /// Moves although nothing can push it.
+    priv driven: bool = false,
+    /// Has a parent, so its place has to be converted.
+    priv hung: bool = false,
+    priv slept: bool = false,
+    priv carried: bool = false,
+    priv lock: u32 = 0,
+    priv was: Body = Body {},
+    priv at: Transform = Transform {},
+    /// The same as its parent sees it. Converting back and forth rounds, so a body that has a
+    /// parent is compared by this one.
+    priv mine: Transform = Transform {},
+    /// Kept for 2D, where physics has no Z.
+    priv z: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct Tie { priv slot: u32, priv gen: u32, priv link: rigid.LinkId, priv a: rigid.BodyId, priv b: rigid.BodyId, priv epoch: u64, priv was: Joint }
+
+/// What a table looked like when physics last left it.
+@derive(Copy)
+priv struct Quiet { priv transform: u64 = 0, priv body: u64 = 0, priv global: u64 = 0,
+    /// Something in it is being carried, which has to end in the next step.
+    priv busy: bool = true,
+}
+
+/// The triangles of a model, for colliders.
+priv struct Shell { priv path: str, priv points: Vec<math.Vec3>, priv index: Vec<u32>, priv version: u64 }
+
+/// A collider on its way into the space.
+@derive(Copy)
+priv struct Piece { priv root: u32, priv part: rigid.Part }
+
+/// Two entities that began or stopped touching. End events may refer to deleted entities. `b` is `ecs.NONE` for the ground.
+@derive(Copy)
+pub struct Touch { pub a: ecs.Entity, pub b: ecs.Entity, pub began: bool, pub sensor: bool }
+
+/// What a ray or a moving ball met. `entity` is `ecs.NONE` for the ground.
+@derive(Copy)
+pub struct Hit { pub fraction: f32 = 0.0, pub entity: ecs.Entity, pub distance: f32, pub point: math.Vec3, pub normal: math.Vec3 }
+
+pub struct Physics {
+    /// Everything that began or ended in the last step.
+    pub touches: Vec<Touch> = [],
+    priv space: rigid.Space = rigid.Space.new(),
+    priv rules: Rules = Rules {},
+    /// By entity slot.
+    priv recs: Vec<Rec> = [],
+    priv ties: Vec<Tie> = [],
+    priv shells: Vec<Shell> = [],
+    priv solids: Map<str, u32> = Map.new(),
+    /// Stamps from the end of the last step. Whatever still has them was not touched since.
+    priv shape: Vec<u64> = [],
+    priv pins: Vec<u64> = [],
+    priv quiet: Vec<Quiet> = [],
+    /// Tables between a body and the colliders on its descendants.
+    priv frames: Vec<u32> = [],
+    /// What joints would hold if it were alive. Undo can bring it back.
+    priv lost: Vec<ecs.Entity> = [],
+    priv epoch: u64 = 0,
+    priv hung: u64 = 0,
+    priv time: f32 = 0.0,
+    /// The newest key in `solids`.
+    priv last: str = "",
+}
+
+pub fn Physics.new() -> Physics { Physics {} }
+
+/// Forgets all motion, for starting a scene over. Learned models stay.
+pub fn Physics.reset(mut p: Physics) {
+    let shells = std.mem.replace(mut p.shells, [])
+    p = Physics {}
+    p.shells = shells
+}
+
+/// Sizes and timings of the last step.
+pub fn Physics.counts(p: Physics) -> rigid.Counts { p.space.counts }
+
+/// Gives colliders the geometry of a model file. `index` lists triangles.
+pub fn Physics.learn(mut p: Physics, path: str, move points: Vec<math.Vec3>, move index: Vec<u32>) {
+    p.shape.clear()
+    for i in 0..p.shells.len() { if p.shells[i].path == path { p.shells[i].points = points; p.shells[i].index = index; p.shells[i].version += 1; return } }
+    p.shells.push(Shell { path: path.clone(), points, index, version: 1 })
+}
+
+pub fn Physics.knows(p: Physics, path: str) -> bool { for s in p.shells { if s.path == path { return true } }; false }
+
+// ---- shapes
+
+priv fn half(v: math.Vec3) -> math.Vec3 { math.Vec3.scale(v, 0.5) }
+
+/// Corners of the built-in meshes that have no exact shape of their own once stretched.
+priv fn outline(shape: u32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    if shape == 1 {
+        for i: u64 in 0..180 {
+            let y = 1.0 - (i.to_f32() + 0.5) / 90.0
+            let r = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0)) * 0.5
+            let a = i.to_f32() * 2.3999632
+            out.push(math.Vec3.new(std.f32.cos(a) * r, y * 0.5, std.f32.sin(a) * r))
+        }
+        return out
+    }
+    for i: u64 in 0..20 {
+        let a = i.to_f32() / 20.0 * 6.2831853
+        let (c, s) = (std.f32.cos(a), std.f32.sin(a))
+        if shape == 4 {
+            out.push(math.Vec3.new(c * 0.5, 0.0, s * 0.5))
+            for y in [-0.13f32, 0.13] { out.push(math.Vec3.new(c * 0.37, y, s * 0.37)) }
+        } else {
+            out.push(math.Vec3.new(c * 0.5, -0.5, s * 0.5))
+            if shape == 3 { out.push(math.Vec3.new(c * 0.5, 0.5, s * 0.5)) }
+        }
+    }
+    if shape == 5 { out.push(math.Vec3.new(0.0, 0.5, 0.0)) }
+    out
+}
+
+/// The torus as triangles, so that things can fall through its hole.
+priv fn ring() -> (Vec<math.Vec3>, Vec<u32>) {
+    let v: Vec<math.Vec3> = []
+    let ix: Vec<u32> = []
+    for i: u32 in 0..24 { for j: u32 in 0..10 {
+        let a = i.to_f32() / 24.0 * 6.2831853
+        let b = j.to_f32() / 10.0 * 6.2831853
+        let r = 0.37 + 0.13 * std.f32.cos(b)
+        v.push(math.Vec3.new(std.f32.cos(a) * r, 0.13 * std.f32.sin(b), std.f32.sin(a) * r))
+        let (p, q) = ((i + 1) % 24, (j + 1) % 10)
+        for k in [i * 10 + j, i * 10 + q, p * 10 + j, p * 10 + j, i * 10 + q, p * 10 + q] { ix.push(k) }
+    } }
+    (v, ix)
+}
+
+/// A hull or mesh at the given scale, made once.
+priv fn solid(mut p: Physics, name: str, shape: u32, scale: math.Vec3, exact: bool) -> u32 {
+    let version: u64 = 0
+    let at = p.shells.len()
+    for i in 0..p.shells.len() { if p.shells[i].path == name { at = i; version = p.shells[i].version } }
+    let key = "$name|$version|$shape|${scale.x.to_bits()}|${scale.y.to_bits()}|${scale.z.to_bits()}|$exact"
+    if p.solids.get_view(key) is .Some(i) { return i }
+    let pts: Vec<math.Vec3> = []
+    let ix: Vec<u32> = []
+    if at < p.shells.len() { pts = p.shells[at].points.clone(); ix = p.shells[at].index.clone() }
+    else if shape == 4 && exact { let (v, i) = ring(); pts = v; ix = i } else { pts = outline(shape) }
+    for i in 0..pts.len() { pts[i] = math.Vec3.mul(pts[i], scale) }
+    let i = p.space.solids.len().to_u32()
+    p.space.solids.push(if exact { rigid.Solid.mesh(pts.view_of(), ix.view_of()) } else { rigid.Solid.hull(pts.view_of()) })
+    p.last = key.clone()
+    p.solids.insert(key, i)
+    i
+}
+
+/// Half sizes of something round that stands along Y.
+priv fn upright(x: Round, wide: f32, tall: f32) -> math.Vec3 { let k = std.f32.max(number(x.radius) * wide, 0.0005); math.Vec3.new(k, std.f32.max(number(x.height) * tall * 0.5, 0.0005), k) }
+
+/// The form that suits what an entity looks like.
+priv fn fitting(model: bool, known: bool, mesh: u32, s: math.Vec3, free: bool, bare: bool) -> Form {
+    let round = std.f32.abs(s.x - s.z) < 0.01 * s.x
+    if model { return if !known { .Box(Box {}) } else if free { .Hull } else { .Exact } }
+    match mesh {
+        1 => if round && std.f32.abs(s.x - s.y) < 0.01 * s.x { .Ball(Ball {}) } else { .Hull },
+        3 => if round { .Cylinder(Round {}) } else { .Hull },
+        4 => if free { .Hull } else { .Exact },
+        5 => if round { .Cone(Round {}) } else { .Hull },
+        6 => if bare { .Ball(Ball {}) } else { .Box(Box {}) },
+        _ => .Box(Box {}),
+    }
+}
+
+/// Works out what an entity collides as. `pose.scale` is its full size in the world.
+priv fn shape_of(mut p: Physics, t: Table, r: u64, pose: Transform, free: bool, flat: bool) -> rigid.Part {
+    let c = if r < t.collider.len() { t.collider.all()[r] } else { Collider {} }
+    let bare = r >= t.collider.len()
+    let model = if r < t.model.len() { t.model.all()[r].file.clone() } else { "" }
+    let mesh = if flat && r < t.sprite.len() { if t.sprite.all()[r].disk { 1u32 } else { 0u32 } } else if r < t.mesh.len() { std.num.min(t.mesh.all()[r].shape, 5) } else { 6u32 }
+    let least = math.Vec3.splat(0.001)
+    let s = math.Vec3.max(math.Vec3.abs(pose.scale), least)
+    if flat { s.z = s.x }
+    if !math.Vec3.is_finite(s) { s = math.Vec3.ONE }
+    let known = model.len > 0 && p.knows(model)
+    let at = c.offset
+    let rotation = if flat { clean(true, pose).rotation } else { unit(pose.rotation) }
+    if flat { at.z = 0.0 }
+    let form = if c.form is .Auto { fitting(model.len > 0, known, mesh, s, free, bare) } else { c.form }
+    // Only scenery can be hollow, and only models and the torus have anything to add.
+    if form is .Exact && (free || !known && mesh != 4) { form = .Hull }
+    if form is .Hull && !known && (mesh == 0 || mesh == 2 || mesh == 6) { form = .Box(Box {}) }
+    let wide = std.f32.max(s.x, s.z)
+    let shape: rigid.Shape = match form {
+        .Ball(x) => rigid.Shape { kind: .Ball, half: math.Vec3.splat(std.f32.max(number(x.radius) * (if mesh == 6 && bare { s.x } else { std.f32.max(wide, s.y) }), 0.0005)) },
+        .Capsule(x) => { let k = std.f32.max(number(x.radius) * wide, 0.0005); rigid.Shape { kind: .Capsule, half: math.Vec3.new(k, std.f32.max(number(x.height) * s.y * 0.5 - k, 0.001), k) } }
+        .Cylinder(x) => rigid.Shape { kind: .Cylinder, half: upright(x, wide, s.y) },
+        .Cone(x) => rigid.Shape { kind: .Cone, half: upright(x, wide, s.y) },
+        .Hull => rigid.Shape { kind: .Hull, half: half(s), solid: solid(mut p, model, mesh, s, false) },
+        .Exact => rigid.Shape { kind: .Mesh, half: half(s), solid: solid(mut p, model, mesh, s, true) },
+        .Box(x) => {
+            let h = half(math.Vec3.max(math.Vec3.mul(s, math.Vec3.abs(finite(x.size))), least))
+            // A plane is a thin slab whose top is where the plane is drawn.
+            if mesh == 2 && model.len == 0 { at.y -= 0.05 / s.y; h.y = 0.05 }
+            rigid.Shape { kind: .Box, half: h }
+        }
+        .Auto => rigid.Shape { kind: .Box, half: half(s) },
+    }
+    rigid.Part {
+        shape, p: math.Vec3.add(pose.position, math.Quat.mul_vec3(rotation, math.Vec3.mul(at, pose.scale))), q: rotation,
+        roll: 0.01, sensor: c.sensor, layer: c.layer, hits: c.hits, tag: t.head.ids.all()[r].ix, generation: t.head.ids.all()[r].gen,
+    }
+}
+
+priv fn unit(q: math.Quat) -> math.Quat { math.Quat.normalize_or_identity(q) }
+
+@overflow(wrap) priv fn mix(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 1099511628211 }
+priv fn digest(h0: u64, x: rigid.Part) -> u64 {
+    let h = mix(mix(mix(h0, x.tag), x.generation), match x.shape.kind { .Ball => 0, .Capsule => 1, .Box => 2, .Cylinder => 3, .Cone => 4, .Hull => 5, .Mesh => 6 })
+    for f in [x.shape.half.x, x.shape.half.y, x.shape.half.z, x.p.x, x.p.y, x.p.z, x.q.x, x.q.y, x.q.z, x.q.w] { h = mix(h, f.to_bits()) }
+    mix(mix(mix(mix(h, x.shape.solid), x.layer), x.hits), if x.sensor { 1 } else { 0 })
+}
+
+// ---- components in
+
+priv fn same3(a: math.Vec3, b: math.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+priv fn still(a: Transform, b: Transform) -> bool { same3(a.position, b.position) && a.rotation.x == b.rotation.x && a.rotation.y == b.rotation.y && a.rotation.z == b.rotation.z && a.rotation.w == b.rotation.w }
+priv fn alike(a: Body, b: Body) -> bool { a.bounce == b.bounce && a.mass == b.mass && a.friction == b.friction && a.gravity == b.gravity && a.drag == b.drag && a.turn_drag == b.turn_drag }
+
+priv fn pose(t: Table, r: u64) -> Transform {
+    if r < t.global.len() { let g = t.global.all()[r]; Transform { position: g.position, rotation: g.rotation, scale: g.scale } } else { t.transform.all()[r] }
+}
+
+/// A place as physics wants it: finite, unit length, and in 2D on the plane.
+priv fn clean(flat: bool, x: Transform) -> Transform {
+    let o = x
+    if !math.Vec3.is_finite(o.position) { o.position = math.Vec3.ZERO }
+    o.rotation = unit(o.rotation)
+    if flat { o.position.z = 0.0; o.rotation = unit(math.Quat { x: 0.0, y: 0.0, z: o.rotation.z, w: o.rotation.w }) }
+    o
+}
+
+priv fn locks(t: Table, r: u64) -> u32 {
+    let b: u32 = 0
+    if r >= t.lock.len() { return b }
+    let l = t.lock.all()[r]
+    for (on, bit) in [(l.x, 1u32), (l.y, 2), (l.z, 4), (l.turn_x, 8), (l.turn_y, 16), (l.turn_z, 32)] { if on { b = b | bit } }
+    b
+}
+
+priv fn finite(v: math.Vec3) -> math.Vec3 { if math.Vec3.is_finite(v) { v } else { math.Vec3.ZERO } }
+
+/// The body an entity belongs to, with the entity's place in that body's space.
+priv fn owner(w: ecs.World<Table>, t: Table, r: u64) -> Option<(u32, Transform)> {
+    let x = t.transform.all()[r]
+    let up = if r < t.parent.len() { t.parent.all()[r].entity } else { ecs.NONE }
+    for _i in 0..8 {
+        let .Some(l) = w.find(up) else { return .None }
+        let k = l.table.to_u64()
+        let q = l.row.to_u64()
+        if q >= w.tables[k].transform.len() { return .None }
+        if q < w.tables[k].body.len() { return .Some((up.ix, compose(Transform { scale: w.tables[k].transform.all()[q].scale }, x))) }
+        x = compose(w.tables[k].transform.all()[q], x)
+        if q >= w.tables[k].parent.len() { return .None }
+        up = w.tables[k].parent.all()[q].entity
+    }
+    .None
+}
+
+/// Stamps of all that decides which bodies exist and what they are made of. Motion is not among it.
+priv fn structure(p: Physics, w: ecs.World<Table>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        let m = t.head.mask
+        if m & TRANSFORM == 0 || m & (BODY | COLLIDER | JOINT | PARENT) == 0 { continue }
+        out.push(t.head.ids.stamp())
+        out.push(t.parent.stamp())
+        if m & (BODY | COLLIDER) != 0 { for x in [t.collider.stamp(), t.sprite.stamp(), t.mesh.stamp(), t.model.stamp(), t.lock.stamp()] { out.push(x) } }
+        if m & TILEMAP != 0 && p.rules.flat { out.push(t.tilemap.stamp()); out.push(t.atlas.stamp()) }
+        // Where a collider sits in the body above it is part of that body's shape.
+        if m & (COLLIDER | PARENT | BODY) == COLLIDER | PARENT || p.frames.contains(i.to_u32()) { out.push(t.transform.stamp()) }
+    }
+    out
+}
+
+priv fn joints(w: ecs.World<Table>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in w.tables { if t.head.mask & JOINT != 0 { out.push(t.joint.stamp()) } }
+    out
+}
+
+/// Notes the tables between an entity and the body above it.
+priv fn trail(mut p: Physics, w: ecs.World<Table>, start: ecs.Entity) {
+    let up = start
+    for _i in 0..8 {
+        let .Some(l) = w.find(up) else { return }
+        let k = l.table.to_u64()
+        if w.tables[k].body.len() > 0 || w.tables[k].parent.len() == 0 { return }
+        if !p.frames.contains(l.table) { p.frames.push(l.table) }
+        up = w.tables[k].parent.all()[l.row.to_u64()].entity
+    }
+}
+
+/// An automatic collider on a planar tilemap is one compound, owned by
+/// the map entity. Explicit shape overrides retain the ordinary single part.
+priv fn parts_of(mut p: Physics, t: Table, r: u64, x: Transform, free: bool, flat: bool, mut parts: Vec<rigid.Part>) {
+    let base = shape_of(mut p, t, r, x, free, flat)
+    if flat && r < t.tilemap.len() && r < t.atlas.len() && r < t.collider.len() && t.collider.all()[r].form is .Auto {
+        for rect in t.tilemap.all()[r].boxes(t.atlas.all()[r].layout()) {
+            let dx = rect.x.to_f32() + (rect.w - 1).to_f32() * 0.5
+            let dy = rect.y.to_f32() + (rect.h - 1).to_f32() * 0.5
+            let delta = math.Vec3.new(dx * x.scale.x, -dy * x.scale.y, 0.0)
+            let size = math.Vec3.new(std.f32.abs(x.scale.x) * rect.w.to_f32(), std.f32.abs(x.scale.y) * rect.h.to_f32(), 1.0)
+            let pos = math.Vec3.add(base.p, math.Quat.mul_vec3(base.q, finite(delta)))
+            parts.push(rigid.Part { p: pos, shape: rigid.Shape { kind: .Box, half: half(math.Vec3.max(finite(size), math.Vec3.splat(0.001))) }, ..base })
+        }
+    } else { parts.push(base) }
+}
+
+/// Brings the space in line with the world's structure: what exists, its shape and its joints.
+priv fn resync(mut p: Physics, w: ecs.World<Table>) {
+    p.epoch += 1
+    p.hung = 0
+    p.quiet.clear()
+    p.frames.clear()
+    let flat = p.rules.flat
+    // Colliders on children of bodies come first, grouped by body.
+    let kids: Vec<Piece> = []
+    let list: Vec<rigid.Part> = []
+    for t in w.tables {
+        if !ecs.matches(t, TRANSFORM | COLLIDER | PARENT, BODY) { continue }
+        for r in 0..t.transform.len() {
+            if owner(w, t, r) is .Some((root, x)) {
+                let free = if w.at(root) is .Some(e) && w.find(e) is .Some(l) { w.tables[l.table.to_u64()].body.all()[l.row.to_u64()].mass > 0.0 } else { false }
+                trail(mut p, w, t.parent.all()[r].entity)
+                list.clear()
+                parts_of(mut p, t, r, x, free, flat, mut list)
+                for part in list { kids.push(Piece { root, part }) }
+            }
+        }
+    }
+    kids.sort_by_key({ k => k.root.to_u64() << 32 | k.part.tag.to_u64() })
+    let first_kid = Map.new<u32, u64>()
+    for i in 0..kids.len() { if i == 0 || kids[i - 1].root != kids[i].root { first_kid.insert(kids[i].root, i) } }
+    for t in w.tables {
+        if !ecs.matches(t, TRANSFORM, 0) || t.body.len() == 0 && t.collider.len() == 0 { continue }
+        for r in 0..t.transform.len() {
+            let e = t.head.ids.all()[r]
+            let slot = e.ix.to_u64()
+            let has = r < t.body.len()
+            // Parts of another body need one too, though it stays empty.
+            while p.recs.len() <= slot { p.recs.push(Rec {}) }
+            if !has && r < t.parent.len() && owner(w, t, r) is .Some(_) { continue }
+            let b = if has { t.body.all()[r] } else { Body { mass: 0.0, bounce: 0.0 } }
+            let world = pose(t, r)
+            let kid = first_kid.get_view(e.ix)
+            list.clear()
+            // A frame that only holds colliders together has no shape of its own.
+            if !has || r < t.collider.len() || r < t.sprite.len() || r < t.mesh.len() || r < t.model.len() || kid is .None {
+                parts_of(mut p, t, r, Transform { scale: world.scale }, b.mass > 0.0, flat, mut list)
+            }
+            if kid is .Some(k) { let i = k; while i < kids.len() && kids[i].root == e.ix { list.push(kids[i].part); i += 1 } }
+            let key: u64 = 14695981039346656037
+            for i in 0..list.len() {
+                list[i].friction = b.friction
+                list[i].bounce = b.bounce
+                if p.rules.flat { list[i].p.z = 0.0 }
+                key = digest(key, list[i])
+            }
+            let c = p.recs[slot]
+            if c.body != rigid.WORLD && c.gen != e.gen { drop_body(mut p, slot); c = p.recs[slot] }
+            let lk = locks(t, r)
+            c.hung = t.parent.len() > 0
+            if c.hung { p.hung += 1 }
+            if c.body == rigid.WORLD {
+                let x = clean(p.rules.flat, world)
+                c.driven = r < t.spin.len() || r < t.orbit.len()
+                c.gen = e.gen
+                c.at = world
+                c.mine = t.transform.all()[r]
+                c.z = world.position.z
+                c.body = p.space.spawn(rigid.Body { mode: mode_of(b, c.driven), mass: b.mass, v: finite(b.velocity), w: math.Vec3.scale(finite(b.turn), RAD), gravity: b.gravity, drag: b.drag, turn_drag: b.turn_drag, lock: lk }, x.position, x.rotation)
+                c.was = b
+                c.key = key + 1
+            }
+            let .Some(index) = p.space.body_index(c.body) else { continue }
+            if c.key != key {
+                p.space.strip(index)
+                for x in list { let y = x; y.body = index; let _ = p.space.add_part(y) }
+                p.space.weigh(index)
+                c.key = key
+            }
+            if c.lock != lk { c.lock = lk; p.space.bodies[index.to_u64()].lock = lk; p.space.weigh(index); p.space.wake(index) }
+            c.epoch = p.epoch
+            p.recs[slot] = c
+        }
+    }
+    for i in 0..p.recs.len() { if p.recs[i].body != rigid.WORLD && p.recs[i].epoch != p.epoch { drop_body(mut p, i) } }
+    tie(mut p, w)
+}
+
+priv const RAD: f32 = 0.017453292
+
+priv fn mode_of(b: Body, driven: bool) -> rigid.Mode {
+    if b.mass > 0.0 { .Free } else if driven || !same3(b.velocity, math.Vec3.ZERO) || !same3(b.turn, math.Vec3.ZERO) { .Driven } else { .Fixed }
+}
+
+priv fn drop_body(mut p: Physics, slot: u64) {
+    let b = p.recs[slot].body
+    for i in 0..p.ties.len() { if p.ties[i].link != rigid.NO_LINK && (p.ties[i].a == b || p.ties[i].b == b) { let _ = p.space.disconnect(p.ties[i].link); p.ties[i].link = rigid.NO_LINK } }
+    let _ = p.space.despawn(b)
+    p.recs[slot] = Rec {}
+}
+
+/// The body that carries entity `slot`, itself or an ancestor. 0 for the world.
+priv fn body_of(p: Physics, w: ecs.World<Table>, slot: u32) -> rigid.BodyId {
+    if slot.to_u64() < p.recs.len() && p.recs[slot.to_u64()].body != rigid.WORLD { return p.recs[slot.to_u64()].body }
+    let .Some(e) = w.at(slot) else { return rigid.WORLD }
+    let .Some(l) = w.find(e) else { return rigid.WORLD }
+    if l.row.to_u64() >= w.tables[l.table.to_u64()].transform.len() { return rigid.WORLD }
+    if owner(w, w.tables[l.table.to_u64()], l.row.to_u64()) is .Some((root, _x)) { p.recs[root.to_u64()].body } else { rigid.WORLD }
+}
+
+priv fn number(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+/// A joint's settings as the solver wants them: the same few numbers for every kind.
+@derive(Copy)
+priv struct Terms { priv kind: rigid.LinkKind, priv axis: math.Vec3 = math.Vec3.Y, priv low: f32 = 0.0, priv high: f32 = 0.0, priv speed: f32 = 0.0, priv force: f32 = 0.0, priv spring: f32 = 0.0, priv damping: f32 = 0.5 }
+
+priv fn terms(k: JointKind) -> Terms {
+    match k {
+        .Ball(x) => Terms { kind: .Ball, axis: x.axis, high: x.swing, spring: x.spring, damping: x.damping },
+        .Hinge(x) => Terms { kind: .Hinge, axis: x.axis, low: x.low, high: x.high, speed: x.speed, force: x.torque, spring: x.spring, damping: x.damping },
+        .Slider(x) => Terms { kind: .Slider, axis: x.axis, low: x.low, high: x.high, speed: x.speed, force: x.force, spring: x.spring, damping: x.damping },
+        .Fixed => Terms { kind: .Fixed },
+        .Rope(x) => Terms { kind: .Rope, low: x.shortest, high: x.length, spring: x.spring, damping: x.damping },
+    }
+}
+
+/// Makes, changes and removes joints.
+priv fn tie(mut p: Physics, w: ecs.World<Table>) {
+    p.lost.clear()
+    for t in w.tables {
+        if !ecs.matches(t, TRANSFORM | JOINT, 0) { continue }
+        for r in 0..t.joint.len() {
+            let j = t.joint.all()[r]
+            let e = t.head.ids.all()[r]
+            // On a child it acts for the body above, which is how one body gets several joints.
+            let b = body_of(p, w, e.ix)
+            // A joint to something that is gone lets go; one to nothing holds on to the world.
+            if j.to != ecs.NONE && !w.alive(j.to) { p.lost.push(j.to); continue }
+            let a = if j.to == ecs.NONE { rigid.WORLD } else { body_of(p, w, j.to.ix) }
+            if b == rigid.WORLD || a == b { continue }
+            let .Some(ai) = p.space.body_index(a) else { continue }
+            let .Some(bi) = p.space.body_index(b) else { continue }
+            let now = terms(j.kind)
+            let at = p.ties.len()
+            for i in 0..p.ties.len() { if p.ties[i].slot == e.ix { at = i; break } }
+            if at == p.ties.len() { p.ties.push(Tie { slot: e.ix, gen: e.gen, link: rigid.NO_LINK, a, b, epoch: 0, was: j }) }
+            let k = p.ties[at]
+            let placed = k.was
+            // Settings change in place; anything about where it holds means starting afresh.
+            if k.link != rigid.NO_LINK && (k.gen != e.gen || k.a != a || k.b != b || terms(placed.kind).kind != now.kind || !same3(placed.anchor, j.anchor) || !same3(terms(placed.kind).axis, now.axis)) { let _ = p.space.disconnect(k.link); k.link = rigid.NO_LINK }
+            let turns = now.kind == .Ball || now.kind == .Hinge
+            let unit_ = if turns { RAD } else { 1.0 }
+            if k.link == rigid.NO_LINK {
+                let x = clean(p.rules.flat, pose(t, r))
+                let (pa, qa) = p.space.bodies[ai.to_u64()].place()
+                let (pb, qb) = p.space.bodies[bi.to_u64()].place()
+                let rope = now.kind == .Rope
+                let hold = math.Vec3.add(x.position, math.Quat.mul_vec3(x.rotation, math.Vec3.mul(finite(j.anchor), x.scale)))
+                if p.rules.flat { hold.z = 0.0 }
+                let line = math.Vec3.normalize_or_zero(math.Quat.mul_vec3(x.rotation, finite(now.axis)))
+                if math.Vec3.dot(line, line) < 0.5 { line = math.Vec3.Y }
+                if p.rules.flat && turns { line = math.Vec3.Z }
+                // A rope runs from the other body's middle; from the world, it hangs from the anchor.
+                let end_a = if rope && a != rigid.WORLD { pa } else { hold }
+                let end_b = if rope && a == rigid.WORLD { pb } else { hold }
+                let far = math.Vec3.length(math.Vec3.sub(end_a, end_b))
+                let .Some(id) = p.space.connect(a, b, rigid.Link {
+                    kind: now.kind,
+                    at_a: math.Quat.mul_vec3(math.Quat.conjugate(qa), math.Vec3.sub(end_a, pa)), at_b: math.Quat.mul_vec3(math.Quat.conjugate(qb), math.Vec3.sub(end_b, pb)),
+                    axis_a: math.Quat.mul_vec3(math.Quat.conjugate(qa), line), axis_b: math.Quat.mul_vec3(math.Quat.conjugate(qb), line),
+                    rest: math.Quat.mul(math.Quat.conjugate(qa), qb), length: far,
+                }) else { continue }
+                k.link = id
+            }
+            let .Some(link) = p.space.link_index(k.link) else { continue }
+            let l = link.to_u64()
+            p.space.links[l].low = number(now.low) * unit_
+            p.space.links[l].high = if now.kind == .Rope && now.high <= 0.0 { p.space.links[l].length } else { number(now.high) * unit_ }
+            p.space.links[l].speed = number(now.speed) * unit_
+            p.space.links[l].force = now.force
+            p.space.links[l].spring = now.spring
+            p.space.links[l].damping = now.damping
+            p.space.links[l].strength = j.strength
+            p.space.wake(bi)
+            if ai != 0 { p.space.wake(ai) }
+            p.ties[at] = Tie { slot: e.ix, gen: e.gen, link: k.link, a, b, epoch: p.epoch, was: j }
+        }
+    }
+    let i: u64 = 0
+    while i < p.ties.len() {
+        if p.ties[i].epoch == p.epoch { i += 1; continue }
+        if p.ties[i].link != rigid.NO_LINK { let _ = p.space.disconnect(p.ties[i].link) }
+        p.ties[i] = p.ties[p.ties.len() - 1]
+        p.ties.truncate(p.ties.len() - 1)
+    }
+}
+
+priv fn same_joint(a: Joint, b: Joint) -> bool {
+    let (x, y) = (terms(a.kind), terms(b.kind))
+    a.to == b.to && same3(a.anchor, b.anchor) && a.strength == b.strength && x.kind == y.kind && same3(x.axis, y.axis) && x.low == y.low && x.high == y.high && x.speed == y.speed && x.force == y.force && x.spring == y.spring && x.damping == y.damping
+}
+
+/// Notices what anything else did to the components since the last step. `true` when a body has to
+/// be put together again.
+priv fn listen(mut p: Physics, w: ecs.World<Table>, dt: f32) -> bool {
+    let flat = p.rules.flat
+    let anew = false
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        if p.quiet.len() <= i { p.quiet.push(Quiet {}) }
+        if !ecs.matches(t, TRANSFORM, 0) || t.body.len() == 0 && t.collider.len() == 0 { continue }
+        let q = p.quiet[i]
+        if !q.busy && q.transform == t.transform.stamp() && q.body == t.body.stamp() && q.global == t.global.stamp() { continue }
+        p.quiet[i].busy = false
+        for r in 0..t.transform.len() {
+            let slot = t.head.ids.all()[r].ix.to_u64()
+            let c = p.recs[slot]
+            if c.body == rigid.WORLD { continue }
+            let .Some(index) = p.space.body_index(c.body) else { continue }
+            let k = index.to_u64()
+            let b = if r < t.body.len() { t.body.all()[r] } else { c.was }
+            let x = pose(t, r)
+            if !same3(x.scale, c.at.scale) || b.mass > 0.0 != c.was.mass > 0.0 { anew = true; c.at.scale = x.scale; p.recs[slot].at.scale = x.scale }
+            let moved = if c.hung && b.mass > 0.0 { !still(t.transform.all()[r], c.mine) } else { !still(x, c.at) }
+            if !moved && (r >= t.body.len() || alike(b, c.was) && same3(b.velocity, c.was.velocity) && same3(b.turn, c.was.turn)) {
+                if c.carried { p.space.bodies[k].v = finite(b.velocity); p.space.bodies[k].w = math.Vec3.scale(finite(b.turn), RAD); p.recs[slot].carried = false }
+                continue
+            }
+            if !alike(b, c.was) {
+                p.space.bodies[k].gravity = b.gravity
+                p.space.bodies[k].drag = b.drag
+                p.space.bodies[k].turn_drag = b.turn_drag
+                p.space.bodies[k].mass = b.mass
+                for i in p.space.bodies[k].parts_of() { p.space.parts[i.to_u64()].friction = b.friction; p.space.parts[i.to_u64()].bounce = b.bounce }
+                p.space.weigh(index)
+                p.space.wake(index)
+            }
+            if moved && b.mass <= 0.0 { c.driven = true }
+            if p.space.bodies[k].mode != mode_of(b, c.driven) { p.space.set_mode(index, mode_of(b, c.driven)); p.space.weigh(index) }
+            let v = finite(b.velocity)
+            let turn = math.Vec3.scale(finite(b.turn), RAD)
+            c.carried = false
+            if moved {
+                let y = clean(flat, x)
+                let o = clean(flat, c.at)
+                let d = math.Vec3.sub(y.position, o.position)
+                if b.mass > 0.0 || math.Vec3.length(d) > 2.0 { p.space.put_at(index, y.position, y.rotation) } else {
+                    // Carry whatever stands on it: get there by moving, not by jumping.
+                    v = math.Vec3.scale(d, 1.0 / dt)
+                    turn = math.Vec3.scale(rigid.turn_between(o.rotation, y.rotation), 1.0 / dt)
+                    c.carried = true
+                    p.quiet[i].busy = true
+                }
+                c.z = x.position.z
+            }
+            if b.mass > 0.0 && !same3(b.velocity, c.was.velocity) || !same3(b.turn, c.was.turn) { p.space.wake(index) }
+            p.space.bodies[k].v = v
+            p.space.bodies[k].w = turn
+            c.was = b
+            c.at = x
+            c.mine = t.transform.all()[r]
+            p.recs[slot] = c
+        }
+    }
+    anew
+}
+
+// ---- components out
+
+priv fn publish(mut p: Physics, mut w: ecs.World<Table>) {
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], TRANSFORM, 0) || w.tables[i].body.len() == 0 && w.tables[i].collider.len() == 0 { continue }
+        if p.quiet[i].busy {
+            for e in w.tables[i].head.ids.all() {
+                let c = p.recs[e.ix.to_u64()]
+                if c.body != rigid.WORLD && c.carried && p.space.body_index(c.body) is .Some(index) && p.space.bodies[index.to_u64()].mode != .Fixed { let y = clean(p.rules.flat, c.at); p.space.trim(index, y.position, y.rotation) }
+            }
+        }
+        // Writing stamps the table, so a table at rest is left alone.
+        if w.tables[i].body.len() == 0 || !stirred(p, w.tables[i].head.ids.all()) { continue }
+        if w.tables[i].parent.len() > 0 { hang(mut p, mut w, i); continue }
+        let t = std.mem.replace(mut w.tables[i], ecs.Table.make<Table>(0))
+        let xs = t.transform.edit()
+        let bs = t.body.edit()
+        let ids = t.head.ids.all()
+        for r in 0..ids.len() {
+            let slot = ids[r].ix.to_u64()
+            let .Some(k) = moving_index(p, slot) else { continue }
+            let x = land(mut p, slot, k)
+            xs[r].position = x.position
+            xs[r].rotation = x.rotation
+            p.recs[slot].mine = xs[r]
+            speak(mut p, slot, k, mut bs[r])
+        }
+        w.tables[i] = t
+    }
+}
+
+/// Resolve the generation once per update. Publication never replaces
+/// bodies, so both pose and velocity use this same validated index.
+@inline priv fn moving_index(p: Physics, slot: u64) -> Option<u64> {
+    let c = p.recs[slot]
+    if c.body == rigid.WORLD || c.carried { return .None }
+    let .Some(index) = p.space.body_index(c.body) else { return .None }
+    let b = p.space.bodies[index.to_u64()]
+    if b.mode == .Fixed || b.asleep && c.slept { .None } else { .Some(index.to_u64()) }
+}
+
+priv fn stirred(p: Physics, ids: [ecs.Entity]) -> bool { for e in ids { if moving_index(p, e.ix.to_u64()) is .Some(_) { return true } }; false }
+
+/// Takes over where a body is now.
+@inline priv fn land(mut p: Physics, slot: u64, k: u64) -> Transform {
+    let c = p.recs[slot]
+    p.recs[slot].slept = p.space.bodies[k].asleep
+    let (at, q) = p.space.bodies[k].place()
+    if p.rules.flat { at.z = c.z }
+    let x = Transform { position: at, rotation: q, scale: c.at.scale }
+    p.recs[slot].at = x
+    x
+}
+
+@inline priv fn speak(mut p: Physics, slot: u64, k: u64, mut b: Body) {
+    if p.space.bodies[k].mode != .Free { return }
+    b.velocity = p.space.bodies[k].v
+    b.turn = math.Vec3.scale(p.space.bodies[k].w, 57.29578)
+    p.recs[slot].was = b
+}
+
+/// `publish` for a table of things with parents. One may hang from another in the same table, so
+/// each is written before the next is worked out.
+priv fn hang(mut p: Physics, mut w: ecs.World<Table>, i: u64) {
+    for r in 0..w.tables[i].transform.len() {
+        let slot = w.tables[i].head.ids.all()[r].ix.to_u64()
+        let .Some(k) = moving_index(p, slot) else { continue }
+        let x = land(mut p, slot, k)
+        let u = world_transform(w, w.tables[i].parent.all()[r].entity) ?? Transform {}
+        let inv = math.Quat.conjugate(u.rotation)
+        let xs = w.tables[i].transform.edit()
+        xs[r].position = math.Vec3.div(math.Quat.mul_vec3(inv, math.Vec3.sub(x.position, u.position)), u.scale)
+        xs[r].rotation = math.Quat.mul(inv, x.rotation)
+        p.recs[slot].mine = xs[r]
+        if r < w.tables[i].global.len() { let gs = w.tables[i].global.edit(); gs[r].position = x.position; gs[r].rotation = x.rotation }
+        let bs = w.tables[i].body.edit()
+        speak(mut p, slot, k, mut bs[r])
+    }
+}
+
+priv fn entity(w: ecs.World<Table>, tag: u32) -> ecs.Entity { w.at(tag) ?? ecs.NONE }
+
+pub fn scene_rules(w: ecs.World<Table>) -> Rules {
+    if first(w, RULES) is .Some(e) && w.find(e) is .Some(l) { w.tables[l.table.to_u64()].rules.all()[l.row.to_u64()] } else { Rules {} }
+}
+
+/// Moves every body on by `dt`, and with them whatever spins or orbits among them.
+pub fn Physics.step(mut p: Physics, mut w: ecs.World<Table>, dt: f32) needs { std.tasks.Tasks } {
+    p.time += dt
+    let rules = scene_rules(w)
+    if rules.flat != p.rules.flat || rules.ground != p.rules.ground { let t = p.time; p.reset(); p.time = t }
+    if p.rules.gravity != rules.gravity { for i in 1..p.space.bodies.len() { p.space.wake(i.to_u32()) } }
+    p.rules = rules
+    p.space.flat = rules.flat
+    p.space.ground = rules.ground
+    p.space.gravity = math.Vec3.new(0.0, -number(rules.gravity), 0.0)
+    let fresh = p.shape != structure(p, w)
+    spin(mut w, dt, BODY, 0)
+    orbit(mut w, p.time, BODY, 0)
+    spin(mut w, dt, COLLIDER, BODY)
+    orbit(mut w, p.time, COLLIDER, BODY)
+    // Things with parents move when those do.
+    if p.hung > 0 || fresh { propagate(mut w) }
+    if fresh { resync(mut p, w) } else {
+        let changed = p.pins != joints(w)
+        for k in p.ties { if k.was.to != ecs.NONE && !w.alive(k.was.to) { changed = true } }
+        for e in p.lost { if w.alive(e) { changed = true } }
+        if changed { p.epoch += 1; tie(mut p, w) }
+    }
+    if listen(mut p, w, dt) { let busy = p.quiet.clone(); resync(mut p, w); p.quiet = busy }
+    p.space.step(dt)
+    publish(mut p, mut w)
+    p.shape = structure(p, w)
+    p.pins = joints(w)
+    for i in 0..w.tables.len() { p.quiet[i] = Quiet { transform: w.tables[i].transform.stamp(), body: w.tables[i].body.stamp(), global: w.tables[i].global.stamp(), busy: p.quiet[i].busy } }
+    p.touches.clear()
+    for t in p.space.touches { p.touches.push(Touch { a: ecs.Entity { ix: t.a, gen: t.gen_a }, b: ecs.Entity { ix: t.b, gen: t.gen_b }, began: t.began, sensor: t.sensor }) }
+}
+
+// ---- drawing
+
+/// The outlines of what the given entities collide as, in the world, for an editor to draw.
+pub fn Physics.wires(mut p: Physics, w: ecs.World<Table>, sel: Vec<ecs.Entity>) -> Vec<(math.Vec3, math.Vec3)> {
+    p.visible_wires(w,sel,[])
+}
+
+pub fn Physics.visible_wires(mut p: Physics, w: ecs.World<Table>, sel: Vec<ecs.Entity>, only:Vec<ecs.Entity>) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = []
+    let flat = scene_rules(w).flat
+    let had = p.space.solids.len()
+    for t in w.tables {
+        if !ecs.matches(t, TRANSFORM, 0) || t.body.len() == 0 && t.collider.len() == 0 { continue }
+        for r in 0..t.transform.len() {
+            let e = t.head.ids.all()[r]
+            let root = if r < t.body.len() { Option<(u32, Transform)>.None } else { owner(w, t, r) }
+            let picked = sel.contains(e)
+            if !picked && root is .Some((up, _x)) { for s in sel { if s.ix == up { picked = true } } }
+            if !picked || !visible(t,r,only) || out.len() > 1200 { continue }
+            let parts: Vec<rigid.Part> = []
+            parts_of(mut p, t, r, pose(t, r), r < t.body.len() && t.body.all()[r].mass > 0.0 || root is .Some(_), flat, mut parts)
+            for part in parts {
+                let lines = if flat { rigid.wires2(p.space.solids, part.shape) } else { rigid.wires(p.space.solids, part.shape) }
+                for (a, b) in lines { out.push((math.Vec3.add(part.p, math.Quat.mul_vec3(part.q, a)), math.Vec3.add(part.p, math.Quat.mul_vec3(part.q, b)))) }
+            }
+            // Drawing must not fill the space with shapes that were only passed through.
+            if p.space.solids.len() > had { p.space.solids.truncate(had); let _ = p.solids.remove(p.last.clone()) }
+        }
+    }
+    out
+}
+
+// ---- questions
+
+priv fn body_at(p: Physics, e: ecs.Entity) -> u32 {
+    let i = e.ix.to_u64()
+    if e != ecs.NONE && i < p.recs.len() && p.recs[i].gen == e.gen { p.space.body_index(p.recs[i].body) ?? NONE } else { NONE }
+}
+
+/// The first thing in the way of a ball of radius `r` going from `from` along `dir`. With `r = 0`
+/// it is a ray. `but` is ignored; pass `ecs.NONE` to ignore nothing.
+pub fn Physics.cast(p: Physics, w: ecs.World<Table>, from: math.Vec3, dir: math.Vec3, r: f32, far: f32, but: ecs.Entity) -> Option<Hit> {
+    let skip = body_at(p, but)
+    if p.space.cast(from, dir, r, far, 0xffff_ffff, if skip == 0 { NONE } else { skip }) is .Some(h) { .Some(Hit { entity: if h.part == 0 { ecs.NONE } else { entity(w, h.tag) }, distance: h.t, point: h.p, normal: h.n }) } else { .None }
+}
+
+/// Get the root collider at its simulated pose. Mesh and hull data belong
+/// to this Physics instance. Use the shape before rebuilding the world.
+pub fn Physics.collider_shape(p: Physics, e: ecs.Entity) -> Option<rigid.Placed> {
+    let i = e.ix.to_u64()
+    if e == ecs.NONE || i >= p.recs.len() || p.recs[i].gen != e.gen { return .None }
+    p.space.collider_shape(p.recs[i].body, e.ix, e.gen)
+}
+
+/// Sweep a convex collider or mesh along delta while rotating by turn (radians).
+/// For a pure rotation use fraction, since the linear distance stays zero.
+pub fn Physics.cast_shape(p: Physics, w: ecs.World<Table>, from: rigid.Placed, delta: math.Vec3, turn: math.Vec3, mask: u32, but: ecs.Entity) -> Option<Hit> {
+    let skip = if but != ecs.NONE && but.ix.to_u64() < p.recs.len() && p.recs[but.ix.to_u64()].gen == but.gen { p.recs[but.ix.to_u64()].body } else { rigid.WORLD }
+    let .Some(h) = p.space.cast_shape(from, delta, turn, mask, skip) else { return .None }
+    .Some(Hit { fraction: h.fraction, entity: if h.part == 0 { ecs.NONE } else { entity(w, h.tag) }, distance: h.t, point: h.p, normal: h.n })
+}
+
+/// Everything within `r` of a point, sensors included.
+pub fn Physics.around(p: Physics, w: ecs.World<Table>, at: math.Vec3, r: f32) -> Vec<ecs.Entity> {
+    let out: Vec<ecs.Entity> = []
+    for tag in p.space.around(at, r, 0xffff_ffff) { if w.at(tag) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// Whether something solid is right below a body and flat enough to stand on.
+pub fn Physics.grounded(p: Physics, w: ecs.World<Table>, e: ecs.Entity) -> bool {
+    let b = body_at(p, e)
+    if b == NONE || b == 0 { return false }
+    let r = p.space.core_of(b) * 0.9
+    if p.cast(w, p.space.bodies[b.to_u64()].place().0, math.Vec3.NEG_Y, r, p.space.below(b) - r + 0.06, e) is .Some(h) { h.normal.y > 0.5 } else { false }
+}
+
+/// Whether a body has come to rest and is waiting to be disturbed.
+pub fn Physics.asleep(p: Physics, e: ecs.Entity) -> bool { let b = body_at(p, e); b != NONE && b != 0 && p.space.is_asleep(b) }

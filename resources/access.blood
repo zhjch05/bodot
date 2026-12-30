@@ -1,0 +1,210 @@
+namespace resources
+
+@deriver(resources.derive_key)
+pub trait Key { fn path() -> str }
+
+pub fn derive_key(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    std.meta.emit(b, [std.meta.ImplFn { name: "path", overflow: .Default, body: quote { $(info.path) } }])
+}
+
+@deriver(expand_derives: [std.Default, resources.Native, resources.Key, resources.View])
+pub trait Resource {}
+
+@deriver(expand_derives: [bind.Pack, resources.Key])
+pub trait Message {}
+
+pub struct Res<T> { pub value: T }
+pub struct Local<T> { pub value: T }
+pub struct Reader<T> { priv items: Vec<T> = [] }
+pub struct Writer<T> { priv pending: Vec<T> = [] }
+
+pub fn Reader.read<T>(reader: Reader<T>) -> [T] { reader.items.view_of() }
+pub fn Writer.send<T>(mut writer: Writer<T>, move item: T) { writer.pending.push(move item) }
+
+struct Stored<T> { value: T, stamp: u64 }
+
+/// Private, process-local payloads. A resource owns native fields. A channel holds
+/// one packed value per message. No type paths or bytes come from scene files.
+pub struct State {
+    priv values: Map<str, Stored<Record>> = Map.new<str, Stored<Record>>(),
+    priv events: Map<str, Stored<Vec<buf<u8>>>> = Map.new<str, Stored<Vec<buf<u8>>>>(),
+}
+
+pub fn key<T: Key>(event: bool) -> str {
+    let path = Key.path<T>()
+    if event { "events:$path" } else { path }
+}
+
+fn pack<T: bind.Pack>(item: T) -> buf<u8> {
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(item, mut bytes)
+    move bytes
+}
+
+fn unpack<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    try {
+        let cursor = bind.reader_with_limit(bytes, bytes.len)?
+        let item = bind.Pack.unpack<T>(bytes, mut cursor)?
+        assert cursor.at == bytes.len
+        .Some(move item)
+    } catch { _ => .None }
+}
+
+/// Explicit owned snapshot. Systems use checkout or a borrowed Read instead.
+pub fn State.get<T: Key + Native + std.Default + std.Storable>(state: State) -> T {
+    let .Some(entry) = state.values.get_view(Key.path<T>()) else { return std.Default.default<T>() }
+    let value = Native.empty<T>()
+    Native.snapshot(mut value, entry.value)
+    move value
+}
+
+pub fn State.set<T: Key + Native>(mut state: State, move value: T) {
+    put(mut state, mut value, true)
+}
+
+/// The entry stays allocated. Its fields trade places with the local defaults.
+priv fn checkout<T: Key + Native + std.Default + std.Storable>(mut state: State) -> T {
+    let index = state.values.index_of(Key.path<T>()) ?? state.values.len()
+    if index == state.values.len() { return std.Default.default<T>() }
+    let value = Native.empty<T>()
+    let slots = state.values.values_view_mut()
+    Native.exchange(mut value, mut slots[index].value)
+    move value
+}
+
+pub fn put<T: Key + Native>(mut state: State, mut value: T, dirty: bool) {
+    let path = Key.path<T>()
+    let index = state.values.index_of(path) ?? state.values.len()
+    if index == state.values.len() {
+        if !dirty { return }
+        let record = Record {}
+        Native.exchange(mut value, mut record)
+        let stamp = std.perf.now_ns()
+        for i in 0..record.stamps.len() { record.stamps[i] = stamp }
+        state.values.insert(path, Stored<Record> { value: move record, stamp })
+        return
+    }
+    let slots = state.values.values_view_mut()
+    Native.exchange(mut value, mut slots[index].value)
+    if dirty {
+        let stamp = std.num.max(slots[index].stamp + 1, std.perf.now_ns())
+        slots[index].stamp = stamp
+        for i in 0..slots[index].value.stamps.len() { slots[index].value.stamps[i] = stamp }
+    }
+}
+
+pub struct Read<T> { priv record: Option<view Record> }
+pub fn State.read<T: Key>(state: State) -> Read<T> {
+    if state.values.get_view(Key.path<T>()) is .Some(entry) { return Read<T> { record: .Some(entry.value) } }
+    Read<T> { record: .None }
+}
+pub struct FieldRef { priv cell: Option<view Cell> }
+
+pub fn Read.field<T: Native>(read: Read<T>, name: str) -> FieldRef {
+    FieldRef { cell: lookup(read, name) }
+}
+
+fn lookup<T: Native>(read: Read<T>, name: str) -> Option<view Cell> {
+    let .Some(record) = read.record else { return .None }
+    let i = Native.index<T>(name)
+    if i >= record.fields.len() { return .None }
+    .Some(record.fields[i])
+}
+
+pub fn FieldRef.get<F: Field>(field: FieldRef) -> Option<view F> {
+    let .Some(cell) = field.cell else { return .None }
+    Field.borrow<F>(cell)
+}
+
+pub fn State.stamp(state: State, path: str) -> u64 {
+    let cut = path.find("#") ?? path.len
+    if cut < path.len {
+        let .Some(entry) = state.values.get_view(path[0..cut]) else { return 0 }
+        let field = path[cut+1..path.len]
+        for i in 0..entry.value.names.len() {
+            if entry.value.names[i] == field { return entry.value.stamps[i] }
+        }
+        return 0
+    }
+    if state.values.get_view(path) is .Some(entry) { return entry.stamp }
+    if state.events.get_view(path) is .Some(channel) { return channel.stamp }
+    0
+}
+
+pub fn State.reader<T: Key + bind.Pack>(state: State) -> Reader<T> {
+    let result = Reader<T> {}
+    if state.events.get_view(key<T>(true)) is .Some(items) {
+        for bytes in items.value {
+            let .Some(item) = unpack<T>(bytes.view_of()) else { assert false; continue }
+            result.items.push(move item)
+        }
+    }
+    move result
+}
+
+pub fn writer<T>() -> Writer<T> { Writer<T> {} }
+pub fn publish<T: Key + bind.Pack>(mut state: State, out: Writer<T>) {
+    if out.pending.len() == 0 { return }
+    let path = key<T>(true)
+    let items = state.events.remove(path) ?? Stored<Vec<buf<u8>>> { value: [], stamp: 0 }
+    items.stamp = std.num.max(items.stamp + 1, std.perf.now_ns())
+    for item in out.pending { items.value.push(pack(item)) }
+    state.events.insert(path, move items)
+}
+
+pub fn expire(mut state: State) { state.events.clear() }
+
+/// Each write key has a single owner until the worker returns.
+pub fn transfer(mut src: State, mut dest: State, writes: Vec<str>, restoring: bool) {
+    for path in writes {
+        if path.contains("#") {
+            let parts = path.split("#")
+            transfer_field(mut src, mut dest, parts[0], parts[1], restoring)
+            continue
+        }
+        if src.values.remove(path) is .Some(value) { dest.values.insert(path.clone(), move value) }
+        if src.events.remove(path) is .Some(items) { dest.events.insert(path.clone(), move items) }
+    }
+}
+
+pub fn State.new() -> State { State {} }
+pub fn acquire<T: Key + Native + std.Default + std.Storable>(mut state: State, source: Option<view State>, write: bool) -> T {
+    if !write && source is .Some(world) { return world.get<T>() }
+    checkout<T>(mut state)
+}
+
+pub fn shared<T: Key + Native + std.Default + std.Storable>(mut state: State, source: Option<view State>, write: bool) -> Res<T> {
+    Res<T> { value: acquire<T>(mut state, source, write) }
+}
+pub fn local<T: Key + Native + std.Default + std.Storable>(mut state: State) -> Local<T> { Local<T> { value: checkout<T>(mut state) } }
+
+pub fn borrow<T: Key>(state: State, source: Option<view State>) -> Read<T> {
+    if source is .Some(world) { return world.read<T>() }
+    state.read<T>()
+}
+pub fn messages<T: Key + bind.Pack>(state: State, source: Option<view State>) -> Reader<T> {
+    if source is .Some(world) { return world.reader<T>() }
+    state.reader<T>()
+}
+
+pub fn view_defaults<T: Native + std.Default + std.Storable>(read: Read<T>) -> T {
+    let .Some(record) = read.record else { return std.Default.default<T>() }
+    let value = Native.empty<T>()
+    Native.hydrate(mut value, record)
+    move value
+}
+
+/// Slot numbers and field types come from the same declaration as Native.exchange.
+pub fn project<T, F: Field + std.Storable>(read: Read<T>, slot: u64, fallback: view F) -> view F from { read, fallback } {
+    let .Some(record) = read.record else { return fallback }
+    let .Some(value) = Field.borrow<F>(record.fields[slot]) else { assert false; return fallback }
+    value
+}
+
+pub fn scalar<T, F: Field + std.Copy + std.Storable>(read: Read<T>, slot: u64, fallback: F) -> F {
+    let .Some(record) = read.record else { return fallback }
+    let .Some(value) = Field.borrow<F>(record.fields[slot]) else { assert false; return fallback }
+    value.to_owned()
+}

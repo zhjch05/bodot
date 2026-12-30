@@ -1,0 +1,1186 @@
+namespace bodot
+
+priv fn demo() -> App {
+    let a = App.new()
+    a.showcase()
+    a
+}
+
+/// Frames until the agent settles into review.
+priv fn build(mut a: App) needs { std.tasks.Tasks } {
+    let p = engine.Physics.new()
+    for _i in 0..200 { if a.agent.state == .Building { tick(mut a, mut p, 0.016) } }
+}
+
+priv fn named(a: App, name: str) -> ecs.Entity { engine.resolve(a.w, [], "\"$name\"")[0] }
+
+test "clicking an object's centre selects it, not the floor behind it" {
+    let a = demo()
+    let v = a.rig.view()
+    for i in 1..8 {
+        let e = named(a, "Probe $i")
+        let .Some(t) = engine.world_transform(a.w, e) else { assert false; return }
+        let .Some(p) = v.project(t.position, a.stage.x, a.stage.y) else { assert false; return }
+        assert pick(a.w, a.assets, v, p.x, p.y, a.stage) == .Some(e)
+    }
+}
+
+test "dragging a gizmo axis moves along that axis and is one undo step" {
+    let a = demo()
+    let e = named(a, "Probe 4")
+    a.sel = [e]
+    a.tool = .Move
+    let before = local(a.w, e).position
+    let v = a.rig.view()
+    let .Some(o) = v.project(before, a.stage.x, a.stage.y) else { assert false; return }
+    let .Some(tip) = v.project(math.Vec3.add(before, math.Vec3.X), a.stage.x, a.stage.y) else { assert false; return }
+    let grab = math.Vec2.lerp(o, tip, 0.8)
+    touch(mut a, .Down { x: grab.x, y: grab.y, pan: false, orbit: false, add: false })
+    assert a.grab == .Axis(0)
+    let d = math.Vec2.sub(tip, o)
+    for i in 1..5 { touch(mut a, .Move { x: grab.x + d.x * i.to_f32() * 0.5, y: grab.y + d.y * i.to_f32() * 0.5, snap: false }) }
+    touch(mut a, .Up { x: 0.0, y: 0.0, add: false })
+    let after = local(a.w, e).position
+    assert std.f32.abs(after.x - before.x - 2.0) < 0.01
+    assert after.y == before.y && after.z == before.z
+    assert a.h.done.len() == 1
+    assert a.h.undo(mut a.w)
+    assert local(a.w, e).position == before
+}
+
+test "rejecting the agent's work restores the scene exactly" {
+    provide { std.tasks.PoolTasks } {
+        let a = demo()
+        let before = engine.save(a.w)
+        ask(mut a, "drop 60 bouncy balls")
+        build(mut a)
+        assert a.agent.state == .Review
+        assert a.agent.failed == 0
+        assert a.w.len() > 146
+        reject(mut a)
+        assert engine.save(a.w) == before
+        assert a.h.done.len() == 0
+    }
+}
+
+test "accepted agent work is one undo step credited to the agent" {
+    provide { std.tasks.PoolTasks } {
+        let a = demo()
+        let before = engine.save(a.w)
+        ask(mut a, "build a circle of 12 gold pillars")
+        build(mut a)
+        a.settle_agent()
+        assert a.h.done.len() == 1
+        assert a.h.done[0].author == .Agent
+        assert a.h.undo(mut a.w)
+        assert engine.save(a.w) == before
+    }
+}
+
+test "stopping play restores the scene and drops edits made while playing" {
+    provide { std.tasks.PoolTasks } {
+        let a = demo()
+        a.run_line("set \"Probe 1\" transform.position=(1, 2, 3)")
+        let before = engine.save(a.w)
+        start_play(mut a)
+        let p = engine.Physics.new()
+        for _i in 0..30 { tick(mut a, mut p, 0.016) }
+        a.run_line("delete \"Probe 2\"")
+        assert engine.save(a.w) != before
+        stop_play(mut a)
+        assert engine.save(a.w) == before
+        assert a.h.done.len() == 1
+    }
+}
+
+test "outside agents share the command language and the undo history" {
+    let a = demo()
+    let n = a.w.len()
+    assert answer(mut a, "run spawn \"Lamp\" light.intensity=40").starts_with("ok")
+    assert a.w.len() == n + 1
+    assert answer(mut a, "run spawn \"X\" light.nope=1").starts_with("error")
+    assert answer(mut a, "undo") == "ok\n"
+    assert a.w.len() == n
+    assert answer(mut a, "propose Two lights\nspawn \"A\" light\nspawn \"B\" light") == "waiting for the user\n"
+    assert a.agent.state == .Building
+    assert answer(mut a, "schema").contains("material")
+    assert answer(mut a, "nonsense").contains("help")
+}
+
+test "model replies are reduced to their command lines" {
+    let c = commands_in("Sure!\n```\nspawn \"A\" light\nset all material.metallic=1\n```\nEnjoy.")
+    assert c.len() == 2
+    assert c[1] == "set all material.metallic=1"
+}
+
+test "english is told apart from commands" {
+    assert is_command("set sel material.metallic=1")
+    assert is_command("drop #4 body")
+    assert !is_command("drop 60 bouncy balls")
+    assert !is_command("add a light")
+}
+
+test "the scene tree nests children and filters by name" {
+    let a = demo()
+    let all = tree_rows(a.w, "", [])
+    assert all.len() == a.w.len()
+    let nested: u64 = 0
+    for r in all { if r.depth == 1 { nested += 1 } }
+    assert nested == 5
+    assert tree_rows(a.w, "rider", []).len() == 5
+}
+
+test "numbers print compactly" {
+    assert group3(1234567) == "1,234,567"
+    assert group3(12) == "12"
+    assert trim_num(1.5) == "1.5"
+    assert trim_num(-0.0001) == "0"
+}
+
+/// Runs one message as the window would.
+priv fn send(mut a: App, move m: Msg) { let c = ui.Cmds.new<Msg>(); update(mut a, move m, mut c) }
+
+test "typing a name is one undo step, and hovering does not end it" {
+    let a = demo()
+    a.sel = [named(a, "Probe 4")]
+    for s in ["Orb", "Orb o", "Orb one"] { send(mut a, .Rename(s.clone())); send(mut a, .Hint("Move", "W", 0.0, 0.0)) }
+    assert a.h.done.len() == 0
+    send(mut a, .EditDone)
+    assert engine.entity_name(a.w, a.sel[0]) == "Orb one"
+    assert a.h.done.len() == 1
+    send(mut a, .Undo)
+    assert engine.entity_name(a.w, a.sel[0]) == "Probe 4"
+}
+
+test "escape takes back what was typed in a field" {
+    let a = demo()
+    let e = named(a, "Probe 4")
+    a.sel = [e]
+    let before = local(a.w, e).position
+    let bit: u64 = 0
+    while 1 << bit != engine.TRANSFORM { bit += 1 }
+    send(mut a, .Edit(bit, 0, 0))
+    send(mut a, .EditText("7.5"))
+    assert local(a.w, e).position.x == 7.5
+    send(mut a, .Escape)
+    assert local(a.w, e).position == before
+    assert a.h.done.len() == 0
+}
+
+test "every scene tab keeps its own world and history" {
+    let a = demo()
+    let n = a.w.len()
+    send(mut a, .Create(0))
+    assert a.w.len() == n + 1 && a.dirty()
+    send(mut a, .New)
+    assert a.tabs.len() == 2 && a.tab == 1
+    assert a.h.done.len() == 0 && !a.dirty()
+    assert a.tab_dirty(0)
+    send(mut a, .Tab(0))
+    assert a.w.len() == n + 1 && a.h.done.len() == 1
+    send(mut a, .Undo)
+    assert a.w.len() == n
+}
+
+test "closing an unsaved scene asks first" {
+    let a = demo()
+    send(mut a, .New)
+    send(mut a, .Create(0))
+    send(mut a, .CloseTab(1))
+    assert a.closing is .Some(_) && a.tabs.len() == 2
+    send(mut a, .CloseKeep)
+    assert a.closing is .None && a.tabs.len() == 2
+    send(mut a, .CloseTab(1))
+    send(mut a, .CloseDrop)
+    assert a.tabs.len() == 1
+}
+
+test "history jumps both ways and lands on the same scene" {
+    let a = demo()
+    let states: Vec<str> = [engine.save(a.w)]
+    for i in 0..4 { send(mut a, .Create(i)); states.push(engine.save(a.w)) }
+    for n in [1u64, 4, 0, 3] {
+        send(mut a, .Jump(n))
+        assert a.h.done.len() == n
+        assert engine.save(a.w) == states[n]
+    }
+}
+
+test "a hidden object is not picked and comes back with undo" {
+    let a = demo()
+    let e = named(a, "Probe 4")
+    let v = a.rig.view()
+    let .Some(p) = v.project(local(a.w, e).position, a.stage.x, a.stage.y) else { assert false; return }
+    assert pick(a.w, a.assets, v, p.x, p.y, a.stage) == .Some(e)
+    send(mut a, .Hide(e))
+    assert pick(a.w, a.assets, v, p.x, p.y, a.stage) != .Some(e)
+    send(mut a, .Undo)
+    assert pick(a.w, a.assets, v, p.x, p.y, a.stage) == .Some(e)
+}
+
+test "colours survive the picker" {
+    for hex in [0x000000u32, 0xFFFFFF, 0xFFC356, 0x0E8CDC, 0x8B4DFF, 0x13A05B] {
+        assert parse_hex(hex_text(hex)) == .Some(hex)
+        let (h, s, v) = to_hsv(linear_of(hex))
+        assert rgb_of(from_hsv(h, s, v)) == hex
+    }
+    assert parse_hex("#12") is .None
+}
+
+test "folding a parent hides its children in the tree" {
+    let a = demo()
+    let all = tree_rows(a.w, "", [])
+    for r in all {
+        if !r.kids { continue }
+        assert tree_rows(a.w, "", [r.e.ix]).len() < all.len()
+        return
+    }
+    assert false
+}
+
+test "a new scene never takes the name of an existing file" {
+    let a = demo()
+    a.files = ["scenes/untitled.bdsn"]
+    send(mut a, .New)
+    assert a.path == "scenes/untitled-2.bdsn"
+    send(mut a, .New)
+    assert a.path == "scenes/untitled-3.bdsn"
+    send(mut a, .CloseTab(2))
+    send(mut a, .CloseTab(1))
+    send(mut a, .CloseTab(0))
+    assert a.tabs.len() == 1 && a.path != "scenes/untitled.bdsn"
+}
+
+priv const GAME: str = """
+    spawn "Player" player body mesh.shape=sphere transform.position=(0, 0.5, 5)
+    spawn "Camera" camera follow
+    spawn "Ring" pickup transform.position=(0, 0.5, 0)
+    """
+
+test "playing a game scene takes the keyboard, and stopping puts everything back" {
+    provide { std.tasks.PoolTasks } {
+        let a = App.new()
+        a.open_text("game", GAME)
+        let before = engine.save(a.w)
+        let p = engine.Physics.new()
+        send(mut a, .Play)
+        assert a.gaming()
+        send(mut a, .Key('w', true))
+        for _i in 0..180 { tick(mut a, mut p, 0.016667) }
+        assert a.game.phase == .Won && a.w.len() == 2
+        send(mut a, .Escape)
+        assert a.mode == .Pause && !a.gaming() && !a.input.down('w')
+        send(mut a, .Stop)
+        assert engine.save(a.w) == before && !a.dirty()
+    }
+}
+
+test "enter after a round starts it again" {
+    provide { std.tasks.PoolTasks } {
+        let a = App.new()
+        a.open_text("game", GAME)
+        let p = engine.Physics.new()
+        send(mut a, .Play)
+        send(mut a, .Key('w', true))
+        for _i in 0..180 { tick(mut a, mut p, 0.016667) }
+        assert a.game.phase == .Won
+        send(mut a, .Key(engine.KEY_ENTER, true))
+        tick(mut a, mut p, 0.016667)
+        assert a.game.phase == .Playing && a.game.taken == 0 && a.w.len() == 3
+    }
+}
+
+test "a scene without a player plays as before, with the free camera" {
+    let a = demo()
+    send(mut a, .Play)
+    assert a.mode == .Play && !a.gaming()
+}
+
+test "leaving the game camera keeps the same point of view" {
+    let a = App.new()
+    a.open_text("game", GAME)
+    send(mut a, .Play)
+    let was = a.view()
+    send(mut a, .Lens)
+    let now = a.view()
+    assert !a.gaming()
+    assert math.Vec3.length(math.Vec3.sub(was.eye, now.eye)) < 0.01
+    assert math.Vec3.dot(was.fwd(), now.fwd()) > 0.9999
+}
+
+test "a session brings back every tab, unsaved work, the selection and the layout" {
+    let a = demo()
+    a.sel = [named(a, "Probe 4")]
+    send(mut a, .Create(0))
+    let one = engine.save(a.w)
+    send(mut a, .New)
+    send(mut a, .Create(1))
+    a.goal.yaw = 1.25
+    a.lay.left = 301.0
+    a.right_on = false
+    let two = engine.save(a.w)
+    let text = session(mut a)
+    assert a.tab == 1
+    let b = App.new()
+    assert restore(mut b, text)
+    assert b.tabs.len() == 2 && b.tab == 1 && b.dirty() && b.tab_dirty(0)
+    assert engine.save(b.w) == two && b.sel == a.sel
+    assert b.goal.yaw == 1.25 && b.lay.left == 301.0 && !b.right_on
+    send(mut b, .Tab(0))
+    assert engine.save(b.w) == one
+    assert !restore(mut b, "nonsense")
+}
+
+test "clicking a model hits its triangles, not the space around them" {
+    let a = App.new()
+    a.open_text("model", "spawn \"Sail\" model.file=\"sail.glb\" transform.position=(0, 1, 0) transform.scale=2")
+    // One triangle: the lower left half of a unit square around the part's centre.
+    let part = gltf.Part {
+        verts: [-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 0.5, -0.5, 0.0, 0.0, 0.0, 1.0, -0.5, 0.5, 0.0, 0.0, 0.0, 1.0],
+        paint: [], index: [0, 1, 2], center: math.Vec3.new(0.5, 0.0, 0.0), radius: 0.71, half: math.Vec3.new(0.5, 0.5, 0.0), surface: gltf.Surface {},
+    }
+    let m = gltf.Model { parts: [part], pictures: [], lo: math.Vec3.new(0.0, -0.5, 0.0), hi: math.Vec3.new(1.0, 0.5, 0.0), notes: [] }
+    a.assets.push(Asset { path: "sail.glb", model: .Some(m), why: "", pictures: 0, time: 0, newer: 0, taught: false })
+    let e = named(a, "Sail")
+    let v = render.View { eye: math.Vec3.new(1.0, 1.0, 6.0), rot: math.Quat.IDENTITY, fov: 50.0, grid: 0.0 }
+    let .Some(on) = v.project(math.Vec3.new(0.5, 0.5, 0.0), a.stage.x, a.stage.y) else { assert false; return }
+    let .Some(off) = v.project(math.Vec3.new(1.6, 1.6, 0.0), a.stage.x, a.stage.y) else { assert false; return }
+    assert pick(a.w, a.assets, v, on.x, on.y, a.stage) == .Some(e)
+    assert pick(a.w, a.assets, v, off.x, off.y, a.stage) is .None
+    assert unloaded(a.w, a.assets).len() == 0 && unloaded(a.w, []).len() == 1
+    send(mut a, .Frame(e))
+    assert math.Vec3.length(math.Vec3.sub(a.goal.focus, math.Vec3.new(1.0, 1.0, 0.0))) < 0.01
+}
+
+test "file names become readable" {
+    assert model_stem("models/old-lamp/Old Lamp.v2.glb") == "Old Lamp.v2" && model_stem("x.gltf") == "x"
+    assert count_text(94722) == "94,722" && count_text(1000005) == "1,000,005" && count_text(7) == "7"
+}
+
+test "watch mode warms up, measures 480 ticks and replays the original scene" { provide { std.tasks.PoolTasks } {
+    let a = App.new()
+    a.open_tab("scenes/cascade-2d.bdsn", """
+        spawn "Rules" rules.flat=true
+        spawn "Camera" camera
+        spawn "Drop" mesh.shape=sphere body transform.position=(0, 5, 0)
+        """)
+    let p = engine.Physics.new()
+    a.watch = true
+    start_play(mut a)
+    assert a.lens
+    for _i in 0..120 { tick(mut a, mut p, engine.STEP) }
+    assert a.watch_ns.len() == 0
+    for _i in 0..479 { tick(mut a, mut p, engine.STEP) }
+    assert a.watch_ns.len() == 479 && a.watch_round == 1
+    tick(mut a, mut p, engine.STEP)
+    assert a.watch_round == 2 && a.watch_tick == 0 && a.watch_ns.len() == 0
+    assert local(a.w, named(a, "Drop")).position.y == 5.0
+} }
+
+test "flat camera picks the foremost visible sprite and ignores depth for scale" {
+    let a = App.new()
+    a.open_text("XY", """
+        spawn "World" rules.flat=true
+        spawn "Lens" camera.height=10
+        spawn "Back" sprite transform.scale=(4, 4, 1) transform.position=(0, 0, -100)
+        spawn "Disk" sprite.disk=true transform.scale=(4, 4, 1) transform.position=(0, 0, 100)
+        spawn "Clear" sprite.opacity=0 transform.position=(0, 0, 101)
+        """)
+    let v = a.view()
+    assert v.height == 10.0
+    let size = math.Vec2.new(800.0, 400.0)
+    assert pick(a.w, [], v, 400.0, 200.0, size) == .Some(named(a, "Disk"))
+    assert pick(a.w, [], v, 475.0, 275.0, size) == .Some(named(a, "Back"))
+    assert pick(a.w, [], v, 490.0, 200.0, size) is .None
+    assert v.project(math.Vec3.new(1.0, 1.0, 100.0), 800.0, 400.0) == v.project(math.Vec3.new(1.0, 1.0, -100.0), 800.0, 400.0)
+    a.open_text("XYZ", "spawn \"Object\" mesh.shape=cube")
+    assert a.view().height == 0.0
+}
+
+test "new 2D scene creates native sprites through Create" {
+    let a = App.new()
+    send(mut a, .New2D)
+    assert a.view().height == 14.0 && engine.scene_rules(a.w).flat
+    send(mut a, .Create(2))
+    let e = named(a, "Bouncy disk")
+    assert a.w.mask(e) & engine.SPRITE != 0 && a.w.mask(e) & engine.BODY != 0 && a.w.mask(e) & engine.MESH == 0
+    assert engine.world_transform(a.w, e) is .Some(t) && t.position.z == 0.0
+}
+
+test "tile gaps and glyph spaces allow picking lower layers" {
+    let a = App.new()
+    a.open_text("Map", """
+        spawn "World" rules.flat=true
+        spawn "Lens" camera.height=10
+        spawn "Base" sprite transform.scale=(10,10,1) transform.position=(0,0,-1)
+        spawn "Bank" tilemap.cells="0,.,1/.,1,2" atlas.columns=2
+        spawn "Sign" text2d.value="A B|C" transform.position=(0,2,1)
+        """)
+    let v = a.view()
+    let size = math.Vec2.new(400.0, 400.0)
+    assert pick(a.w, [], v, 200.0, 200.0, size) == .Some(named(a, "Bank"))
+    assert pick(a.w, [], v, 240.0, 200.0, size) == .Some(named(a, "Base"))
+    assert pick(a.w, [], v, 240.0, 240.0, size) == .Some(named(a, "Bank"))
+    assert pick(a.w, [], v, 280.0, 240.0, size) == .Some(named(a, "Base"))
+    assert pick(a.w, [], v, 160.0, 120.0, size) == .Some(named(a, "Sign"))
+    assert pick(a.w, [], v, 200.0, 120.0, size) == .Some(named(a, "Base"))
+    assert pick(a.w, [], v, 200.0, 160.0, size) == .Some(named(a, "Sign"))
+}
+
+test "Create supplies editable sprite assets" {
+    let a = App.new()
+    send(mut a, .New2D)
+    for i in 6..9 { send(mut a, .Create(i)) }
+    assert a.w.mask(named(a, "Atlas sprite")) & engine.ATLAS != 0
+    assert a.w.mask(named(a, "Tilemap")) & engine.TILEMAP != 0
+    assert a.w.mask(named(a, "Text")) & engine.TEXT2D != 0
+}
+
+test "packer reorders shelves but preserves frame IDs, crops and transparent gutters" {
+    let images: Vec<image.Image> = []
+    for _i in 0..2 { images.push(image.Image { w: 1, h: 2, pixels: [1,2,3,255,4,5,6,255] }) }
+    let rects: Vec<engine.FrameRect> = [engine.FrameRect { w: 1, h: 1, y: 1 }, engine.FrameRect { w: 1, h: 2 }]
+    let .Some(result) = pack_frames(images, rects, 3) else { assert false; return }
+    assert result.rects == "2,0,1,1/0,0,1,2"
+    assert result.picture.pixels[0] == 1 && result.picture.pixels[7] == 0 && result.picture.pixels[8] == 4
+    rects[0].x = 2
+    assert pack_frames(images, rects, 3) is .None
+}
+
+test "Create exposes packed actors, solid terrain and Unicode labels in flat scenes" {
+    let a = App.new()
+    send(mut a, .New2D)
+    let items = kinds(a)
+    for i in 0..items.len() {
+        let (name, _icon, _command) = items[i]
+        if name == "Packed sprite" || name == "Solid tilemap" || name == "Unicode text" { send(mut a, .Create(i)) }
+    }
+    assert a.w.mask(named(a, "Packed sprite")) & engine.ATLAS != 0
+    assert a.w.mask(named(a, "Solid tilemap")) & engine.COLLIDER != 0
+    assert a.w.mask(named(a, "Unicode text")) & engine.TEXT2D != 0
+    let saved = engine.save(a.w)
+    assert saved.contains("こんにちは") && saved.contains("atlas.rects=")
+}
+
+test "save points survive undo, redo and a fork at the same depth" {
+    let a=App.new()
+    a.run_line("spawn \"First\"")
+    send(mut a,.Save)
+    let .Write(job)=a.todo[0] else { assert false; return }
+    assert a.dirty()
+    saved_job(mut a,job)
+    assert !a.dirty()
+    a.run_line("spawn \"Second\"")
+    send(mut a,.Undo)
+    assert !a.dirty()
+    send(mut a,.Redo)
+    assert a.dirty()
+    send(mut a,.Undo)
+    send(mut a,.Undo)
+    a.run_line("spawn \"Other\"")
+    assert a.dirty() && a.rev!=a.saved
+}
+
+test "save all snapshots follow the tab even after a switch and later edits" {
+    let a=App.new()
+    a.open_tab("a.bdsn","spawn \"A\"")
+    a.run_line("spawn \"B\"")
+    a.open_tab("b.bdsn","spawn \"C\"")
+    a.run_line("spawn \"D\"")
+    send(mut a,.SaveAll)
+    assert a.todo.len()==2
+    let .Write(one)=a.todo[0] else { assert false; return }
+    let .Write(two)=a.todo[1] else { assert false; return }
+    assert one.text.contains("\"B\"") && two.text.contains("\"D\"")
+    a.switch(0)
+    a.run_line("spawn \"E\"")
+    saved_job(mut a,two)
+    saved_job(mut a,one)
+    assert a.dirty() && !a.tab_dirty(1)
+    send(mut a,.Undo)
+    assert !a.dirty()
+    send(mut a,.SaveName("new name"))
+    send(mut a,.SaveAs)
+    let .Write(copy)=a.todo[2] else { assert false; return }
+    assert copy.path=="scenes/new name.bdsn" && a.path=="a.bdsn"
+}
+
+test "play snapshots and recovery preserve authored content including delimiter text" {
+    let a=App.new()
+    a.open_tab("scenes/source.bdsn","spawn \"Start\"")
+    a.run_line("spawn \"literal // recover marker\"")
+    let before=engine.save(a.w)
+    send(mut a,.Play)
+    a.run_line("spawn \"Simulation\"")
+    send(mut a,.Save)
+    let .Write(job)=a.todo[0] else { assert false; return }
+    assert job.text==before
+    let b=App.new()
+    b.recover=recovery_text(a)
+    send(mut b,.Recover)
+    assert b.dirty() && b.path!=a.path && engine.save(b.w)==before
+    assert b.recover.len==0
+    saved_job(mut a,job)
+    send(mut a,.Stop)
+    assert !a.dirty() && engine.save(a.w)==before
+}
+
+test "atomic ctl failure leaves selection and undo untouched" {
+    let a=demo()
+    let e=named(a,"Probe 1")
+    a.sel=[e]
+    let before=engine.save(a.w)
+    assert answer(mut a,"atomic\ndelete sel\nset #99999 mesh.shape=cube\nspawn \"New\"").starts_with("error")
+    assert a.sel==[e] && a.w.alive(e) && engine.save(a.w)==before && a.h.done.len()==0
+    assert answer(mut a,"atomic\nset sel transform.scale=2\nspawn \"Extra\"").starts_with("ok")
+    send(mut a,.Undo)
+    assert engine.save(a.w)==before
+}
+
+test "field filters, mixed axes and compatible paste use a single transaction" {
+    let a=App.new()
+    a.open_text("mixed","spawn #0 \"A\" transform.position=(2,3,4)\nspawn #1 \"B\" transform.position=(1,7,8)")
+    let x=named(a,"A")
+    let y=named(a,"B")
+    a.sel=[x,y]
+    send(mut a,.InspectFilter("position"))
+    send(mut a,.ChangedOnly)
+    let fields=ecs.Table.comp_fields<engine.Table>(1)
+    assert field_visible(a,1,0,fields[0]) && !field_visible(a,1,2,fields[2])
+    send(mut a,.Escape)
+    assert !a.changed_only && a.inspect_filter.len==0 && a.sel.len()==2
+    send(mut a,.Edit(1,0,0))
+    send(mut a,.EditText("9"))
+    send(mut a,.EditDone)
+    assert local(a.w,x).position==math.Vec3.new(9.0,3.0,4.0)
+    assert local(a.w,y).position==math.Vec3.new(9.0,7.0,8.0)
+    send(mut a,.CopyComp(1))
+    a.sel=[x]
+    send(mut a,.PasteComp(1))
+    assert local(a.w,x).position==local(a.w,y).position && a.h.done.len()==2
+    send(mut a,.Undo)
+    assert local(a.w,x).position.y==3.0
+}
+
+test "copied quoted properties and material commands use the capture grammar" {
+    let a=App.new()
+    let q=ecs.quote("Stay \"here\"\n雪")
+    a.open_text("label","spawn #0 \"X\" material.roughness=0.75 text2d.value=$q")
+    a.sel=[named(a,"X")]
+    let b=engine.bit_of(engine.TEXT2D)
+    let command=property_command(a,b,0,true)
+    assert command.contains(q)
+    let field=property_command(a,engine.bit_of(engine.MATERIAL),2,false)
+    a.run_line("set #0 material.roughness=0 text2d.value=empty")
+    a.run_line(command)
+    assert engine.override_field(mut a.w,mut a.h,field).ok
+    assert property_command(a,b,0,true)==command && property_command(a,engine.bit_of(engine.MATERIAL),2,false)==field
+}
+
+test "numeric drags commit once or rollback from the original pose in XY and 3D" {
+    for flat in ["true","false"] {
+        let a=App.new()
+        a.open_text("pose","spawn \"A\" rules.flat=$flat")
+        let e=named(a,"A")
+        a.sel=[e]
+        a.tool=.Move
+        for end in ["cancel","commit"] {
+            a.base=[local(a.w,e)]
+            a.h.begin("Drag",.User)
+            a.grab=.Axis(0)
+            for k in ["-","2",".","5"] { send(mut a,.Delta(k.clone())) }
+            assert local(a.w,e).position.x == -2.5
+            if end=="cancel" { send(mut a,.Escape); assert local(a.w,e).position.x==0.0 }
+            else { send(mut a,.Delta("enter")) }
+        }
+        assert a.h.done.len()==1 && a.grab==.Nothing
+        send(mut a,.Undo)
+        assert local(a.w,e).position.x==0.0
+    }
+}
+
+test "isolating the viewport leaves the scene unchanged and ends at play" {
+    let a=demo()
+    let e=named(a,"Probe 2")
+    let f=named(a,"Probe 3")
+    let .Some(o)=a.view().project(local(a.w,f).position,a.stage.x,a.stage.y) else { assert false; return }
+    assert pick_app(a,o.x,o.y)==.Some(f)
+    let before=engine.save(a.w)
+    a.sel=[e]
+    send(mut a,.Isolate)
+    assert pick_app(a,o.x,o.y)!=.Some(f) && engine.save(a.w)==before && !a.dirty()
+    send(mut a,.Play)
+    assert a.only.len()==0
+}
+
+test "pause, step and replay are independent of display cadence" { provide { std.tasks.PoolTasks } {
+    for flat in ["true","false"] {
+        let text="spawn \"Player\" body player mesh.shape=sphere rules.flat=$flat transform.position=(0,5,0)"
+        let a=App.new()
+        a.open_text("test",text)
+        let before=engine.save(a.w)
+        let p=engine.Physics.new()
+        send(mut a,.Play)
+        send(mut a,.Pause)
+        tick(mut a,mut p,0.1)
+        assert a.tick_id==0
+        send(mut a,.Step)
+        tick(mut a,mut p,0.05)
+        assert a.mode==.Pause && a.tick_id==1 && a.time==engine.STEP
+        send(mut a,.Stop)
+        assert engine.save(a.w)==before
+        send(mut a,.Play)
+        a.input.set('d',true)
+        for _i in 0..60 { tick(mut a,mut p,2.0*engine.STEP) }
+        let b=App.new()
+        b.open_text("test",text)
+        let q=engine.Physics.new()
+        start_play(mut b)
+        b.input.set('d',true)
+        provide { Sequential } { for _i in 0..120 { fixed_tick(editor_project(), mut b,mut q) } }
+        assert a.tick_id==120 && engine.save(a.w)==engine.save(b.w)
+    }
+} }
+
+test "percentiles, preferences, frame regions and replay validation" {
+    assert percentile([],95)==0 && percentile([90,2],95)==90
+    let samples:Vec<u64> = []
+    for _i in 0..19 { samples.push(2) }
+    samples.push(100)
+    assert percentile(samples,95)==2
+    samples.push(99)
+    assert percentile(samples,95)==99
+    let a=App.new()
+    send(mut a,.Preferences("0.25,30,0.1"))
+    let b=App.new()
+    read_preferences(mut b,preferences(a))
+    assert b.steps.x==0.25 && b.steps.y==30.0 && b.steps.z==0.1
+    let grid=engine.Atlas { columns:4,rows:2,frame:5 }
+    assert frame_region(grid,40,30) is .Some(r) && r.x==10 && r.y==15
+    let packed=engine.Atlas { rects:"4,5,8,6" }
+    assert frame_region(packed,11,12) is .None
+    assert frame_region(packed,12,12) is .Some(s) && s.x==4 && s.h==6
+    assert replay_input("4 space down\n1 space up") is .None
+    assert replay_input("1 w down\n4 w up") is .Some(events) && events.len()==2
+}
+
+test "local axes, active pivots and precision rotation share one undo step" {
+    let a=App.new()
+    a.open_text("rot","spawn #0 \"Other\" transform.position=(2,0,0)\nspawn #1 \"Pivot\" transform.rotation=(0,0,90)")
+    let x=named(a,"Other")
+    let y=named(a,"Pivot")
+    a.sel=[x,y]
+    send(mut a,.LocalAxes)
+    let q=basis(a)
+    assert math.Vec3.distance(direction(q,0),math.Vec3.Y)<0.001
+    send(mut a,.CyclePivot)
+    let before=engine.save(a.w)
+    a.tool=.Rotate
+    a.orientation=q
+    a.base=[local(a.w,x),local(a.w,y)]
+    a.grab=.Axis(2)
+    a.h.begin("Rotate",.User)
+    send(mut a,.Delta("9"))
+    send(mut a,.Delta("0"))
+    send(mut a,.Delta("enter"))
+    assert math.Vec3.distance(local(a.w,x).position,math.Vec3.new(0.0,2.0,0.0))<0.001
+    assert local(a.w,y).position==math.Vec3.ZERO
+    send(mut a,.Undo)
+    assert engine.save(a.w)==before
+}
+
+test "delayed saves cannot mark a replacement document clean" {
+    let a=App.new()
+    a.open_text("old","spawn \"Old\"")
+    a.run_line("spawn \"Edit\"")
+    send(mut a,.Save)
+    let .Write(job)=a.todo[0] else { assert false; return }
+    a.open_text("new","spawn \"Other\"")
+    a.run_line("spawn \"New\"")
+    saved_job(mut a,job)
+    assert a.dirty() && a.saved==0
+}
+
+test "a diagnostic beyond the scene tree limit frames its exact entity" {
+    let a=App.new()
+    engine.stress(mut a.w,420)
+    let .Some(e)=a.w.at(380) else { assert false; return }
+    send(mut a,.Locate(e))
+    let rows=tree_rows(a.w,a.filter,a.folded)
+    assert a.sel==[e] && rows.len()==1 && rows[0].e==e
+}
+
+test "two dirty recovery copies survive together even with an empty scene" {
+    let a=App.new()
+    a.open_tab("scenes/source one.bdsn","spawn \"A\"")
+    a.run_line("delete all")
+    a.open_tab("scenes/source two.bdsn","spawn \"B\"")
+    a.run_line("spawn \"C\"")
+    let b=App.new()
+    b.recover=recovery_text(a)
+    send(mut b,.Recover)
+    assert b.tabs.len()==2 && b.tab_dirty(0) && b.tab_dirty(1)
+    assert b.w.len()==2 && b.tabs[0].w.len()==0
+}
+
+test "project systems run in order, restart on Play and leave edit mode untouched" {
+    provide { std.tasks.PoolTasks } {
+        let project = Project.new("test")
+        project.add_startup { mut w =>
+            assert w.len() == 0
+            let h = ecs.History.new()
+            assert engine.run(mut w, mut h, [], "spawn \"Start\"").ok
+        }
+        project.add_system(.FixedUpdate, { mut w, _input, dt =>
+            assert dt == engine.STEP && w.len() == 1
+            let h = ecs.History.new()
+            assert engine.run(mut w, mut h, [], "spawn \"First\"").ok
+        })
+        project.add_system(.FixedUpdate, { mut w, _input, _dt =>
+            assert w.len() == 2
+            let h = ecs.History.new()
+            assert engine.run(mut w, mut h, [], "spawn \"Second\"").ok
+        })
+        project.add_system(.AfterPhysics, { mut w, _input, _dt =>
+            assert w.len() == 3
+            let h = ecs.History.new()
+            assert engine.run(mut w, mut h, [], "spawn \"After\"").ok
+        })
+        let a = App.new()
+        a.builtin = project.builtin
+        let p = engine.Physics.new()
+        for _i in 0..2 {
+            start_play(mut a)
+            provide { Sequential } { tick_project(project, mut a, mut p, engine.STEP) }
+            assert a.w.len() == 4
+            stop_play(mut a)
+            assert a.w.len() == 0
+        }
+    }
+}
+
+@derive(Copy, components.Component)
+struct Dial { @ecs.Reflect(min: "-360", max: "360") speed: f32 = 95.0 }
+
+@derive(bodot.IntoSystem)
+fn read_dial(_dial: Dial) {}
+
+test "discovered inspector fields support editing, reset, undo and new tabs" {
+    let p = Project.new("")
+    assert p.install([system("dial", read_dial_system)].to_vec()) == ""
+    let a = App.new()
+    a.w = p.world()
+    a.open_text("first", "spawn #0 \"Rotor\" dial.speed=-40")
+    let .Some(bit) = a.w.lookup("dial") else { assert false; return }
+    a.sel = [named(a, "Rotor")]
+    assert property_command(a, bit, 0, true) == "set #0 dial.speed=-40.0"
+    assert field_visible(a, bit, 0, a.w.fields(bit)[0])
+    begin_drag(mut a, "Edit dial")
+    put_number(mut a, bit, 0, 0, 18.0)
+    put_number(mut a, bit, 0, 0, 22.0)
+    a.commit()
+    assert a.h.done.len() == 1 && a.h.done[0].ops.len() == 1
+    send(mut a, .Reset(bit, 0))
+    assert property_command(a, bit, 0, true) == "set #0 dial.speed=95.0"
+    send(mut a, .Undo)
+    assert property_command(a, bit, 0, true) == "set #0 dial.speed=22.0"
+    send(mut a, .DropComp(bit))
+    assert property_command(a, bit, 0, true) == ""
+    send(mut a, .Undo)
+    assert property_command(a, bit, 0, true) == "set #0 dial.speed=22.0"
+    send(mut a, .Redo)
+    send(mut a, .AddComp(bit))
+    assert property_command(a, bit, 0, true) == "set #0 dial.speed=95.0"
+    a.open_tab("second", "spawn #0 \"B\" dial.speed=17")
+    assert engine.save(a.w).contains("dial.speed=17")
+    a.switch(0)
+    assert engine.save(a.w).contains("dial")
+}
+
+test "scene v2 agent can inspect and atomically patch mounted Blood entities" {
+    let p = Project.new("")
+    let scene = engine.Scene.new("Dials")
+    scene.add(engine.SceneEntity.new("knob","Knob").with(Dial { speed: 12.0 }))
+    assert p.add_scene("blood:dials", scene) == ""
+    assert p.install([]) == ""
+    let a = App.new()
+    a.w = p.world()
+    let src = "scene 2 Test\nmount one blood:dials\nmount two blood:dials\n"
+    a.open_text("test.bdsn",src)
+    assert answer(mut a,"index dial").contains("one/knob")
+    assert answer(mut a,"get @two/knob").contains("dial.speed=12")
+    assert answer(mut a,"schema json").contains("speed")
+    let _ = answer(mut a,"atomic\nset @one/knob dial.speed=23\nset @two/knob dial.speed=34")
+    assert engine.save(a.w).contains("patch two/knob dial.speed=34")
+    assert undo(mut a) && engine.save(a.w)==src
+}
+
+test "scene v2 clean reload keeps selected identities through slot changes and rejects a missing base" {
+    let a = App.new()
+    a.open_text("level.bdsn","scene 2 Level\nentity a \"A\" body\nentity b \"B\" body")
+    a.sel = [named(a,"A")]
+    let next = a.w.empty_like()
+    assert engine.load(mut next,"scene 2 Level\nentity b \"B\" body\nentity a \"Renamed\" body").ok
+    reload_fields(mut a,move next)
+    assert a.sel.len()==1 && a.sel[0].ix==1
+    assert property_command(a,engine.bit_of(engine.BODY),2,true).starts_with("set @a ")
+    a.run_line("set @a body.mass=7")
+    let before = engine.save(a.w)
+    reload_fields(mut a,ecs.World.new<engine.Table>())
+    assert a.dirty() && engine.save(a.w)==before
+}
+
+test "BDSN field origin follows scoped template, patch, reset and undo" {
+    let a = App.new()
+    a.w.library.insert("scenes/arm.bdsn","scene 2 Arm\ntemplate motor body.mass=2\ntemplate active :motor body.bounce=0.5\nentity rotor :active")
+    a.open_tab("scenes/root.bdsn","scene 2 Root\nmount left scenes/arm.bdsn\npatch left/rotor body.mass=4\npatch left/rotor name.text=\"Motor\"")
+    let origin = answer(mut a,"origin @left/rotor body.mass")
+    assert origin.contains("scenes/arm.bdsn") && origin.contains("scenes/root.bdsn")
+    assert origin.contains("body.mass=2") && origin.contains("body.mass=4")
+    assert !origin.contains("body.bounce") && !origin.contains("name.text")
+    a.run_line("set @left/rotor body.mass=7")
+    assert answer(mut a,"origin @left/rotor body.mass").contains("body.mass=7")
+    send(mut a,.Undo)
+    assert answer(mut a,"origin @left/rotor body.mass")==origin
+    assert answer(mut a,"origin @left/rotor body.invalid").contains("unknown")
+    a.open_tab("other.bdsn","scene 2 B\nentity x body.mass=4\npatch x ~body.mass")
+    assert answer(mut a,"origin @x body.mass").contains("~body.mass")
+}
+
+test "BDSN stale save preserves the other writer, dirty tab and undo" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        let path = "scenes/root.bdsn"
+        std.sys.Fs.write(path,b"scene 2 Root\nentity rotor body.mass=3")?
+        let a = App.new()
+        open(mut a,path)
+        a.run_line("set @rotor body.mass=4")
+        send(mut a,.Save)
+        let .Write(job) = a.todo[0].clone() else { assert false; return }
+        std.sys.Fs.write(path,b"scene 2 Root\nentity rotor body.mass=5")?
+        write_scene(mut a,job)
+        assert a.dirty() && std.sys.Fs.read_text(path)?.ends_with("mass=5")
+        assert engine.save(a.w).contains("body.mass=4")
+        send(mut a,.Undo)
+        assert !a.dirty() && engine.save(a.w).ends_with("mass=3")
+        std.sys.Fs.write(path,b"scene 2 Root\nentity rotor body.mass=3")?
+        send(mut a,.Redo)
+        write_scene(mut a,job)
+        assert !a.dirty() && std.sys.Fs.read_text(path)?.contains("body.mass=4")
+        a.run_line("set @rotor body.mass=6")
+        send(mut a,.Save)
+        let .Write(next) = a.todo[1] else { assert false; return }
+        write_scene(mut a,next)
+        assert !a.dirty() && std.sys.Fs.read_text(path)?.contains("body.mass=6")
+    }
+}
+
+test "BDSN mounted file conflicts survive session restore and tab switches" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        let path = "scenes/root.bdsn"
+        let child = "scenes/arm.bdsn"
+        std.sys.Fs.write(path,b"scene 2 Root\nmount left scenes/arm.bdsn")?
+        std.sys.Fs.write(child,b"scene 2 Arm\nentity rotor body.mass=2")?
+        let a = App.new()
+        open(mut a,path)
+        a.run_line("set @left/rotor body.mass=4")
+        let b = App.new()
+        let saved = session(mut a)
+        assert dependencies(mut b.w,saved)==""
+        assert restore(mut b,saved) && b.dirty()
+        std.sys.Fs.write(child,b"scene 2 Arm\nentity rotor body.mass=6")?
+        open(mut b,child)
+        queue_save(mut b,0,path,true)
+        let .Write(job) = b.todo[0].clone() else { assert false; return }
+        write_scene(mut b,job)
+        assert b.tabs.len()==2 && b.tab_dirty(0)
+        assert !std.sys.Fs.read_text(path)?.contains("patch")
+        assert std.sys.Fs.read_text(child)?.ends_with("mass=6")
+        b.switch(0)
+        assert answer(mut b,"origin @left/rotor body.mass").contains("body.mass=2")
+    }
+}
+
+test "BDSN origin preserves local references and reports their resolved scoped value" {
+    let a=App.new()
+    a.w.library.insert("scenes/m.bdsn","scene 2 Motor\nentity base\nentity arm parent.entity=@base")
+    a.open_tab("scenes/root.bdsn","scene 2 Root\nmount left scenes/m.bdsn")
+    let json = answer(mut a,"origin @left/arm parent.entity")
+    assert json.contains("parent.entity=@base") && json.contains("@left/base")
+    assert json.contains("scenes/m.bdsn")
+}
+
+test "BDSN three way merges queued dirty saves on different fields of the same entity" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        let path="scenes/test.bdsn"
+        std.sys.Fs.write(path,b"scene 2 S\nentity a body.mass=2 body.bounce=0.3")?
+        let a=App.new()
+        open(mut a,path)
+        a.run_line("set @a body.mass=4")
+        send(mut a,.Save)
+        let .Write(job)=a.todo[0].clone() else { assert false; return }
+        std.sys.Fs.write(path,b"scene 2 S\n// remote\nentity a body.mass=2 body.bounce=0.6")?
+        write_scene(mut a,job)
+        let text=std.sys.Fs.read_text(path)?
+        assert text.contains("body.mass=4") && text.contains("body.bounce=0.6") && text.contains("// remote")
+        assert !a.dirty() && a.h.done.len()==1
+        assert undo(mut a) && a.dirty()
+        assert engine.save(a.w).contains("body.bounce=0.6")
+        send(mut a,.Redo)
+        assert !a.dirty() && engine.save(a.w)==text
+        // A subsequent conflict compares against the successful save.
+        a.run_line("set @a body.mass=7")
+        std.sys.Fs.write(path,b"scene 2 S\nentity a body.mass=8 body.bounce=0.6")?
+        poll_scene(editor_project(),mut a)
+        assert a.dirty() && engine.save(a.w).contains("body.mass=7")
+        assert undo(mut a) && !a.dirty()
+    }
+}
+
+test "BDSN three way reload retains undo and redo through reordered links" {
+    let a=App.new()
+    a.open_text("root","scene 2 S\nentity a body.mass=2\nentity b\nentity c parent.entity=@a")
+    a.run_line("set @c parent.entity=@b")
+    a.run_line("set @a body.mass=5")
+    assert undo(mut a)
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 S\nentity b\nentity c parent.entity=@a\nentity a body.mass=2 body.bounce=0.6").ok
+    assert reload_fields(mut a,move next)==""
+    assert answer(mut a,"get @c").contains("parent.entity=@b")
+    send(mut a,.Redo)
+    assert answer(mut a,"get @a").contains("body.mass=5")
+    assert undo(mut a) && undo(mut a)
+    assert answer(mut a,"get @c").contains("parent.entity=@a")
+    assert answer(mut a,"get @a").contains("body.bounce=0.6")
+    assert !a.dirty()
+}
+
+test "BDSN three way rejects conflicting edits and combined cycles atomically" {
+    let a=App.new()
+    a.open_text("root","scene 2 S\nentity a body.mass=2\nentity b")
+    a.run_line("set @a body.mass=3")
+    let before=engine.save(a.w)
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 S\nentity a body.mass=4\nentity b").ok
+    let error=reload_fields(mut a,move next)
+    assert error.contains("field conflict") && error.contains("body.mass") && error.contains("external")
+    assert a.h.done.len()==1 && engine.save(a.w)==before
+    let other=App.new()
+    other.open_text("root","scene 2 S\nentity a parent\nentity b parent")
+    other.run_line("set @a parent.entity=@b")
+    let cycle=other.w.empty_like()
+    assert engine.load(mut cycle,"scene 2 S\nentity a parent\nentity b parent.entity=@a").ok
+    assert reload_fields(mut other,move cycle).contains("cycle")
+    assert other.dirty() && undo(mut other)
+}
+
+test "BDSN three way superseded history cannot overwrite an external field" {
+    let a=App.new()
+    a.open_text("root","scene 2 S\nentity a body.mass=2 body.bounce=0.3")
+    a.run_line("set @a body.mass=4 body.bounce=0.4")
+    send(mut a,.Save)
+    let .Write(job)=a.todo[0] else { assert false; return }
+    saved_job(mut a,job)
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 S\nentity a body.mass=8 body.bounce=0.4").ok
+    assert reload_fields(mut a,move next)==""
+    assert !a.dirty() && undo(mut a)
+    let info=answer(mut a,"get @a")
+    assert info.contains("body.mass=8") && info.contains("body.bounce=0.3")
+    send(mut a,.Redo)
+    assert !a.dirty()
+}
+
+test "BDSN three way identical edits converge and conflicting watch reports both sides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        let path="scenes/test.bdsn"
+        std.sys.Fs.write(path,b"scene 2 S\nentity a body.mass=2")?
+        let a=App.new()
+        open(mut a,path)
+        a.run_line("set @a body.mass=4")
+        std.sys.Fs.write(path,b"scene 2 S\nentity a body.mass=4")?
+        poll_scene(editor_project(),mut a)
+        assert !a.dirty() && undo(mut a) && a.dirty()
+        send(mut a,.Redo)
+        assert !a.dirty()
+        a.run_line("set @a body.mass=5")
+        std.sys.Fs.write(path,b"scene 2 S\nentity a body.mass=6")?
+        poll_scene(editor_project(),mut a)
+        let conflict=answer(mut a,"conflict")
+        assert conflict.contains("field conflict") && conflict.contains("4.0") && conflict.contains("5.0") && conflict.contains("6.0")
+        assert undo(mut a)
+        poll_scene(editor_project(),mut a)
+        assert answer(mut a,"conflict")=="none\n" && !a.dirty()
+        assert answer(mut a,"get @a").contains("body.mass=6")
+        assert a.h.undone.len()==0
+    }
+}
+
+test "BDSN structural undo keeps remote inserts and components" {
+    let a=App.new()
+    a.open_text("level","scene 2 L\nentity a body.mass=2\nentity b body.mass=3")
+    a.run_line("delete @b")
+    a.run_line("add @a hidden")
+    a.run_line("spawn \"Fresh\" body.mass=6")
+    let id=a.w.scene_id(a.sel[0])
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 L\nentity remote\nentity a body.mass=4 mesh\nentity b body.mass=3").ok
+    assert reload_fields(mut a,move next)==""
+    assert a.w.named(id) is .Some(_) && a.w.named("b") is .None
+    assert answer(mut a,"get @a").contains("hidden")
+    assert undo(mut a) && a.w.named(id) is .None
+    assert undo(mut a) && !answer(mut a,"get @a").contains("hidden")
+    assert undo(mut a) && a.w.named("b") is .Some(_)
+    assert !a.dirty() && a.w.named("remote") is .Some(_)
+    assert answer(mut a,"get @a").contains("mesh") && answer(mut a,"get @a").contains("body.mass=4")
+    for _i in 0..3 { send(mut a,.Redo) }
+    assert a.w.named(id) is .Some(_) && a.w.named("b") is .None
+    let check=a.w.empty_like()
+    assert engine.load(mut check,engine.save(a.w)).ok
+    assert check.named("remote") is .Some(_) && check.named(id) is .Some(_)
+}
+
+test "BDSN structural deletion versus local field, removal versus modification and pending links" {
+    for op in ["set @a body.mass=4","drop @a body","delete @a","set @b parent.entity=@a"] {
+        let a=App.new()
+        a.open_text("root","scene 2 L\nentity a body.mass=2\nentity b parent")
+        a.run_line(op)
+        let before=engine.save(a.w)
+        let next=a.w.empty_like()
+        let src=if op.starts_with("set") { "scene 2 L\nentity b parent" } else { "scene 2 L\nentity a body.mass=6\nentity b parent" }
+        assert engine.load(mut next,src).ok
+        assert reload_fields(mut a,move next).contains("conflict")
+        assert a.dirty() && engine.save(a.w)==before && undo(mut a)
+    }
+}
+
+test "BDSN structural pin reset and inherit survive unrelated reloads and undo" {
+    let a=App.new()
+    let source="scene 2 L\ntemplate t body.mass=4\nentity a :t\nentity b"
+    a.open_text("root",source)
+    let .Some(e)=a.w.named("a") else { assert false; return }
+    a.sel=[e]
+    let bit=engine.bit_of(engine.BODY)
+    let field=0u64
+    for f in a.w.fields(bit) { if f.name=="mass" { break }; field+=1 }
+    send(mut a,.BindField(bit,field,"="))
+    assert engine.save(a.w).contains("patch a body.mass=4")
+    assert answer(mut a,"origin @a body.mass").contains("\"mode\":\"override\"")
+    send(mut a,.Reset(bit,field))
+    assert engine.save(a.w).contains("~body.mass")
+    send(mut a,.BindField(bit,field,"^"))
+    assert engine.save(a.w).contains("^body.mass")
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 L\ntemplate t body.mass=7\nentity a :t\nentity b mesh").ok
+    assert reload_fields(mut a,move next)==""
+    assert answer(mut a,"get @a").contains("body.mass=7")
+    assert undo(mut a) && engine.save(a.w).contains("~body.mass")
+    assert !answer(mut a,"get @a").contains("body.mass=7")
+    send(mut a,.Redo)
+    assert answer(mut a,"get @a").contains("body.mass=7")
+}
+
+test "BDSN structural redo reserves IDs after an external insertion" {
+    let a=App.new()
+    a.open_text("root","scene 2 L\nentity a")
+    a.run_line("spawn \"Local\" body.mass=5")
+    let id=a.w.scene_id(a.sel[0])
+    assert undo(mut a)
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 L\nentity a\nentity external").ok
+    assert reload_fields(mut a,move next)==""
+    send(mut a,.Redo)
+    assert a.w.named("external") is .Some(_) && a.w.named(id) is .Some(_)
+    assert answer(mut a,"get @$id").contains("body.mass=5")
+    assert undo(mut a) && !a.dirty()
+}
+
+test "BDSN structural saved pin yields to subsequent disk edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        let path="scenes/test.bdsn"
+        std.sys.Fs.write(path,b"scene 2 S\ntemplate t body.mass=4\nentity a :t")?
+        let a=App.new()
+        open(mut a,path)
+        let .Some(e)=a.w.named("a") else { assert false; return }
+        a.sel=[e]
+        let bit=engine.bit_of(engine.BODY)
+        let field=0u64
+        for f in a.w.fields(bit) { if f.name=="mass" { break }; field+=1 }
+        send(mut a,.BindField(bit,field,"="))
+        send(mut a,.Save)
+        let .Write(job)=a.todo[0].clone() else { assert false; return }
+        write_scene(mut a,job)
+        assert !a.dirty() && std.sys.Fs.read_text(path)?.contains("patch a body.mass=4")
+        std.sys.Fs.write(path,b"scene 2 S\ntemplate t body.mass=4\nentity a :t\npatch a body.mass=6")?
+        assert a.reload_from(editor_project())==""
+        assert !a.dirty() && answer(mut a,"get @a").contains("body.mass=6")
+        assert engine.save(a.w)==std.sys.Fs.read_text(path)?
+    }
+}
+
+test "wide membership survives BDSN inspector history duplication and merge" {
+    let a=App.new()
+    for i in 0..110 {
+        let d=ecs.describe_type<Dial>()
+        d.path="test.Dial$i"
+        d.key="dial$i"
+        assert a.w.register(d)==""
+    }
+    let bit=a.w.lookup("dial109") ?? 0
+    assert bit>=128
+    a.open_text("wide","scene 2 Wide\nentity a dial109.speed=11 dial0.speed=12\nentity b")
+    let .Some(e)=a.w.named("a") else { assert false; return }
+    a.sel=[e]
+    assert a.w.has(e,bit) && !a.w.has(e,bit%64)
+    assert property_command(a,bit,0,true).contains("dial109.speed=11")
+    send(mut a,.FoldComp(bit))
+    assert a.shut.has(bit) && !a.shut.has(bit%64)
+    assert answer(mut a,"index dial109").contains("\"id\":\"a\"")
+    assert scene_schema(a.w).contains("dial109")
+    a.run_line("set @a dial109.speed=23")
+    let next=a.w.empty_like()
+    assert engine.load(mut next,"scene 2 Wide\nentity a dial109.speed=11 dial0.speed=17\nentity b").ok
+    assert reload_fields(mut a,move next)==""
+    assert answer(mut a,"get @a").contains("dial109.speed=23")
+    assert undo(mut a) && answer(mut a,"get @a").contains("dial0.speed=17")
+    a.run_line("drop @a dial109")
+    assert !a.w.has(e,bit) && a.w.has(e,0)
+    assert undo(mut a) && a.w.has(e,bit)
+    let check=a.w.empty_like()
+    assert engine.load(mut check,engine.save(a.w)).ok
+    assert engine.resolve(check,[],"with:dial109").len()==1
+    let copies=engine.duplicate(mut a.w,mut a.h,[e],false)
+    assert copies.len()==1 && a.w.has(copies[0],bit)
+    assert engine.record(a.w,engine.blanks(),copies[0]).contains("dial109.speed=11")
+    let commands=engine.Commands.new()
+    commands.remove_members(copies[0],ecs.single(bit))
+    commands.apply(mut a.w)
+    assert !a.w.has(copies[0],bit) && a.w.has(e,bit)
+}
+
+test "revision retention protects pins, recency and unrelated files" {
+    provide { std.sys.MemFs } {
+        let w=ecs.World.new<engine.Table>()
+        let ids:Vec<str>=[]
+        for i in 0..5 {
+            let text="scene 2 S\nentity e$i"
+            let id=revision_of(scene_guard(w),text)
+            assert remember(w,text,id)
+            ids.push(id)
+        }
+        assert pin_revision(ids[0],true)
+        std.sys.Fs.write(".bodot/bases/notes",b"keep")?
+        assert retain(ids[2],2)
+        let probe=w.empty_like()
+        assert recall(mut probe,ids[0]) && recall(mut probe,ids[2]) && recall(mut probe,ids[4])
+        assert !recall(mut probe,ids[1]) && !recall(mut probe,ids[3])
+        assert pin_revision(ids[0],false)
+        assert retain(ids[4],1) && !recall(mut probe,ids[0])
+        assert !pin_revision("../notes",true)
+        assert std.sys.Fs.read_text(".bodot/bases/notes")?=="keep"
+    }
+}

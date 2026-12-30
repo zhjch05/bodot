@@ -1,0 +1,112 @@
+namespace bodot
+
+@derive(std.Json)
+struct FieldLayer {
+    file: str, line: u64, record: str, target: str, token: str, action: str,
+}
+
+@derive(std.Json)
+struct FieldOrigin {
+    id: str, field: str, value: str, revision: str,
+    mode: str, chain: Vec<FieldLayer>,
+}
+
+/// Chain order follows resolution, even when inherited records precede an
+/// entity in another file. A bare component supplies defaults only on addition.
+fn field_origin(w: ecs.World<engine.Table>, path: str, target: str, key: str) -> str {
+    if !target.starts_with("@") || w.document.source=="" { return "" }
+    let id = target[1..target.len].clone()
+    let .Some(e) = w.named(id) else { return "" }
+    let dot = key.find(".") ?? key.len
+    if dot==key.len { return "" }
+    let component = key[0..dot].clone()
+    let .Some(bit) = w.lookup(component) else { return "" }
+    let fields = w.fields(bit)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if key!="$component.${f.name}" { continue }
+        let .Some(v) = ecs.World.get(w,e,bit,i) else { return "" }
+        let value = if v is .Link { e: to } && w.alive(to) { "@${w.scene_id(to)}" } else { engine.show_field(f,v) }
+        let chain: Vec<FieldLayer> = []
+        let present = false
+        let mode = "inherited"
+        for step in w.document.rows[e.ix.to_u64()].trace {
+            let word = step.token
+            let drop = word=="-$component"
+            let exact = word.starts_with("$key=") || word=="~$key" || word=="^$key"
+            let member = word==component || word.starts_with("$component.") || word.starts_with("~$component.") || word.starts_with("^$component.")
+            if !drop && !member { continue }
+            if drop || exact || !present {
+                let file = if step.file=="scene" { path.clone() } else { step.file.clone() }
+                let action = if drop { "remove" } else if !exact { "default" }
+                    else if word.starts_with("^") { "inherit" }
+                    else if word.starts_with("~") { "reset" } else { "set" }
+                if step.file=="scene" && step.record!="template" {
+                    mode=if action=="set" { "override" } else if action=="inherit" { "inherited" } else { action.clone() }
+                }
+                chain.push(FieldLayer { file,line:step.line,record:step.record.clone(),
+                    target:step.target.clone(),token:word.clone(),action })
+            }
+            present = !drop
+        }
+        if !present {
+            chain.push(FieldLayer { action:"default",file:"schema",line:0,record:"default",target:component.clone(),token:key.clone() })
+        }
+        return std.json.encode(FieldOrigin { id,mode,field:key.clone(),value,revision:revision_of(scene_guard(w),w.document.source),chain })
+    }
+    ""
+}
+
+/// Inspect exactly the document a save would publish, including undo/redo.
+fn live_origin(a: App, target: str, key: str) -> str {
+    let text = engine.save(a.w)
+    if text==a.w.document.source { return field_origin(a.w,a.path,target,key) }
+    let probe = a.w.empty_like()
+    if !engine.load(mut probe,text).ok { return "" }
+    field_origin(probe,a.path,target,key)
+}
+
+/// Resolve inheritance through the same loader as disk edits. The transaction
+/// stores the policy even when the numeric value remains unchanged.
+fn bind_field(mut a:App,bit:u64,field:u64,mode:str) {
+    if a.mode!=.Edit || a.sel.len()==0 { return }
+    a.settle_agent()
+    a.commit()
+    let info=a.w.fields(bit)[field]
+    let key="${a.w.key(bit)}.${info.name}"
+    let tokens:Vec<str>=[]
+    let patch=std.text.Builder.new()
+    for e in a.sel {
+        let .Some(value)=ecs.World.get(a.w,e,bit,field) else { return }
+        let word=if mode=="=" { "$key=${literal(a.w,info,value)}" } else { "$mode$key" }
+        patch.push_line("patch ${a.w.scene_id(e)} $word")
+        tokens.push(word)
+    }
+    let probe=a.w.empty_like()
+    let loaded=engine.load(mut probe,engine.merge_edits(engine.save(a.w),patch.finish()))
+    if !loaded.ok { a.tell(.Bad,loaded.text); return }
+    a.h.begin("Change source for $key",.User)
+    for i in 0..a.sel.len() {
+        let e=a.sel[i]
+        let .Some(other)=probe.named(a.w.scene_id(e)) else { a.h.rollback(mut a.w); return }
+        let .Some(v)=ecs.World.get(probe,other,bit,field) else { a.h.rollback(mut a.w); return }
+        let .Some(value)=relocate(probe,a.w,v) else { a.h.rollback(mut a.w); return }
+        if !a.h.set(mut a.w,e,bit,field,value) { a.h.rollback(mut a.w); return }
+        a.h.bind(mut a.w.document,e,bit,field,tokens[i])
+    }
+    a.commit()
+}
+
+/// Replay policies against today's template after traversing rebased history.
+fn refresh_bindings(mut w:ecs.World<engine.Table>) {
+    if w.document.bindings.len()==0 { return }
+    let probe=w.empty_like()
+    if !engine.load(mut probe,engine.save(w)).ok { return }
+    let bindings=w.document.bindings.clone()
+    for b in bindings {
+        if b.token=="" || !w.alive(b.e) { continue }
+        let .Some(other)=probe.named(w.scene_id(b.e)) else { continue }
+        let .Some(value)=ecs.World.get(probe,other,b.bit,b.field) else { continue }
+        if relocate(probe,w,value) is .Some(v) { let _=ecs.World.set(mut w,b.e,b.bit,b.field,v) }
+    }
+}

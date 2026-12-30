@@ -1,0 +1,78 @@
+namespace engine
+
+@derive(Copy, std.Default, ecs.Reflect)
+struct DialValue { speed: f32 = 95.0 }
+
+test "scene v2 typed authoring, forward links, patches, undo and stable round trips" {
+    let scene = Scene.new("pair")
+    scene.add(SceneEntity.new("left","L").with(DialValue { speed: -95.0 }).parent("base"))
+    scene.add(SceneEntity.new("base","Stand").with(Transform {}))
+    let w = ecs.World.new<Table>()
+    assert scene.instantiate(mut w).ok
+    assert save(w) == scene.text()
+    let .Some(left) = w.named("left") else { assert false; return }
+    assert parent_of(w,left) == (w.named("base") ?? ecs.NONE)
+    let h = ecs.History.new()
+    assert run(mut w,mut h,[],"set @left dialvalue.speed=70").ok
+    h.commit()
+    let saved = save(w)
+    assert saved.contains("patch left dialvalue.speed=70")
+    assert h.undo(mut w) && save(w) == scene.text()
+    assert load(mut w,saved).ok && save(w) == saved
+    assert w.component(left,DialValue {}) is .Some(d) && d.speed == 70.0
+}
+
+test "scene v2 scoped mounts, inherited overrides, validation and atomic failure" {
+    let w = ecs.World.new<Table>()
+    w.library.insert("arm.bdsn","scene 2 Arm\nentity tip \"Tip\" parent.entity=@base\nentity base \"Base\" body")
+    let source = "scene 2 Test\nmount a arm.bdsn\nmount b arm.bdsn\npatch a/base body.mass=3\ntemplate static body.mass=0 hidden\nentity other \"Other\" :static -hidden\n"
+    assert load(mut w,source).ok && w.len()==5
+    let .Some(e) = w.named("b/tip") else { assert false; return }
+    assert parent_of(w,e) == (w.named("b/base") ?? ecs.NONE)
+    assert save(w) == source && resolve(w,[],"with:hidden").len() == 0
+    for invalid in ["entity x\nentity x","entity x body.miss=0","entity x parent.entity=@x","entity x parent.entity=@missing","patch x body","mount s missing","entity x body.mass=1 body.mass=2"] {
+        assert !load(mut w,"scene 2 Bad\n$invalid").ok && save(w)==source
+    }
+}
+
+test "scene v2 saves sparse default resets, markers, names and recycled slots" {
+    let w = ecs.World.new<Table>()
+    let source = "scene 2 Level\n// untouched\ntemplate model body.mass=3 hidden\nentity a \"A\" :model\nentity b \"B\""
+    assert load(mut w,source).ok
+    let h = ecs.History.new()
+    assert batch(mut w,mut h,[],["set @a body.mass=1 name.text=\"New A\"","drop @a hidden","delete @b","spawn \"New B\" body"].to_vec()).ok
+    let changed = save(w)
+    assert changed.starts_with(source) && changed.contains("~body.mass") && changed.contains("-hidden")
+    assert w.named("b") is .None
+    let .Some(newbie) = w.at(1) else { assert false; return }
+    let key = w.scene_id(newbie)
+    assert key != "b" && w.named(key) == .Some(newbie)
+    let other = w.empty_like()
+    assert load(mut other,changed).ok && save(other)==changed
+    assert other.named(key) is .Some(_) && other.named("b") is .None
+    assert expand_scene(other)==expand_scene(w)
+    assert h.undo(mut w) && save(w)==source
+    assert h.redo(mut w) && save(w)==changed
+}
+
+test "scene v2 rejects missing, cyclic, ambiguous and out of range data" {
+    let w = ecs.World.new<Table>()
+    w.library.insert("a","scene 2 A\nmount b b")
+    w.library.insert("b","scene 2 B\nmount a a")
+    for line in ["mount root a","entity a body.mass=-3","entity x parent.entity=#1","entity x \"open","entity y body.mass=NaN","entity a mesh.shape=0.3","entity x body.mass=1234"] {
+        assert !load(mut w,"scene 2 Test\n$line").ok && w.len()==0
+    }
+}
+
+test "BDSN revises a local patch without rewriting templates or unrelated tokens" {
+    let src = "scene 2 R\ntemplate base body.mass=1\nentity x :base\n// local\n  patch x  name.text=\"body.mass=2\" body.mass=2\n"
+    let edited = merge_edits(src,"patch x body.mass=4")
+    assert edited == "scene 2 R\ntemplate base body.mass=1\nentity x :base\n// local\n  patch x  name.text=\"body.mass=2\" body.mass=4\n"
+    assert merge_edits(edited,"patch x body.mass=2")==src
+    let w = ecs.World.new<Table>()
+    assert load(mut w,src).ok
+    let h = ecs.History.new()
+    assert run(mut w,mut h,[],"set @x body.mass=4").ok
+    assert save(w)==merge_edits(src,"patch x body.mass=4.0")
+    assert merge_edits(src,"patch x -body").starts_with(src)
+}

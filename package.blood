@@ -1,0 +1,7 @@
+Package {
+    name: "studio"
+    src: "app"
+    entry: "studio.main"
+    deps: [Dep { name: "bodot", allow_ffi: true }]
+    ffi: Ffi {}
+}

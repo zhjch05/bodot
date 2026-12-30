@@ -1,0 +1,37 @@
+/// A column that knows when it was last written.
+///
+/// Its rows are sealed: outside this package the only way to change one is `edit`, which stamps the
+/// column. So no system, script or tool can change something and forget to say so, and whoever
+/// keeps a copy of a column (physics, the GPU, a parent's children) can trust an unchanged stamp.
+namespace ecs
+
+/// One component of every row of a table.
+pub struct Col<C> { priv rows: Vec<C>, priv at: u64 }
+
+pub fn Col.new<C>() -> Col<C> { Col<C> { rows: [], at: 0 } }
+
+/// Every row, to read.
+@inline pub fn Col.all<C>(c: Col<C>) -> [C] { c.rows.view_of() }
+
+@inline pub fn Col.len<C>(c: Col<C>) -> u64 { c.rows.len() }
+
+/// Every row, to write. Counts as a change to the whole column, so call it once before a loop and
+/// not at all when there is nothing to write.
+@inline pub fn Col.edit<C>(mut c: Col<C>) -> [C] {
+    c.at = later(c.at)
+    c.rows.view_of_mut()
+}
+
+/// Equal stamps mean equal values, also between copies of a world. For `Head.ids` that is which
+/// entity sits in which row. Adding, removing and moving rows stamps `ids` alone.
+@inline pub fn Col.stamp<C>(c: Col<C>) -> u64 { c.at }
+
+/// A stamp after `t`. It is a time, not a count: two copies of a world that go separate ways would
+/// count alike, but they are not changed at the same moment.
+@inline priv fn later(t: u64) -> u64 { std.num.max(t + 1, std.perf.now_ns()) }
+
+/// Exchange two column handles without touching row data or change stamps.
+pub fn exchange<C: std.Storable>(mut a: Col<C>, mut b: Col<C>) {
+    let temp = std.mem.replace(mut a, Col.new<C>())
+    a = std.mem.replace(mut b, move temp)
+}

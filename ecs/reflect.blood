@@ -1,0 +1,248 @@
+/// `@derive(ecs.Reflect)`: field-level reflection for plain component structs, and `@derive(ecs.Prop)`
+/// for enums inside them.
+namespace ecs
+
+/// `@ecs.Reflect(min: "0", max: "1", color: true)` on a component field.
+pub struct ReflectAttrs {
+    pub min: str = "",
+    pub max: str = "",
+    pub color: bool = false,
+    pub leaf: bool = false,
+    pub doc: str = "",
+}
+
+@deriver(ecs.derive_reflect, attrs: ecs.ReflectAttrs, uses: [ecs.Prop, ecs.qualify, ecs.make_field, ecs.join, ecs.nothing])
+pub trait Reflect {
+    fn type_name() -> str
+    fn type_path() -> str
+    fn fields() -> Vec<Field>
+    fn get(c: Self, at: u64) -> Value
+    fn set(mut c: Self, at: u64, v: Value) -> bool
+}
+
+/// Called by derived code; bounds are strings in attributes and numbers here.
+pub fn make_field(name: str, kind: Kind, color: bool, min: str, max: str, doc: str, choices: Vec<str>) -> Field {
+    Field {
+        name: name.clone(),
+        kind: if color { .Color } else { kind },
+        min: parse_f32(min).unwrap_or(-1000000.0),
+        max: parse_f32(max).unwrap_or(1000000.0),
+        doc: doc.clone(),
+        choices: choices.clone(),
+    }
+}
+
+/// Called by derived code: one list after the other.
+pub fn join(a: Vec<Field>, b: Vec<Field>) -> Vec<Field> {
+    let out = a.clone()
+    for f in b { out.push(f.clone()) }
+    out
+}
+
+/// Called by derived code: the settings of variant `name`, which holds a `C`.
+pub fn parts_of<C: Reflect + std.Default>(name: str) -> Vec<Field> {
+    let out = Reflect.fields<C>()
+    let start = std.Default.default<C>()
+    for i in 0..out.len() { out[i].when = name.clone(); out[i].base = .Some(Reflect.get(start, i)) }
+    out
+}
+
+pub fn read_all<C: Reflect>(c: C) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for i in 0..Reflect.fields<C>().len() { out.push(Reflect.get(c, i)) }
+    out
+}
+
+/// `c` with the settings `x` carries, if any.
+pub fn filled<C: Reflect + std.Clone + std.Storable>(c: C, x: Value) -> C {
+    let out = c.clone()
+    if x is .Pick { parts, .. } { for i in 0..parts.len() { let _ = Reflect.set(mut out, i, parts[i]) } }
+    out
+}
+
+/// Whether setting `at` accepts `x`, and `c` with it written.
+pub fn takes<C: Reflect + std.Clone + std.Storable>(c: C, at: u64, x: Value) -> bool { let out = c.clone(); Reflect.set(mut out, at, x) }
+pub fn with_part<C: Reflect + std.Clone + std.Storable>(c: C, at: u64, x: Value) -> C { let out = c.clone(); let _ = Reflect.set(mut out, at, x); out }
+
+/// Called by derived code, which cannot spell a bare variant.
+pub fn nothing() -> Value { .Absent }
+pub fn pick_kind() -> Kind { .Pick }
+pub fn count_of<C: Reflect>() -> u64 { Reflect.fields<C>().len() }
+
+/// Whether `x` names variant `name`.
+pub fn is_pick(x: Value, name: str) -> bool { if x is .Pick { name: n, .. } { n == name } else { false } }
+
+/// Emits `Prop` for an enum of unit variants and variants holding one reflected struct.
+@budget(max_steps: 2000000)
+pub fn derive_prop(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { variants, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "ecs.Prop derives for an enum; write it by hand for anything else" }
+    }
+    let value = std.meta.declared_use(s, "ecs.Value")?
+    let kind = std.meta.declared_use(s, "ecs.pick_kind")?
+    let refl = std.meta.declared_use(s, "ecs.Reflect")?
+    let dflt = std.meta.declared_use(s, "std.Default")?
+    let parts_of_ = std.meta.declared_use(s, "ecs.parts_of")?
+    let join_ = std.meta.declared_use(s, "ecs.join")?
+    let read_ = std.meta.declared_use(s, "ecs.read_all")?
+    let filled_ = std.meta.declared_use(s, "ecs.filled")?
+    let takes_ = std.meta.declared_use(s, "ecs.takes")?
+    let with_ = std.meta.declared_use(s, "ecs.with_part")?
+    let is_ = std.meta.declared_use(s, "ecs.is_pick")?
+    let none_ = std.meta.declared_use(s, "ecs.nothing")?
+    let count_ = std.meta.declared_use(s, "ecs.count_of")?
+    let b = std.meta.builder(s)
+    let v = std.meta.param(mut b, 0)
+    let at = std.meta.param(mut b, 1)
+    let x1 = std.meta.param(mut b, 1)
+    let x2 = std.meta.param(mut b, 2)
+    let names: Vec<std.meta.Expr> = []
+    let lists: std.meta.Expr = quote { [] }
+    let reads: Vec<std.meta.MatchArm> = []
+    let gets: Vec<std.meta.MatchArm> = []
+    let puts: Vec<std.meta.MatchArm> = []
+    let write: std.meta.Expr = quote { false }
+    // Settings before those of the current variant, as an expression: sizes are not known here.
+    let before: std.meta.Expr = quote { 0u64 }
+    for c in variants {
+        let low = std.text.lower(c.name)
+        names.push(quote { $(low) })
+        if c.fields.len() == 0 {
+            let p1 = std.meta.variant_bind_pat(mut b, s.target, c.name, "", [])
+            reads.push(std.meta.arm(mut b, p1, quote { $value.Pick { name: $(low), parts: [] } }))
+            let made = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: c.name.clone(), fields: [] })
+            write = quote { if $is_($x1, $(low)) { $v = $made; true } else { $write } }
+            continue
+        }
+        if c.fields.len() != 1 || !c.positional {
+            fail std.meta.Refused { field: c.name.clone(), reason: "a variant holds nothing or one struct, as in `Hinge(Hinge)`" }
+        }
+        let ty = c.fields[0].ty
+        lists = quote { $join_($lists, $parts_of_::<$(ty)>($(low))) }
+        let p1 = std.meta.variant_bind_pat(mut b, s.target, c.name, "it", c.fields)
+        let it1 = std.meta.local(mut b, "it0")
+        reads.push(std.meta.arm(mut b, p1, quote { $value.Pick { name: $(low), parts: $read_($it1) } }))
+        let p2 = std.meta.variant_bind_pat(mut b, s.target, c.name, "it", c.fields)
+        let it2 = std.meta.local(mut b, "it0")
+        gets.push(std.meta.arm(mut b, p2, quote { if $at >= $before && $at < $before + $count_::<$(ty)>() { $refl.get($it2, $at - $before) } else { $none_() } }))
+        let p3 = std.meta.variant_bind_pat(mut b, s.target, c.name, "it", c.fields)
+        let it3 = std.meta.local(mut b, "it0")
+        let k = quote { $at - $before }
+        let changed = std.meta.positional_variant(mut b, s.target, c.name, [std.meta.FieldInit { name: "0", value: quote { $with_($it3, $k, $x2) } }])
+        puts.push(std.meta.arm(mut b, p3, quote {
+            if $at < $before || $at >= $before + $count_::<$(ty)>() || !$takes_($it3, $k, $x2) { false } else { $v = $changed; true }
+        }))
+        // Naming the variant that is already there keeps its settings.
+        let p4 = std.meta.variant_bind_pat(mut b, s.target, c.name, "it", c.fields)
+        let it4 = std.meta.local(mut b, "it0")
+        let w4 = std.meta.wild_pat(mut b)
+        let from: Vec<std.meta.MatchArm> = [
+            std.meta.arm(mut b, p4, quote { $filled_($it4, $x1) }),
+            std.meta.arm(mut b, w4, quote { $filled_($dflt.default::<$(ty)>(), $x1) }),
+        ]
+        let made = std.meta.positional_variant(mut b, s.target, c.name, [std.meta.FieldInit { name: "0", value: quote { match $v { ..$from } } }])
+        write = quote { if $is_($x1, $(low)) { $v = $made; true } else { $write } }
+        before = quote { $before + $count_::<$(ty)>() }
+    }
+    let w1 = std.meta.wild_pat(mut b)
+    gets.push(std.meta.arm(mut b, w1, quote { $none_() }))
+    let w2 = std.meta.wild_pat(mut b)
+    puts.push(std.meta.arm(mut b, w2, quote { false }))
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "kind", overflow: .Default, body: quote { $kind() } },
+        std.meta.ImplFn { name: "read", overflow: .Default, body: quote { match $v { ..$reads } } },
+        std.meta.ImplFn { name: "write", overflow: .Default, body: write },
+        std.meta.ImplFn { name: "choices", overflow: .Default, body: quote { [..$names] } },
+        std.meta.ImplFn { name: "parts", overflow: .Default, body: lists },
+        std.meta.ImplFn { name: "part", overflow: .Default, body: quote { match $v { ..$gets } } },
+        std.meta.ImplFn { name: "put_part", overflow: .Default, body: quote { match $v { ..$puts } } },
+    ])
+}
+
+/// Struct groups contribute their leaves in declaration order. A path is
+/// both the persistent scene key and the inspector label.
+struct Leaf { field: std.meta.Field, path: str, place: std.meta.Expr, prefix: str }
+
+priv fn leaves(s: std.meta.Schema, mut b: std.meta.Builder, mut out: Vec<Leaf>, fields: Vec<std.meta.Field>, base: std.meta.Expr, prefix: str) fails { std.meta.Refused } {
+    for f in fields {
+        let path = "$prefix${f.name}"
+        let place = std.meta.field_expr(mut b, base, f.name)
+        if s.types[f.ty.id] is .Named { def, args } {
+            let group = std.meta.def_info(s, def)
+            if args.len() == 0 && group.path != "math.Vec3" && group.path != "math.Quat" && group.path != "ecs.Entity" && !std.meta.attr_bool(f.attrs, "leaf")? {
+                if group.shape is .Struct { fields: children, .. } {
+                    leaves(s, mut b, mut out, children, place, "$path.")?
+                    continue
+                }
+            }
+        }
+        if f.may_borrow { fail std.meta.Refused { field: path.clone(), reason: "a stored component field must own its data, use an owned type instead of a view" } }
+        out.push(Leaf { field: f.clone(), path, place, prefix: prefix.clone() })
+    }
+}
+
+pub fn qualify(prefix: str, move fields: Vec<Field>) -> Vec<Field> {
+    if prefix != "" {
+        for i in 0..fields.len() { fields[i].name = "$prefix${fields[i].name}" }
+    }
+    move fields
+}
+
+/// Emits `Reflect` by delegating every field to its type's `Prop` impl.
+@budget(max_steps: 2000000)
+pub fn derive_reflect(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "ecs.Reflect needs a struct" }
+    }
+    let prop = std.meta.declared_use(s, "ecs.Prop")?
+    let none_ = std.meta.declared_use(s, "ecs.nothing")?
+    let mk = std.meta.declared_use(s, "ecs.make_field")?
+    let join_ = std.meta.declared_use(s, "ecs.join")?
+    let b = std.meta.builder(s)
+    let c = std.meta.param(mut b, 0)
+    let at = std.meta.param(mut b, 1)
+    let v = std.meta.param(mut b, 2)
+    let infos: Vec<std.meta.Expr> = []
+    let gets: Vec<std.meta.MatchArm> = []
+    let sets: Vec<std.meta.MatchArm> = []
+    let qualify_ = std.meta.declared_use(s, "ecs.qualify")?
+    let flat: Vec<Leaf> = []
+    leaves(s, mut b, mut flat, fields, c, "")?
+    for i in 0..flat.len() {
+        let f = flat[i].field
+        let place = flat[i].place
+        let path = flat[i].path
+        let ty = f.ty
+        let doc = std.meta.attr_str(f.attrs, "doc", f.doc)?
+        let lo = std.meta.attr_str(f.attrs, "min", "")?
+        let hi = std.meta.attr_str(f.attrs, "max", "")?
+        let color = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "color")?)
+        infos.push(quote { $mk($path, $prop.kind::<$(ty)>(), $color, $lo, $hi, $doc, $prop.choices::<$(ty)>()) })
+        let gp = std.meta.push_pat(mut b, .U64 { value: i })
+        gets.push(std.meta.arm(mut b, gp, quote { $prop.read($place) }))
+        let sp = std.meta.push_pat(mut b, .U64 { value: i })
+        sets.push(std.meta.arm(mut b, sp, quote { $prop.write(mut $place, $v) }))
+    }
+    // Past the end come the settings of an enum in the last field.
+    let (past, put, all) = if flat.len() > 0 {
+        let last = flat[flat.len() - 1]
+        let place = last.place
+        let prefix = last.prefix
+        let ty = last.field.ty
+        let n = std.meta.u64_lit(mut b, flat.len())
+        (quote { $prop.part($place, $at - $n) }, quote { $prop.put_part(mut $place, $at - $n, $v) }, quote { $join_([..$infos], $qualify_($prefix, $prop.parts::<$(ty)>())) })
+    } else { (quote { $none_() }, quote { false }, quote { [..$infos] }) }
+    let w1 = std.meta.wild_pat(mut b)
+    gets.push(std.meta.arm(mut b, w1, past))
+    let w2 = std.meta.wild_pat(mut b)
+    sets.push(std.meta.arm(mut b, w2, put))
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "type_name", overflow: .Default, body: quote { $(info.name) } },
+        std.meta.ImplFn { name: "type_path", overflow: .Default, body: quote { $(info.path) } },
+        std.meta.ImplFn { name: "fields", overflow: .Default, body: all },
+        std.meta.ImplFn { name: "get", overflow: .Default, body: quote { match $at { ..$gets } } },
+        std.meta.ImplFn { name: "set", overflow: .Default, body: quote { match $at { ..$sets } } },
+    ])
+}

@@ -1,0 +1,484 @@
+namespace rigid
+
+priv const DT: f32 = 0.008333334
+priv fn within(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+priv fn put_in(mut s: Space, mode: Mode, kind: Kind, half: math.Vec3, at: math.Vec3, q: math.Quat) -> u32 {
+    let b = s.add_body(Body { mode, mass: 1.0 }, at, q)
+    let _ = s.add_part(Part { body: b, shape: Shape { kind, half }, tag: b })
+    s.weigh(b)
+    b
+}
+priv fn cube(mut s: Space, x: f32, y: f32, z: f32) -> u32 { put_in(mut s, .Free, .Box, v3(0.5, 0.5, 0.5), v3(x, y, z), math.Quat.IDENTITY) }
+priv fn run(mut s: Space, seconds: f32) needs { std.tasks.Tasks } { for _i in 0..(seconds / DT + 0.5).to_u64() { s.step(DT) } }
+priv fn at_(s: Space, b: u32) -> math.Vec3 { s.bodies[b.to_u64()].place().0 }
+
+test "falling, landing and bouncing" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let b = put_in(mut s, .Free, .Ball, v3(0.5, 0.5, 0.5), v3(0.0, 5.5, 0.0), math.Quat.IDENTITY)
+    let c = put_in(mut s, .Free, .Ball, v3(0.5, 0.5, 0.5), v3(5.0, 5.5, 0.0), math.Quat.IDENTITY)
+    s.parts[s.bodies[c.to_u64()].parts[0].to_u64()].bounce = 0.5
+    run(mut s, 0.5)
+    assert within(at_(s, b).y, 5.5 - 0.5 * 9.81 * 0.25, 0.02)
+    let top: f32 = 0.0
+    for _i in 0..180 { s.step(DT); if s.bodies[c.to_u64()].v.y > 0.0 || top > 0.0 { top = fmax(top, at_(s, c).y) } }
+    // Half the speed back is a quarter of the height.
+    assert within(top - 0.5, 1.25, 0.08)
+    run(mut s, 4.0)
+    assert within(at_(s, b).y, 0.5, 0.005) && within(at_(s, c).y, 0.5, 0.005)
+    assert s.is_asleep(b) && s.is_asleep(c)
+} }
+
+test "friction holds below its angle and slides above it" { provide { std.tasks.PoolTasks } {
+    for deg in [20.0f32, 35.0] {
+        let s = Space.new()
+        s.ground = false
+        let a = deg * 0.017453293
+        let q = math.Quat.from_rotation_z(a)
+        let _ = put_in(mut s, .Fixed, .Box, v3(50.0, 0.5, 5.0), rot(q, v3(0.0, -0.5, 0.0)), q)
+        let b = put_in(mut s, .Free, .Box, v3(0.5, 0.25, 0.5), rot(q, v3(20.0, 0.25, 0.0)), q)
+        run(mut s, 1.0)
+        let slid = 20.0 - unrot(q, at_(s, b)).x
+        let want = if deg < 26.0 { 0.0 } else { 0.5 * 9.81 * (std.f32.sin(a) - 0.5 * std.f32.cos(a)) }
+        if !within(slid, want, 0.03) { assert "$deg $slid $want" == "" }
+    }
+} }
+
+test "a pushed ball ends up rolling" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let b = put_in(mut s, .Free, .Ball, v3(0.5, 0.5, 0.5), v3(0.0, 0.5, 0.0), math.Quat.IDENTITY)
+    s.bodies[b.to_u64()].v = v3(7.0, 0.0, 0.0)
+    run(mut s, 2.0)
+    // Sliding turns into rolling at five sevenths of the speed.
+    let k = s.bodies[b.to_u64()]
+    if !(within(k.v.x, 5.0, 0.05) && within(k.w.z, -10.0, 0.15)) { assert "${k.v.x} ${k.w.z}" == "" }
+} }
+
+test "a tall stack stands, sleeps, and wakes when its foot goes" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let ids: Vec<u32> = []
+    for i: u64 in 0..12 { ids.push(cube(mut s, 0.0, 0.5 + i.to_f32(), 0.0)) }
+    run(mut s, 4.0)
+    for i in 0..12 { let p = at_(s, ids[i]); if !(within(p.y, 0.5 + i.to_f32(), 0.03) && std.f32.abs(p.x) + std.f32.abs(p.z) < 0.02) { assert "$i ${p.x} ${p.y} ${p.z}" == "" } }
+    assert s.counts.awake == 0 || s.is_asleep(ids[11])
+    s.remove_body(ids[0])
+    run(mut s, 3.0)
+    assert at_(s, ids[11]).y < 10.7
+} }
+
+test "a heavy box on light ones, and a pyramid" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let _ = cube(mut s, 0.0, 0.5, 0.0)
+    let _ = cube(mut s, 0.0, 1.5, 0.0)
+    let h = cube(mut s, 0.0, 2.5, 0.0)
+    s.bodies[h.to_u64()].mass = 30.0
+    s.weigh(h)
+    let top: u32 = 0
+    for r: u64 in 0..15 { for c in 0..15 - r { top = cube(mut s, 10.0 + c.to_f32() * 1.02 + r.to_f32() * 0.51, 0.5 + r.to_f32(), 0.0) } }
+    run(mut s, 5.0)
+    if !within(at_(s, h).y, 2.5, 0.12) { assert "heavy ${at_(s, h).y}" == "" }
+    if !within(at_(s, top).y, 14.5, 0.06) { assert "top ${at_(s, top).y}" == "" }
+} }
+
+test "every shape comes to rest on the ground and on a slab" { provide { std.tasks.PoolTasks } {
+    for ground in [true, false] {
+        let s = Space.new()
+        s.ground = ground
+        if !ground { let _ = put_in(mut s, .Fixed, .Box, v3(40.0, 1.0, 40.0), v3(0.0, -1.0, 0.0), math.Quat.IDENTITY) }
+        let pts: Vec<math.Vec3> = []
+        for i: u64 in 0..200 { let a = i.to_f32(); pts.push(mul(unit_or(v3(std.f32.sin(a * 1.3), std.f32.cos(a * 2.1), std.f32.sin(a * 0.7 + 1.0)), math.Vec3.X), 0.5)) }
+        let ids: Vec<u32> = []
+        let hull = s.solids.len().to_u32()
+        s.solids.push(Solid.hull(pts.view_of()))
+        for i: u64 in 0..24 {
+            let kinds = [Kind.Capsule, .Box, .Cylinder, .Cone, .Hull, .Ball]
+            let a = i.to_f32()
+            let b = s.add_body(Body { turn_drag: 0.2 }, v3(a * 1.6 - 19.0, 2.0, 0.0), turned(math.Quat.IDENTITY, v3(a, a * 0.7, a * 1.9)))
+            let _ = s.add_part(Part { body: b, shape: Shape { kind: kinds[i % 6], half: v3(0.3, 0.4, 0.3), solid: hull }, roll: 0.05 })
+            s.weigh(b)
+            ids.push(b)
+        }
+        run(mut s, 8.0)
+        for i in 0..24 {
+            let k = s.bodies[ids[i].to_u64()]
+            let p = s.parts[k.parts[0].to_u64()]
+            let w = placed(s, p)
+            let lo = bounds_at(s.solids, p.shape, w.p, w.q).lo.y
+            if p.shape.kind == .Hull || p.shape.kind == .Cone { lo = 1.0e9; for v in s.solids[p.shape.solid.to_u64()].hull.verts { lo = fmin(lo, add(w.p, rot(w.q, v)).y) } }
+            if !(within(lo, 0.0, 0.012)) || len(k.v) > 0.3 { assert "$ground $i low $lo v ${len(k.v)}" == "" }
+        }
+    }
+} }
+
+test "bullets do not pass thin walls" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let _ = put_in(mut s, .Fixed, .Box, v3(0.02, 5.0, 5.0), v3(0.0, 5.0, 0.0), math.Quat.IDENTITY)
+    let a = put_in(mut s, .Free, .Ball, v3(0.1, 0.1, 0.1), v3(-10.0, 2.0, 0.0), math.Quat.IDENTITY)
+    let b = put_in(mut s, .Free, .Box, v3(0.1, 0.1, 0.1), v3(-10.0, 2.0, 2.0), math.Quat.IDENTITY)
+    s.bodies[a.to_u64()].v = v3(400.0, 0.0, 0.0)
+    s.bodies[b.to_u64()].v = v3(150.0, 0.0, 0.0)
+    run(mut s, 1.0)
+    assert at_(s, a).x < 0.0 && at_(s, b).x < 0.0
+} }
+
+test "a pendulum keeps its length and most of its swing" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.ground = false
+    let b = put_in(mut s, .Free, .Ball, v3(0.1, 0.1, 0.1), v3(2.0, 0.0, 0.0), math.Quat.IDENTITY)
+    let _ = s.add_link(Link { kind: .Ball, a: 0, b, at_b: v3(-2.0, 0.0, 0.0) })
+    let low_: f32 = 0.0
+    let back: f32 = -10.0
+    for i: u64 in 0..1200 {
+        s.step(DT)
+        let p = at_(s, b)
+        if !within(len(p), 2.0, 0.01) { assert "$i ${p.x} ${p.y} ${p.z}" == "" }
+        low_ = fmin(low_, p.y)
+        if i > 600 { back = fmax(back, p.y) }
+    }
+    if !(within(low_, -2.0, 0.02) && back > -0.2 && back < 0.02) { assert "$low_ $back" == "" }
+} }
+
+test "hinges, sliders, ropes and springs" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.ground = false
+    // A motor turns a wheel about Z.
+    let w = put_in(mut s, .Free, .Cylinder, v3(0.5, 0.1, 0.5), v3(0.0, 0.0, 0.0), math.Quat.from_rotation_x(1.5707963))
+    let _ = s.add_link(Link { kind: .Hinge, a: 0, b: w, axis_a: math.Vec3.Z, axis_b: math.Vec3.Y, rest: math.Quat.from_rotation_x(1.5707963), speed: 3.0, force: 100.0 })
+    // A door falls to its stop.
+    let d = put_in(mut s, .Free, .Box, v3(0.5, 0.1, 0.5), v3(5.5, 0.0, 0.0), math.Quat.IDENTITY)
+    let _ = s.add_link(Link { kind: .Hinge, a: 0, b: d, at_a: v3(5.0, 0.0, 0.0), at_b: v3(-0.5, 0.0, 0.0), axis_a: math.Vec3.Z, axis_b: math.Vec3.Z, low: -0.5, high: 0.5 })
+    // A lift drops to the end of its rail and cannot turn.
+    let l = put_in(mut s, .Free, .Box, v3(0.5, 0.1, 0.5), v3(10.0, 0.0, 0.0), math.Quat.IDENTITY)
+    let _ = s.add_link(Link { kind: .Slider, a: 0, b: l, at_a: v3(10.2, 0.0, 0.0), at_b: v3(0.2, 0.0, 0.0), low: -1.0, high: 1.0 })
+    // A weight on a rope, and one on a spring.
+    let r = put_in(mut s, .Free, .Ball, v3(0.2, 0.2, 0.2), v3(15.0, 0.0, 0.0), math.Quat.IDENTITY)
+    let _ = s.add_link(Link { kind: .Rope, a: 0, b: r, at_a: v3(15.0, 0.5, 0.0), high: 2.0 })
+    let g = put_in(mut s, .Free, .Ball, v3(0.2, 0.2, 0.2), v3(20.0, -1.0, 0.0), math.Quat.IDENTITY)
+    let _ = s.add_link(Link { kind: .Slider, a: 0, b: g, at_a: v3(20.0, 0.0, 0.0), spring: 1.0, damping: 1.0 })
+    // One that is too weak for its load.
+    let x = put_in(mut s, .Free, .Ball, v3(0.2, 0.2, 0.2), v3(25.0, 0.0, 0.0), math.Quat.IDENTITY)
+    let k = s.add_link(Link { kind: .Fixed, a: 0, b: x, at_a: v3(25.0, 0.0, 0.0), strength: 5.0 })
+    run(mut s, 4.0)
+    assert within(s.bodies[w.to_u64()].w.z, 3.0, 0.02) && len(at_(s, w)) < 0.01
+    let dq = turn_between(math.Quat.IDENTITY, s.bodies[d.to_u64()].q)
+    if !within(dq.z, -0.5, 0.02) { assert "door ${dq.z}" == "" }
+    if !(within(at_(s, l).y, -1.0, 0.02) && len(turn_between(math.Quat.IDENTITY, s.bodies[l.to_u64()].q)) < 0.01) { assert "lift ${at_(s, l).y}" == "" }
+    if !within(at_(s, r).y, -1.5, 0.02) { assert "rope ${at_(s, r).y}" == "" }
+    // At one cycle a second gravity stretches a spring by g / (2 pi)^2.
+    if !within(at_(s, g).y, -0.2485, 0.02) { assert "spring ${at_(s, g).y}" == "" }
+    assert s.links[k.to_u64()].broken && at_(s, x).y < -5.0
+} }
+
+test "a chain of joints holds a heavy end" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.ground = false
+    let last: u32 = 0
+    for i: u64 in 0..20 {
+        let b = put_in(mut s, .Free, .Capsule, v3(0.1, 0.15, 0.1), v3(i.to_f32() * 0.5 + 0.25, 0.0, 0.0), math.Quat.from_rotation_z(1.5707963))
+        if i == 19 { s.bodies[b.to_u64()].mass = 10.0; s.weigh(b) }
+        let _ = s.add_link(Link { kind: .Ball, a: last, b, at_a: if i == 0 { math.Vec3.ZERO } else { v3(0.0, -0.25, 0.0) }, at_b: v3(0.0, 0.25, 0.0) })
+        last = b
+    }
+    let worst: f32 = 0.0
+    for _i in 0..600 {
+        s.step(DT)
+        for l in s.links {
+            let (a, b) = (l.a.to_u64(), l.b.to_u64())
+            worst = fmax(worst, len(sub(add(s.bodies[a].p, rot(s.bodies[a].q, l.at_a)), add(s.bodies[b].p, rot(s.bodies[b].q, l.at_b)))))
+        }
+    }
+    if worst > 0.12 { assert "gap $worst" == "" }
+} }
+
+priv fn energy(k: Body) -> f32 { dot(unrot(k.q, k.w), sym_mul(k.inertia, unrot(k.q, k.w))) }
+
+test "an uneven body tumbles without gaining energy" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.ground = false
+    s.gravity = math.Vec3.ZERO
+    let b = put_in(mut s, .Free, .Box, v3(1.0, 0.1, 0.4), math.Vec3.ZERO, math.Quat.IDENTITY)
+    s.bodies[b.to_u64()].w = v3(0.05, 6.0, 0.05)
+    let e0 = energy(s.bodies[b.to_u64()])
+    run(mut s, 10.0)
+    let e1 = energy(s.bodies[b.to_u64()])
+    if !(e1 <= e0 * 1.01 && e1 > e0 * 0.7) { assert "$e0 $e1" == "" }
+} }
+
+test "in 2D things stay flat and stack" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    let ids: Vec<u32> = []
+    for i: u64 in 0..10 {
+        let b = s.add_body(Body { lock: 28 }, v3(0.0, 0.5 + i.to_f32(), 0.0), math.Quat.IDENTITY)
+        let _ = s.add_part(Part { body: b, shape: Shape { kind: .Box, half: v3(0.5, 0.5, 0.5) } })
+        s.weigh(b)
+        ids.push(b)
+    }
+    run(mut s, 3.0)
+    let p = at_(s, ids[9])
+    if !(within(p.y, 9.5, 0.03) && within(p.x, 0.0, 0.02) && p.z == 0.0) { assert "${p.x} ${p.y} ${p.z}" == "" }
+    for c in s.contacts { if c.alive { for h in c.patches { assert h.count == 2 } } }
+} }
+
+test "sliding over a mesh catches no seams" { provide { std.tasks.PoolTasks } {
+    for kind in [Kind.Box, .Ball, .Capsule, .Cylinder] {
+        let s = Space.new()
+        s.ground = false
+        let vs: Vec<math.Vec3> = []
+        let ix: Vec<u32> = []
+        for i: u64 in 0..41 { for j: u64 in 0..5 { vs.push(v3(i.to_f32() * 0.5 - 2.0, 0.0, j.to_f32() * 0.5 - 1.0)) } }
+        for i: u32 in 0..40 { for j: u32 in 0..4 { let a = i * 5 + j; ix.push(a); ix.push(a + 1); ix.push(a + 5); ix.push(a + 5); ix.push(a + 1); ix.push(a + 6) } }
+        s.solids.push(Solid.mesh(vs.view_of(), ix.view_of()))
+        let g = s.add_body(Body { mode: .Fixed }, math.Vec3.ZERO, math.Quat.IDENTITY)
+        let _ = s.add_part(Part { body: g, shape: Shape { kind: .Mesh, solid: 1 }, friction: 0.0 })
+        s.weigh(g)
+        let b = put_in(mut s, .Free, kind, v3(0.3, 0.3, 0.3), v3(0.0, if kind == .Capsule { 0.6 } else { 0.3 }, 0.0), math.Quat.IDENTITY)
+        s.bodies[b.to_u64()].v = v3(5.0, 0.0, 0.3)
+        let high_: f32 = 0.0
+        for _i in 0..240 { s.step(DT); high_ = fmax(high_, std.f32.abs(s.bodies[b.to_u64()].v.y)) }
+        let k = s.bodies[b.to_u64()]
+        if !(within(k.v.x, 5.0, 0.02) && high_ < 0.1) { assert "${k.v.x} up $high_ y ${k.p.y} kind ${kind == .Box} ${kind == .Ball} ${kind == .Capsule}" == "" }
+    }
+} }
+
+test "layers, sensors, touches and queries" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let a = put_in(mut s, .Free, .Ball, v3(0.5, 0.5, 0.5), v3(0.0, 3.0, 0.0), math.Quat.IDENTITY)
+    let gate = put_in(mut s, .Fixed, .Box, v3(1.0, 0.2, 1.0), v3(0.0, 1.8, 0.0), math.Quat.IDENTITY)
+    s.parts[s.bodies[gate.to_u64()].parts[0].to_u64()].sensor = true
+    let ghost = put_in(mut s, .Fixed, .Box, v3(1.0, 0.2, 1.0), v3(0.0, 1.0, 0.0), math.Quat.IDENTITY)
+    s.parts[s.bodies[ghost.to_u64()].parts[0].to_u64()].layer = 2
+    s.parts[s.bodies[a.to_u64()].parts[0].to_u64()].hits = 1
+    let (began, ended) = (0u64, 0u64)
+    for _i in 0..240 { s.step(DT); for t in s.touches { if t.sensor { if t.began { began += 1 } else { ended += 1 } } } }
+    assert began == 1 && ended == 1 && within(at_(s, a).y, 0.5, 0.01)
+    let .Some(h) = s.cast(v3(0.0, 5.0, 0.0), math.Vec3.NEG_Y, 0.0, 100.0, 0xffffffff, 9999) else { assert false; return }
+    assert h.tag == ghost && within(h.t, 3.8, 0.002) && h.n.y > 0.99
+    let .Some(h) = s.cast(v3(0.0, 5.0, 0.0), math.Vec3.NEG_Y, 0.0, 100.0, 1, 9999) else { assert false; return }
+    assert h.tag == a && within(h.t, 4.0, 0.01)
+    let .Some(h) = s.cast(v3(0.0, 5.0, 0.0), math.Vec3.NEG_Y, 0.25, 100.0, 1, a) else { assert false; return }
+    assert h.part == 0 && within(h.t, 4.75, 0.002)
+    assert s.around(v3(0.0, 0.5, 0.8), 0.4, 1) == [a]
+} }
+
+priv fn pile() -> u64 needs { std.tasks.Tasks } {
+    let s = Space.new()
+    for i: u64 in 0..600 {
+        let kinds = [Kind.Box, .Ball, .Capsule, .Cylinder]
+        let a = i.to_f32()
+        let _ = put_in(mut s, .Free, kinds[i % 4], v3(0.3, 0.3, 0.3), v3((i % 8).to_f32() * 0.8, 1.0 + (i / 64).to_f32() * 0.9, (i / 8 % 8).to_f32() * 0.8), turned(math.Quat.IDENTITY, v3(a, a * 0.3, 0.0)))
+    }
+    run(mut s, 1.5)
+    s.digest()
+}
+
+test "one core and many give the same answer to the bit" {
+    let many = provide { std.tasks.PoolTasks } { pile() }
+    let one_ = provide { std.tasks.Tasks.Deterministic } { pile() }
+    assert many == one_
+}
+
+test "CCD sweeps every solid even when the first part is a sensor or misses" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] { for first in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let _ = put_in(mut s, .Fixed, .Box, v3(0.02, 0.3, 1.0), v3(0.0, 2.0, 0.0), math.Quat.IDENTITY)
+        let b = s.add_body(Body { v: v3(400.0, 0.0, 0.0) }, v3(-1.0, 2.0, 0.0), math.Quat.IDENTITY)
+        let ball = Shape { half: math.Vec3.splat(0.1) }
+        for sensor in [first, !first] {
+            if sensor { let _ = s.add_part(Part { body: b, shape: ball, sensor: true }) }
+            else {
+                let _ = s.add_part(Part { body: b, shape: ball, p: math.Vec3.Y })
+                let _ = s.add_part(Part { body: b, shape: ball, p: v3(0.25, 0.0, 0.0) })
+            }
+        }
+        s.weigh(b)
+        s.step(DT)
+        // The offset disk hits at x=-0.12. The remaining time spins the compound.
+        assert within(-1.0 + 400.0 * DT * s.counts.first_impact, -0.37, 0.001)
+        assert s.counts.slices > 1 && s.bodies[b.to_u64()].w.z < -1.0
+        assert s.bodies[b.to_u64()].v.x < 200.0
+    } }
+} }
+
+test "CCD uses relative motion and ignores filtered parts" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let ghost = cube(mut s, -1.0, 3.0, 0.0)
+        s.parts[s.bodies[ghost.to_u64()].parts[0].to_u64()].hits = 0
+        let a = cube(mut s, -2.0, 3.0, 0.0)
+        let b = cube(mut s, 2.0, 3.0, 0.0)
+        s.bodies[a.to_u64()].v = v3(400.0, 0.0, 0.0)
+        s.bodies[b.to_u64()].v = v3(-400.0, 0.0, 0.0)
+        s.step(DT)
+        assert within(at_(s, a).x, -0.5, 0.001) && within(at_(s, b).x, 0.5, 0.001)
+        assert within(s.counts.first_impact, 0.45, 0.001)
+    }
+} }
+
+test "CCD catches a rotating blade with a stationary centre" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.gravity = math.Vec3.ZERO
+        let _ = put_in(mut s, .Fixed, .Ball, math.Vec3.splat(0.1), v3(1.0, 4.0, 0.0), math.Quat.IDENTITY)
+        let a = put_in(mut s, .Free, .Box, v3(2.0, 0.05, 0.05), v3(0.0, 3.0, 0.0), math.Quat.IDENTITY)
+        s.bodies[a.to_u64()].w = v3(0.0, 0.0, 180.0)
+        s.step(DT)
+        let angle = turn_between(math.Quat.IDENTITY, s.bodies[a.to_u64()].q).z
+        assert within(180.0 * DT * s.counts.first_impact, 0.679, 0.005)
+        assert angle > 0.679 && angle < 1.2 && s.bodies[a.to_u64()].w.z < 100.0
+        let local = unrot(s.bodies[a.to_u64()].q, sub(v3(1.0, 4.0, 0.0), at_(s, a)))
+        assert local.y >= 0.149
+    }
+} }
+
+test "flat bodies project creation teleports and driven motion without explicit locks" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    for mode in [Mode.Driven, .Free, .Fixed] {
+        let a = s.add_body(Body { mode, v: math.Vec3.Z, w: math.Vec3.X }, v3(0.0, 2.0, 7.0), turned(math.Quat.IDENTITY, math.Vec3.Y))
+        assert at_(s, a).z == 0.0 && s.bodies[a.to_u64()].q.y == 0.0
+        s.put_at(a, v3(1.0, 3.0, -2.0), turned(math.Quat.IDENTITY, math.Vec3.X))
+        s.step(DT)
+        let body = s.bodies[a.to_u64()]
+        assert body.p.z == 0.0 && body.v.z == 0.0 && body.w.x == 0.0 && body.q.x == 0.0
+    }
+} }
+
+test "removal publishes a single end event across part reuse" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let _ = cube(mut s, 0.0, 4.0, 0.0)
+    let gate = put_in(mut s, .Fixed, .Box, math.Vec3.ONE, v3(0.0, 4.0, 0.0), math.Quat.IDENTITY)
+    let i = s.bodies[gate.to_u64()].parts[0].to_u64()
+    s.parts[i].sensor = true
+    s.parts[i].generation = 42
+    s.step(DT)
+    assert s.touches.len() == 1 && s.touches[0].began
+    s.remove_body(gate)
+    let _ = cube(mut s, 10.0, 4.0, 0.0)
+    s.step(DT)
+    assert s.touches.len() == 1 && !s.touches[0].began && s.touches[0].sensor && s.touches[0].gen_b == 42
+    s.step(DT)
+    assert s.touches.len() == 0
+} }
+
+test "2D mass uses area and polar moments independently of drawing thickness" {
+    let s = Space.new()
+    s.flat = true
+    let a = put_in(mut s, .Free, .Ball, math.Vec3.splat(2.0), math.Vec3.ZERO, math.Quat.IDENTITY)
+    assert within(s.bodies[a.to_u64()].inertia.zz, 2.0, 0.00001)
+    let b = s.add_body(Body {}, math.Vec3.ZERO, math.Quat.IDENTITY)
+    for x in [-1.0f32, 1.0] {
+        let _ = s.add_part(Part { body: b, shape: Shape { kind: .Box, half: v3(1.0, 1.0, 1.01 + x) }, p: v3(x, 0.0, 9.0) })
+    }
+    s.weigh(b)
+    assert s.bodies[b.to_u64()].com == math.Vec3.ZERO
+    assert within(s.bodies[b.to_u64()].inertia.zz, 5.0 / 3.0, 0.00001)
+    let pts = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    s.solids.push(Solid.hull(pts[0..3]))
+    let h = heft2(s.solids, Shape { kind: .Hull, solid: 1 })
+    assert within(h.volume, 0.5, 0.00001) && within(h.mid.x, 1.0 / 3.0, 0.00001) && within(h.inertia.zz, 1.0 / 9.0, 0.00001)
+}
+
+test "planar contacts and queries use the same silhouette" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    let pts = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    s.solids.push(Solid.hull(pts[0..3]))
+    let b = s.add_body(Body { mode: .Fixed }, math.Vec3.ZERO, math.Quat.IDENTITY)
+    let _ = s.add_part(Part { body: b, shape: Shape { kind: .Hull, solid: 1 }, tag: 7 })
+    let _ = put_in(mut s, .Free, .Ball, math.Vec3.splat(0.1), v3(0.55, 0.55, 5.0), math.Quat.IDENTITY)
+    s.step(DT)
+    assert s.touches.len() == 1
+    assert s.around(v3(0.9, 0.9, 0.0), 0.01, 1).len() == 0
+    let .Some(hit) = s.cast(v3(0.2, 2.0, 9.0), v3(0.0, -1.0, 4.0), 0.0, 5.0, 1, 0) else { assert false; return }
+    assert hit.tag == 7 && within(hit.t, 1.2, 0.001) && hit.n.z == 0.0
+} }
+
+test "locked translation contributes no contact or joint mobility" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        s.gravity = math.Vec3.ZERO
+        let a = cube(mut s, 0.0, 3.0, 0.0)
+        let b = cube(mut s, 1.0, 3.0, 0.0)
+        s.bodies[b.to_u64()].lock = 57
+        s.weigh(b)
+        s.bodies[a.to_u64()].v = v3(5.0, 0.0, 0.0)
+        s.step(DT)
+        assert s.bodies[b.to_u64()].v.x == 0.0 && within(s.bodies[a.to_u64()].v.x, 0.0, 0.01)
+        let _ = s.add_link(Link { a, b, at_a: math.Vec3.X })
+        s.bodies[a.to_u64()].v = v3(-5.0, 0.0, 0.0)
+        s.step(DT)
+        assert s.bodies[b.to_u64()].v.x == 0.0 && within(s.bodies[a.to_u64()].v.x, 0.0, 0.01)
+    }
+} }
+
+test "planar joints retain their motor and perpendicular constraints" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    s.ground = false
+    let a = cube(mut s, 0.0, 0.0, 5.0)
+    let b = cube(mut s, 0.0, 3.0, -5.0)
+    let _ = s.add_link(Link { kind: .Hinge, b: a, speed: 2.0, force: 100.0 })
+    let _ = s.add_link(Link { kind: .Slider, b, at_a: v3(0.0, 3.0, 2.0), axis_a: v3(1.0, 0.0, 9.0), speed: 1.0, force: 100.0 })
+    run(mut s, 1.0)
+    assert len(at_(s, a)) < 0.001 && within(s.bodies[a.to_u64()].w.z, 2.0, 0.001)
+    assert within(at_(s, b).y, 3.0, 0.001) && within(at_(s, b).x, 1.0, 0.02) && at_(s, b).z == 0.0
+} }
+
+test "a disk rolls with planar inertia and one friction tangent" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    s.flat = true
+    let a = put_in(mut s, .Free, .Ball, math.Vec3.splat(0.5), v3(0.0, 0.5, 0.0), math.Quat.IDENTITY)
+    s.bodies[a.to_u64()].v = v3(3.0, 0.0, 0.0)
+    run(mut s, 1.0)
+    let b = s.bodies[a.to_u64()]
+    assert within(b.v.x, 2.0, 0.01) && within(b.w.z, -4.0, 0.02)
+    assert b.v.z == 0.0 && b.w.x == 0.0 && b.w.y == 0.0
+} }
+
+test "angular locks invert the free subspace of a tilted 3D inertia tensor" { provide { std.tasks.PoolTasks } {
+    let s = Space.new()
+    let a = put_in(mut s, .Free, .Box, v3(2.0, 0.5, 0.25), v3(0.0, 5.0, 0.0), math.Quat.from_rotation_x(0.7))
+    let k = a.to_u64()
+    s.bodies[k].lock = 24
+    s.bodies[k].w = math.Vec3.X
+    s.step(DT)
+    let b = s.bodies[k]
+    assert b.w.x == 0.0 && b.inv_i.xx == 0.0 && b.inv_i.yy == 0.0
+    assert within(b.inv_i.zz * sym_turn(b.inertia, b.q).zz, 1.0, 0.00001)
+} }
+
+test "swept solids hit triangles and the ground in either dimension" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let points = [v3(-2.0, 1.0, -2.0), v3(2.0, 1.0, -2.0), v3(0.0, 1.0, 2.0)]
+        let indices: [u32; 3] = [0, 1, 2]
+        s.solids.push(Solid.mesh(points[0..3], indices[0..3]))
+        let floor = s.add_body(Body { mode: .Fixed }, math.Vec3.ZERO, math.Quat.IDENTITY)
+        let _ = s.add_part(Part { body: floor, shape: Shape { kind: .Mesh, solid: 1 } })
+        let a = put_in(mut s, .Free, .Ball, math.Vec3.splat(0.1), v3(0.0, 2.0, 0.0), math.Quat.IDENTITY)
+        let b = put_in(mut s, .Free, .Ball, math.Vec3.splat(0.1), v3(5.0, 2.0, 0.0), math.Quat.IDENTITY)
+        for i in [a, b] { s.bodies[i.to_u64()].v = v3(0.0, -400.0, 0.0) }
+        s.step(DT)
+        assert within(at_(s, a).y, 1.1, 0.001) && within(at_(s, b).y, 0.1, 0.001)
+    }
+} }
+
+test "a driven wall sweeps sleeping bodies along with it" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let s = Space.new()
+        s.flat = flat
+        let b = cube(mut s, 0.0, 0.5, 0.0)
+        run(mut s, 2.0)
+        assert s.is_asleep(b)
+        let a = put_in(mut s, .Driven, .Box, v3(0.1, 1.0, 1.0), v3(-2.0, 0.5, 0.0), math.Quat.IDENTITY)
+        s.bodies[a.to_u64()].v = v3(400.0, 0.0, 0.0)
+        s.step(DT)
+        assert !s.is_asleep(b) && within(at_(s, b).x - at_(s, a).x, 0.6, 0.001)
+    }
+} }

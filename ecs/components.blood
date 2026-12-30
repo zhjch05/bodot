@@ -1,0 +1,130 @@
+/// Sparse runtime components defined by a game. The archetype columns remain the
+/// fast path for built-ins. Each pool belongs to one World and is cloned with it.
+/// Fully qualified paths distinguish same-named components in different packages.
+namespace ecs
+
+struct Pool {
+    stamp: u64 = 0,
+    membership: u64 = 0,
+    name: str,
+    rows: Map<u32, Vec<Value>>,
+}
+
+/// Store or replace a game component. Stale handles cannot write to a reused slot.
+pub fn World.attach<T: Table + std.Storable, C: Reflect>(mut w: World<T>, e: Entity, component: C) -> bool {
+    if !w.alive(e) { return false }
+    let name = Reflect.type_path<C>()
+    let i = ensure_pool(mut w, name)
+    if w.pools[i].rows.get_view(e.ix) is .None { w.pools[i].membership = later(w.pools[i].membership) }
+    w.pools[i].rows.insert(e.ix, read_all(component))
+    w.pools[i].stamp = later(w.pools[i].stamp)
+    w.tick += 1
+    true
+}
+
+/// Read a copy. Call attach again to write changes back.
+pub fn World.component<T: Table + std.Storable, C: Reflect + std.Clone + std.Storable>(w: World<T>, e: Entity, sample: C) -> Option<C> {
+    if !w.alive(e) { return .None }
+    let name = Reflect.type_path<C>()
+    let i = pool_index(w, name)
+    if i == w.pools.len() { return .None }
+    let .Some(values) = w.pools[i].rows.get_view(e.ix) else { return .None }
+    let out = sample.clone()
+    for j in 0..values.len() {
+        if values[j] is .Absent { continue }
+        if !Reflect.set(mut out, j, values[j]) { return .None }
+    }
+    .Some(out)
+}
+
+/// Snapshot matching handles so systems can edit the world as they iterate.
+pub fn World.with_component<T: Table + std.Storable, C: Reflect>(w: World<T>, _sample: C) -> Vec<Entity> {
+    let name = Reflect.type_path<C>()
+    let ids: Vec<Entity> = []
+    let i = pool_index(w, name)
+    if i < w.pools.len() {
+        for slot in w.pools[i].rows.keys_view() { if w.at(slot) is .Some(e) { ids.push(e) } }
+    }
+    ids
+}
+
+pub fn World.detach<T: Table + std.Storable, C: Reflect>(mut w: World<T>, e: Entity, _sample: C) -> bool {
+    if !w.alive(e) { return false }
+    let name = Reflect.type_path<C>()
+    let i = pool_index(w, name)
+    if i == w.pools.len() || w.pools[i].rows.remove(e.ix) is .None { return false }
+    w.pools[i].stamp = later(w.pools[i].stamp)
+    w.pools[i].membership = w.pools[i].stamp
+    w.tick += 1
+    true
+}
+
+/// A system borrows a whole sparse pool for all its matching tables.
+/// Workers own writes and snapshot only shared reads.
+pub struct Access {
+    pub path: str,
+    pub write: bool = false,
+    pub optional: bool = false,
+    pub exclude: bool = false,
+}
+
+pub struct Sparse {
+    pub access: Access,
+    priv slot: u64,
+    priv data: Pool,
+    priv before: u64,
+}
+
+pub fn World.checkout<T: Table + std.Storable>(mut w: World<T>, access: Vec<Access>, parallel: bool) -> Vec<Sparse> {
+    let result: Vec<Sparse> = if parallel { [] } else { std.mem.replace(mut w.scratch, []) }
+    for a in access {
+        let i = ensure_pool(mut w, a.path)
+        let data = if parallel && !a.write { w.pools[i].clone() }
+            else { std.mem.replace(mut w.pools[i], Pool { name: a.path.clone(), rows: Map.new<u32, Vec<Value>>() }) }
+        result.push(Sparse { slot: i, access: a.clone(), before: data.stamp, data })
+    }
+    result
+}
+
+pub fn World.checkin<T: Table + std.Storable>(mut w: World<T>, mut items: Vec<Sparse>, parallel: bool) {
+    for j in 0..items.len() {
+        if parallel && !items[j].access.write { continue }
+        let i = items[j].slot
+        assert w.pools[i].name == items[j].access.path
+        if items[j].before != items[j].data.stamp && items[j].access.write { w.tick += 1 }
+        std.mem.swap(mut w.pools[i], mut items[j].data)
+    }
+    if !parallel && items.len() > 0 {
+        items.clear()
+        std.mem.swap(mut w.scratch, mut items)
+    }
+}
+
+/// A change filter must notice newly eligible writable rows without
+/// triggering itself on every write.
+pub fn Sparse.stamp(item: Sparse) -> u64 {
+    if item.access.write { item.data.membership } else { item.data.stamp }
+}
+
+pub fn Sparse.matches(item: Sparse, entity: Entity) -> bool {
+    item.access.optional || (item.data.rows.get_view(entity.ix) is .Some(_)) != item.access.exclude
+}
+
+pub fn Sparse.read<C: Reflect + std.Default + std.Storable>(item: Sparse, entity: Entity) -> Option<C> {
+    let .Some(values) = item.data.rows.get_view(entity.ix) else { return .None }
+    let c = std.Default.default<C>()
+    for i in 0..values.len() {
+        if !(values[i] is .Absent) { assert Reflect.set(mut c, i, values[i]) }
+    }
+    .Some(move c)
+}
+
+pub fn Sparse.write<C: Reflect>(mut item: Sparse, entity: Entity, c: C) {
+    assert item.access.write && item.access.path == Reflect.type_path<C>()
+    let .Some(row) = item.data.rows.remove(entity.ix) else { assert false; return }
+    for i in 0..row.len() { row[i] = Reflect.get(c, i) }
+    item.data.rows.insert(entity.ix, move row)
+    item.data.stamp = later(item.data.stamp)
+}
+
+pub fn Col.append<C: std.Storable>(mut col: Col<C>, move value: C) { col.rows.push(move value); col.at = later(col.at) }

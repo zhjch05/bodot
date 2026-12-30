@@ -1,0 +1,126 @@
+/// Player input as plain data. The host fills it in; a game only reads it, so a test or an agent
+/// can play by writing to it.
+namespace engine
+
+// Letters, digits and Space are their lowercase ASCII code. The rest use codes ASCII leaves free.
+pub const KEY_SHIFT: u8 = 1
+pub const KEY_UP: u8 = 2
+pub const KEY_DOWN: u8 = 3
+pub const KEY_LEFT: u8 = 4
+pub const KEY_RIGHT: u8 = 5
+pub const KEY_ENTER: u8 = 13
+pub const KEY_SPACE: u8 = 32
+pub const PAD_A: u8 = 16
+pub const PAD_B: u8 = 17
+pub const PAD_X: u8 = 18
+pub const PAD_Y: u8 = 19
+pub const PAD_MENU: u8 = 20
+
+@derive(Copy)
+pub struct Input {
+    priv held: [u64; 2] = [0, 0],
+    priv released: [u64; 2] = [0, 0],
+    priv fresh: [u64; 2] = [0, 0],
+    /// Pointer travel in points since the last step, while a button is held.
+    pub look: math.Vec2 = math.Vec2.ZERO,
+    /// Gamepad sticks, -1 to 1, up and right positive.
+    pub left: math.Vec2 = math.Vec2.ZERO,
+    pub right: math.Vec2 = math.Vec2.ZERO,
+}
+
+pub fn Input.none() -> Input { Input {} }
+
+pub fn Input.set(mut i: Input, key: u8, down: bool) {
+    if key > 127 { return }
+    let w = (key / 64).to_u64()
+    let b: u64 = 1 << (key % 64).to_u64()
+    if down {
+        if i.held[w] & b == 0 { i.fresh[w] |= b }
+        i.held[w] |= b
+    } else { i.released[w] |= i.held[w] & b; i.held[w] = i.held[w] & ~b }
+}
+
+/// Whether a key is down.
+pub fn Input.down(i: Input, key: u8) -> bool { key < 128 && i.held[(key / 64).to_u64()] >> (key % 64).to_u64() & 1 == 1 }
+
+/// Whether a key went down since the last step. A tap shorter than a step still counts.
+pub fn Input.hit(i: Input, key: u8) -> bool { key < 128 && i.fresh[(key / 64).to_u64()] >> (key % 64).to_u64() & 1 == 1 }
+
+/// WASD, arrows or the left stick as one direction no longer than 1: `x` right, `y` forward.
+pub fn Input.move_dir(i: Input) -> math.Vec2 {
+    Actions {}.direction(i)
+}
+
+pub fn Actions.direction(a: Actions, i: Input) -> math.Vec2 {
+    let v = i.left
+    if a.east.down(i) { v.x += 1.0 }
+    if a.west.down(i) { v.x -= 1.0 }
+    if a.north.down(i) { v.y += 1.0 }
+    if a.south.down(i) { v.y -= 1.0 }
+    let n = std.f32.sqrt(v.x * v.x + v.y * v.y)
+    if n > 1.0 { math.Vec2.new(v.x / n, v.y / n) } else { v }
+}
+
+/// Forgets what has been delivered; keys still held stay held.
+pub fn Input.settle(mut i: Input) { i.fresh = [0, 0]; i.released = [0, 0]; i.look = math.Vec2.ZERO }
+
+/// Lets go of everything, for when the window or the view loses focus.
+pub fn Input.clear(mut i: Input) { i = Input {} }
+
+/// Simulation steps per second. Games and physics always advance by the same amount, so a jump is
+/// as high on a slow computer as on a fast one.
+pub const RATE: f32 = 120.0
+pub const STEP: f32 = 1.0 / 120.0
+
+/// Turns uneven frame times into whole steps.
+@derive(Copy)
+pub struct Clock { priv owed: f32 = 0.0 }
+
+pub fn Clock.new() -> Clock { Clock {} }
+
+/// Steps to run for a frame that took `dt` seconds. It prefers the whole number nearest to the
+/// frame, so a steady display gets a steady count instead of a stutter, and corrects itself
+/// whenever that has drifted a full step from real time.
+pub fn Clock.take(mut c: Clock, dt: f32) -> u64 {
+    // Behind by more than this, the game slows down rather than leaping to catch up.
+    c.owed = std.f32.min(c.owed + dt * RATE, 6.0)
+    let near = std.f32.floor(dt * RATE + 0.5)
+    let n = if near <= 6.0 && std.f32.abs(c.owed - near) < 1.0 { near } else { std.f32.max(std.f32.floor(c.owed), 0.0) }
+    c.owed -= n
+    n.to_u64()
+}
+
+pub fn Input.up_edge(i: Input, key: u8) -> bool {
+    key < 128 && i.released[(key / 64).to_u64()] >> (key % 64).to_u64() & 1 == 1
+}
+
+@derive(Copy)
+pub struct Binding { pub primary: u8, pub alternate: u8, pub extra: u8 = 255 }
+pub fn Binding.down(b: Binding, i: Input) -> bool { i.down(b.primary) || i.down(b.alternate) || i.down(b.extra) }
+pub fn Binding.hit(b: Binding, i: Input) -> bool { i.hit(b.primary) || i.hit(b.alternate) || i.hit(b.extra) }
+
+@derive(Copy)
+pub struct Timer {
+    pub period: u64, pub repeating: bool = false, pub paused: bool = false,
+    pub elapsed: u64 = 0,
+}
+pub fn Timer.restart(mut t: Timer) { t.elapsed = 0; t.paused = false }
+pub fn Timer.finished(t: Timer) -> bool { t.elapsed >= t.period }
+pub fn Timer.advance(mut t: Timer, ticks: u64) -> u64 {
+    if t.paused || t.finished() { return 0 }
+    let left = t.period - t.elapsed
+    if ticks < left { t.elapsed += ticks; return 0 }
+    if !t.repeating { t.elapsed = t.period; return 1 }
+    t.elapsed = (ticks - left) % t.period
+    1 + (ticks - left) / t.period
+}
+
+@derive(Copy)
+pub struct Actions {
+    pub jump: Binding = Binding { primary: KEY_SPACE, alternate: PAD_A },
+    pub restart: Binding = Binding { primary: KEY_ENTER, alternate: PAD_MENU, extra: PAD_A },
+    pub east: Binding = Binding { primary: 'd', alternate: KEY_RIGHT },
+    pub west: Binding = Binding { primary: 'a', alternate: KEY_LEFT },
+    pub north: Binding = Binding { primary: 'w', alternate: KEY_UP },
+    pub south: Binding = Binding { primary: 's', alternate: KEY_DOWN },
+}

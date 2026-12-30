@@ -1,0 +1,109 @@
+/// Short names for vector maths. Rotations here are always unit length, so nothing renormalises.
+namespace rigid
+
+@inline fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+@inline fn add(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline fn sub(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline fn mul(a: math.Vec3, s: f32) -> math.Vec3 { v3(a.x * s, a.y * s, a.z * s) }
+/// `a + b * s`
+@inline fn mad(a: math.Vec3, b: math.Vec3, s: f32) -> math.Vec3 { v3(a.x + b.x * s, a.y + b.y * s, a.z + b.z * s) }
+@inline fn neg(a: math.Vec3) -> math.Vec3 { v3(-a.x, -a.y, -a.z) }
+@inline fn dot(a: math.Vec3, b: math.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline fn cross(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+@inline fn len(a: math.Vec3) -> f32 { std.f32.sqrt(dot(a, a)) }
+@inline fn low(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(fmin(a.x, b.x), fmin(a.y, b.y), fmin(a.z, b.z)) }
+@inline fn high(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(fmax(a.x, b.x), fmax(a.y, b.y), fmax(a.z, b.z)) }
+@inline fn vabs(a: math.Vec3) -> math.Vec3 { v3(std.f32.abs(a.x), std.f32.abs(a.y), std.f32.abs(a.z)) }
+@inline fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { fmax(lo, fmin(hi, x)) }
+
+/// `a` at unit length, or `or` when it has no direction.
+@inline fn unit_or(a: math.Vec3, or: math.Vec3) -> math.Vec3 {
+    let l = len(a)
+    if l > 1.0e-9 { mul(a, 1.0 / l) } else { or }
+}
+
+@inline fn rot(q: math.Quat, v: math.Vec3) -> math.Vec3 {
+    let u = v3(q.x, q.y, q.z)
+    let t = mul(cross(u, v), 2.0)
+    add(mad(v, t, q.w), cross(u, t))
+}
+@inline fn unrot(q: math.Quat, v: math.Vec3) -> math.Vec3 { rot(conj(q), v) }
+@inline fn conj(q: math.Quat) -> math.Quat { math.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+@inline fn fix(q: math.Quat) -> math.Quat {
+    let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l > 1.0e-9 && l < 1.0e9 { let k = 1.0 / l; math.Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k } } else { math.Quat.IDENTITY }
+}
+/// Turns `q` by the rotation vector `r`.
+@inline fn turned(q: math.Quat, r: math.Vec3) -> math.Quat {
+    let a = len(r)
+    if a < 1.0e-9 { return q }
+    let s = std.f32.sin(a * 0.5) / a
+    fix(math.Quat.mul(math.Quat { x: r.x * s, y: r.y * s, z: r.z * s, w: std.f32.cos(a * 0.5) }, q))
+}
+/// The rotation vector that takes `a` to `b`.
+pub fn turn_between(a: math.Quat, b: math.Quat) -> math.Vec3 {
+    let d = math.Quat.mul(b, conj(a))
+    let k: f32 = if d.w < 0.0 { -1.0 } else { 1.0 }
+    let s = len(v3(d.x, d.y, d.z))
+    if s < 1.0e-7 { return mul(v3(d.x, d.y, d.z), 2.0 * k) }
+    mul(v3(d.x, d.y, d.z), 2.0 * std.f32.atan2(s, d.w * k) * k / s)
+}
+
+/// Two directions square to the unit vector `n`.
+@inline fn sides(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let t = if std.f32.abs(n.x) > 0.7 { v3(-n.z, 0.0, n.x) } else { v3(0.0, n.z, -n.y) }
+    let a = mul(t, 1.0 / len(t))
+    (a, cross(n, a))
+}
+
+/// A symmetric 3x3 matrix.
+@derive(Copy)
+pub struct Sym { pub xx: f32 = 0.0, pub yy: f32 = 0.0, pub zz: f32 = 0.0, pub xy: f32 = 0.0, pub xz: f32 = 0.0, pub yz: f32 = 0.0 }
+
+@inline fn sym_mul(m: Sym, v: math.Vec3) -> math.Vec3 {
+    v3(m.xx * v.x + m.xy * v.y + m.xz * v.z, m.xy * v.x + m.yy * v.y + m.yz * v.z, m.xz * v.x + m.yz * v.y + m.zz * v.z)
+}
+fn sym_add(a: Sym, b: Sym, s: f32) -> Sym { Sym { xx: a.xx + b.xx * s, yy: a.yy + b.yy * s, zz: a.zz + b.zz * s, xy: a.xy + b.xy * s, xz: a.xz + b.xz * s, yz: a.yz + b.yz * s } }
+fn sym_inverse(m: Sym) -> Sym {
+    let a = m.yy * m.zz - m.yz * m.yz
+    let b = m.xz * m.yz - m.xy * m.zz
+    let c = m.xy * m.yz - m.xz * m.yy
+    let d = m.xx * a + m.xy * b + m.xz * c
+    if std.f32.abs(d) < 1.0e-30 { return Sym {} }
+    let k = 1.0 / d
+    Sym { xx: a * k, xy: b * k, xz: c * k, yy: (m.xx * m.zz - m.xz * m.xz) * k, yz: (m.xy * m.xz - m.xx * m.yz) * k, zz: (m.xx * m.yy - m.xy * m.xy) * k }
+}
+/// `R m Rᵀ`
+@inline fn sym_turn(m: Sym, q: math.Quat) -> Sym {
+    if m.xx == m.yy && m.yy == m.zz && m.xy == 0.0 && m.xz == 0.0 && m.yz == 0.0 { return m }
+    let x = rot(q, v3(1.0, 0.0, 0.0))
+    let y = rot(q, v3(0.0, 1.0, 0.0))
+    let z = cross(x, y)
+    // Rows of R, then of R m.
+    let r0 = sym_mul(m, v3(x.x, y.x, z.x))
+    let r1 = sym_mul(m, v3(x.y, y.y, z.y))
+    let r2 = sym_mul(m, v3(x.z, y.z, z.z))
+    Sym {
+        xx: dot(r0, v3(x.x, y.x, z.x)), yy: dot(r1, v3(x.y, y.y, z.y)), zz: dot(r2, v3(x.z, y.z, z.z)),
+        xy: dot(r0, v3(x.y, y.y, z.y)), xz: dot(r0, v3(x.z, y.z, z.z)), yz: dot(r1, v3(x.z, y.z, z.z)),
+    }
+}
+/// Inertia of a unit mass moved off its centre by `d`.
+fn sym_shift(d: math.Vec3) -> Sym {
+    Sym { xx: d.y * d.y + d.z * d.z, yy: d.x * d.x + d.z * d.z, zz: d.x * d.x + d.y * d.y, xy: -d.x * d.y, xz: -d.x * d.z, yz: -d.y * d.z }
+}
+
+/// An axis-aligned box.
+@derive(Copy)
+pub struct Bounds { pub lo: math.Vec3, pub hi: math.Vec3 }
+@inline fn touch(a: Bounds, b: Bounds) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
+}
+@inline fn holds(a: Bounds, b: Bounds) -> bool {
+    a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && a.lo.z <= b.lo.z && a.hi.x >= b.hi.x && a.hi.y >= b.hi.y && a.hi.z >= b.hi.z
+}
+@inline fn grow(a: Bounds, m: f32) -> Bounds { Bounds { lo: sub(a.lo, v3(m, m, m)), hi: add(a.hi, v3(m, m, m)) } }
+@inline fn join(a: Bounds, b: Bounds) -> Bounds { Bounds { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) } }
+const NOWHERE: Bounds = Bounds { lo: math.Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }, hi: math.Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 } }

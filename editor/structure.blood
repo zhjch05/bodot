@@ -1,0 +1,148 @@
+/// Rebase the authored operations, preserving template references and the
+/// difference between assigning, resetting and following an inherited value.
+namespace bodot
+
+struct Overlay { text: str = "", error: str = "" }
+
+fn assignment_key(word:str) -> str {
+    if word.starts_with("~") || word.starts_with("^") || word.starts_with("-") { return word[1..word.len].clone() }
+    word[0..word.find("=") ?? word.len].clone()
+}
+
+fn intent(row:ecs.Origin,key:str) -> str {
+    let comp=key[0..key.find(".") ?? key.len].clone()
+    let mode="inherited"
+    for step in row.trace {
+        if step.file!="scene" || step.record=="template" { continue }
+        let word=step.token
+        if word=="-$comp" { mode="removed" }
+        if assignment_key(word)!=key { continue }
+        mode=if word.starts_with("^") { "inherited" } else if word.starts_with("~") { "reset" } else { "override" }
+    }
+    mode
+}
+
+priv fn part(w:ecs.World<engine.Table>, e:ecs.Entity, bit:u64, key:str) -> str {
+    if !w.has(e,bit) { return "<absent>" }
+    let fields=w.fields(bit)
+    let row=w.document.rows[e.ix.to_u64()]
+    let out=std.text.Builder.new()
+    for i in 0..fields.len() {
+        let f=fields[i]
+        let name="${w.key(bit)}.${f.name}"
+        if ecs.World.get(w,e,bit,i) is .Some(v) {
+            let value=literal(w,f,v)
+            if name==key { return value }
+            out.push_line("$name ${intent(row,name)} ${value.len} $value")
+        }
+    }
+    out.finish()
+}
+
+priv fn template_path(row:ecs.Origin) -> str {
+    let path=""
+    for step in row.trace {
+        if step.token.starts_with(":") { path=path.concat(step.token) }
+    }
+    path
+}
+
+priv fn same_row(a:ecs.Origin,b:ecs.Origin) -> bool {
+    if template_path(a)!=template_path(b) { return false }
+    if !a.mask.same(b.mask) || a.baseline!=b.baseline { return false }
+    for step in a.trace {
+        let key=assignment_key(step.token)
+        if key.contains(".") && intent(a,key)!=intent(b,key) { return false }
+    }
+    for step in b.trace {
+        let key=assignment_key(step.token)
+        if key.contains(".") && intent(a,key)!=intent(b,key) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+struct StructureConflict { ok:bool=false, message:str, id:str, field:str="" }
+
+priv fn collision(id:str, why:str, key:str) -> Overlay {
+    Overlay { error:std.json.encode(StructureConflict { id:id.clone(),message:"conflict: $why",field:key.clone() }) }
+}
+
+fn rebase_overlay(base:ecs.World<engine.Table>, local:ecs.World<engine.Table>, remote:ecs.World<engine.Table>, edits:str) -> Overlay {
+    let kept=std.text.Builder.new()
+    let skip=Set.new<str>()
+    for raw in edits.split("\n") {
+        let line=raw.trim()
+        if line=="" || line.starts_with("//") { kept.push_line(raw); continue }
+        let words=engine.tokens(line.clone())
+        if words.len()<2 { return collision("","invalid record","") }
+        let id=words[1]
+        let op=words[0]
+        if skip.contains(id) { continue }
+        if op=="entity" {
+            if remote.named(id) is .Some(n) {
+                let .Some(l)=local.named(id) else { return collision(id,"duplicate entity","") }
+                if !same_row(local.document.rows[l.ix.to_u64()],remote.document.rows[n.ix.to_u64()]) {
+                    return collision(id,"different insertions at the same ID","")
+                }
+                skip.insert(id.clone())
+                continue
+            }
+            if remote.document.reserved.contains(id) { return collision(id,"reserved ID","") }
+            kept.push_line(raw)
+            continue
+        }
+        let .Some(b)=base.named(id) else { kept.push_line(raw); continue }
+        let .Some(n)=remote.named(id) else {
+            if op=="omit" { continue }
+            return collision(id,"edit versus deleted entity","")
+        }
+        let br=base.document.rows[b.ix.to_u64()]
+        let nr=remote.document.rows[n.ix.to_u64()]
+        if op=="omit" {
+            if !same_row(br,nr) { return collision(id,"delete versus edited entity","") }
+            kept.push_line(raw)
+            continue
+        }
+        if op!="patch" { return collision(id,"unsupported record","") }
+        let .Some(l)=local.named(id) else { continue }
+        let lr=local.document.rows[l.ix.to_u64()]
+        for i in 2..words.len() {
+            let word=words[i]
+            let key=assignment_key(word)
+            let dot=key.find(".") ?? key.len
+            let component=key[0..dot].clone()
+            let .Some(bit)=base.lookup(component) else { return collision(id,"unknown component",key) }
+            if !br.mask.has(bit) {
+                if nr.mask.has(bit) && part(local,l,bit,"")!=part(remote,n,bit,"") {
+                    return collision(id,"incompatible component additions",component)
+                }
+                continue
+            }
+            if !nr.mask.has(bit) {
+                if lr.mask.has(bit) { return collision(id,"edit versus component removal",component) }
+                continue
+            }
+            if word.starts_with("-") {
+                if part(base,b,bit,"")!=part(remote,n,bit,"") { return collision(id,"remove versus component edit",component) }
+                continue
+            }
+            if dot==key.len { continue }
+            let before=part(base,b,bit,key)
+            let ours=part(local,l,bit,key)
+            let theirs=part(remote,n,bit,key)
+            let bm=intent(br,key)
+            let lm=intent(lr,key)
+            let nm=intent(nr,key)
+            if bm==nm && before==theirs { continue }
+            if lm==nm && (ours==theirs || word.starts_with("^")) { continue }
+            if bm==nm && word.starts_with("^") { continue }
+            if before==theirs || ours==theirs {
+                return collision(id,"incompatible field inheritance",key)
+            }
+            return Overlay { error:std.json.encode(FieldConflict { id:id.clone(),field:key,base:before,local:ours,external:theirs }) }
+        }
+        kept.push_line(raw)
+    }
+    Overlay { text:engine.merge_edits(remote.document.source,kept.finish()) }
+}

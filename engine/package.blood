@@ -1,0 +1,15 @@
+/// `engine`: components, systems, scene text and the command language. No host access: everything
+/// here can run in a test, a server or an agent sandbox.
+Package {
+    name: "engine"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "components" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "ecs" }
+        Dep { name: "parts" }
+        Dep { name: "rigid" }
+    ]
+}

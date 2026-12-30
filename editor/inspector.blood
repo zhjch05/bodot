@@ -1,0 +1,327 @@
+/// The right side: inspector and history. The inspector has no per-component code: `ecs.Reflect`
+/// describes the fields and this draws them, so a new component gets an editor by existing.
+namespace bodot
+
+priv const LABEL: f32 = 84.0
+
+pub fn right(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.col("right", ui.Box { w: px(a.lay.right), h: .Fill, style: l.island }) { mut v =>
+        v.row("tabs", ui.Box { h: px(36.0), align: .End, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+            dock_tab(mut v, l, "i", "Inspector", a.side == .Inspector, .Turn(.Inspector))
+            dock_tab(mut v, l, "h", "History", a.side == .History, .Turn(.History))
+        }
+        rule(mut v, "r", l)
+        if a.side == .History { history(a, mut v, l); return }
+        let .Some(e) = a.main_pick() else {
+            v.col("none", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(36.0, 0.0) }) { mut v =>
+                icon(mut v, "i", "cursorarrow.rays", 26.0, 0x4A505B)
+                word(mut v, "a", "Nothing selected", l.dim)
+                let mid = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(FAINT, 1.0)) })
+                v.text("b", "Click something in the view or the scene tree to change it here.", mid)
+            }
+            return
+        }
+        let mask = a.w.mask(e)
+        v.row("who", ui.Box { h: px(50.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            let (symbol, hex) = badge(mask)
+            let tile = v.style(ui.Style { bg: .Some(veil(hex, 0.15)), radius: 8.0 })
+            v.row("b", ui.Box { w: px(30.0), h: px(30.0), align: .Center, justify: .Center, style: tile }) { mut v => icon(mut v, "i", symbol, 14.0, hex) }
+            v.field("name", "Name", engine.entity_name(a.w, e), ui.FieldSpec { h: px(30.0), style: l.name }, { move s => .Rename(move s) })
+            v.on_key(.Enter, ui.Mods {}, .EditDone)
+            word(mut v, "g", if a.sel.len() > 1 { "+${a.sel.len() - 1}" } else { "#${e.ix}" }, l.mono_dim)
+        }
+        v.row("search",ui.Box { h:px(32.0),align:.Center,gap:4.0,pad:ui.Insets.xy(8.0,0.0) }) { mut v =>
+            v.field("filter","Filter properties",a.inspect_filter,ui.FieldSpec { h:px(26.0),style:l.field },{ move s => .InspectFilter(move s) })
+            v.on_key(.Escape,ui.Mods {},.Escape)
+            tap(mut v,l,"changed","line.3.horizontal.decrease.circle",a.changed_only,DIM,"Modified only","",.ChangedOnly)
+        }
+        v.scroll("comps", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            for bit in 1..a.w.component_count() {
+                // `global` is derived data, rewritten every frame; the eye in the tree shows `hidden`.
+                if a.w.has(e,bit) && ecs.flag(bit) & (engine.GLOBAL | engine.HIDDEN) == 0 { component(a, mut v, l, e, bit) }
+            }
+            v.row("add", ui.Box { h: px(32.0), align: .Center, justify: .Center, gap: 6.0, style: l.tile }) { mut v =>
+                icon(mut v, "i", "plus", 11.0, DIM)
+                word(mut v, "t", "Add component", l.dim)
+            }
+            v.on_input { move ev => match ev.kind { .Down { .. } => .Send(.OpenMenu(.Components, ev.rect.x, ev.rect.y + 36.0)), _ => .Pass } }
+            v.spacer("end", .Fill, px(10.0))
+        }
+    }
+}
+
+priv fn component(a: App, mut v: ui.View<Msg>, l: Look, e: ecs.Entity, bit: u64) {
+    let fields = a.w.fields(bit)
+    let filtering=a.inspect_filter.len>0 || a.changed_only
+    if filtering || a.sel.len()>1 {
+        let any=false
+        for f in 0..fields.len() { if field_visible(a,bit,f,fields[f]) { any=true; break } }
+        if !any { return }
+    }
+    let open = filtering || !a.shut.has(bit)
+    let (symbol, hex) = comp_badge(bit)
+    let fixed_ = ecs.flag(bit) & (engine.TRANSFORM | engine.PARENT) != 0
+    let hot = v.hover_within(v.id_at("c", bit))
+    v.col_at("c", bit, ui.Box { style: l.card }) { mut v =>
+        v.row("h", ui.Box { h: px(30.0), align: .Center, gap: 6.0 }) { mut v =>
+            icon(mut v, "i", symbol, 12.0, hex)
+            v.text("t", title_case(a.w.key(bit)), l.bold)
+            v.space()
+            if hot && !fixed_ { mini(mut v, l, "x", "trash", FAINT, .DropComp(bit)) }
+            icon(mut v, "c", if open { "chevron.down" } else { "chevron.right" }, 9.0, FAINT)
+        }
+        v.on_click(.FoldComp(bit))
+        if open {
+            for f in 0..fields.len() {
+                if !field_visible(a,bit,f,fields[f]) { continue }
+                let Option.Some { value } = ecs.World.get(a.w, e, bit, f) else { continue }
+                let mixed=false
+                for other in a.sel { if ecs.World.get(a.w,other,bit,f) is .Some(val) && differs(value,val) { mixed=true; break } }
+                // Choices wrap, and the row grows with them.
+                let tall = (std.num.max(engine.choices(fields[f]).len(), 1) - 1) / 3
+                let more = if ecs.flag(bit) == engine.MESH { 0.0 } else { tall.to_f32() * 25.0 }
+                v.row_at("f", f, ui.Box { h: px(28.0 + more), align: .Center, gap: 5.0 }) { mut v =>
+                    v.row("n", ui.Box { w: px(LABEL), align: .Center }) { mut v =>
+                        v.text("t", if ecs.flag(bit) == engine.PARENT { "Entity" } else if fields[f].kind == .Link && !fields[f].name.contains(".") { "Joined to" } else { title_case(fields[f].name) }, l.dim)
+                        if fields[f].doc != "" { name_tip(mut v, fields[f].doc) }
+                        v.space()
+                        if mixed { icon(mut v,"mixed","plusminus",10.0,AMBER); name_tip(mut v,"Mixed values") }
+                        if hot {
+                            icon(mut v,"more","ellipsis.circle",13.0,DIM)
+                            v.on_input { move ev => match ev.kind { .Down { .. } => .Send(.OpenMenu(.Property(bit,f),ev.rect.x,ev.rect.y+16.0)), _ => .Pass } }
+                        }
+                    }
+                    v.row("v", ui.Box { h: px(24.0 + more), gap: 4.0, align: .Center }) { mut v => editor(a, mut v, l, bit, f, fields[f], value) }
+                }
+            }
+            if ecs.flag(bit) == engine.MODEL { about_model(a, mut v, l, e) }
+            v.spacer("end", .Fill, px(4.0))
+        }
+    }
+}
+
+/// What the file holds, or why it did not load.
+priv fn about_model(a: App, mut v: ui.View<Msg>, l: Look, e: ecs.Entity) {
+    let .Some(i) = asset_of(a, e) else { return }
+    if a.assets[i].model is .Some(m) {
+        let s = math.Vec3.sub(m.hi, m.lo)
+        v.text("m1", "${count_text(m.triangles())} triangles, ${m.parts.len()} parts, ${a.assets[i].pictures} textures", l.faint)
+        v.text("m2", "${fixed(s.x, 2)} × ${fixed(s.y, 2)} × ${fixed(s.z, 2)} m", l.faint)
+        for k in 0..m.notes.len() { if k < 3 { v.row_at("n", k, ui.Box {}) { mut v => v.text("t", m.notes[k], v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(AMBER, 1.0)) })) } } }
+    } else { v.text("m1", "Did not load: ${a.assets[i].why}", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(RED, 1.0)) })) }
+}
+
+priv fn differs(a: ecs.Value, b: ecs.Value) -> bool {
+    match a {
+        .Float { v: x } => if b is .Float { v: y } { x != y } else { true },
+        .Vec3 { v: x } => if b is .Vec3 { v: y } { x != y } else { true },
+        .Int { v: x } => if b is .Int { v: y } { x != y } else { true },
+        .Bool { v: x } => if b is .Bool { v: y } { x != y } else { true },
+        .Text { v: x } => if b is .Text { v: y } { x != y } else { true },
+        .Link { e: x } => if b is .Link { e: y } { x != y } else { true },
+        .Pick { name: x, .. } => if b is .Pick { name: y, .. } { x != y } else { true },
+        .Absent => false,
+    }
+}
+
+/// Width left for values.
+priv fn room(a: App) -> f32 { a.lay.right - 2.0 - 16.0 - 18.0 - LABEL - 5.0 }
+
+priv fn editor(a: App, mut v: ui.View<Msg>, l: Look, bit: u64, f: u64, info: ecs.Field, value: ecs.Value) {
+    let all = room(a)
+    match value {
+        .Bool { v: on } => toggle(mut v, on, .Flip(bit, f))
+        .Text { v: s } => {
+            if cell_open(a, bit, f, 0) { typed(a, mut v, l, all); return }
+            v.row("s", ui.Box { h: px(24.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: l.cell }) { mut v => v.text("t", s, l.ink) }
+            v.on_click(.Edit(bit, f, 0))
+        }
+        .Int { v: n } => {
+            if ecs.flag(bit) == engine.MESH { shapes(mut v, l, n) }
+            else if ecs.flag(bit) == engine.COLLIDER { layers(mut v, l, bit, f, n, all) }
+            else { number_cell(a, mut v, l, bit, f, 0, info, n.to_f32(), all, "") }
+        }
+        .Pick { name, .. } => picks(mut v, l, bit, f, info.choices, name, all)
+        .Link { e: to } => {
+            // Select two things and the second becomes what a joint holds on to.
+            let other: Option<ecs.Entity> = .None
+            if ecs.flag(bit) == engine.JOINT { for e in a.sel { if Option<ecs.Entity>.Some(e) != a.main_pick() && e != to { other = .Some(e) } } }
+            let there = a.w.alive(to)
+            let label = if other is .Some(o) { "Join to ${engine.entity_name(a.w, o)}" } else if there { engine.entity_name(a.w, to) } else if to != ecs.NONE { "Deleted" } else if ecs.flag(bit) == engine.JOINT { "The world" } else { "None" }
+            let hex = if to != ecs.NONE && !there { AMBER } else { FAINT }
+            v.row("p", ui.Box { h: px(24.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0), style: l.tile }) { mut v => icon(mut v, "i", if ecs.flag(bit) == engine.JOINT { "link" } else { "arrow.up.forward" }, 9.0, hex); v.text("t", label, l.ink) }
+            if other is .Some(o) { v.on_click(.JoinTo(o.ix)) } else if there { v.on_click(.Pick(to)) }
+        }
+        .Absent => ()
+        .Float { v: x } => number_cell(a, mut v, l, bit, f, 0, info, x, all, "")
+        .Vec3 { v: p } => {
+            if info.kind == .Color {
+                let hex = rgb_of(p)
+                let s = v.style(ui.Style { bg: .Some(rgb(hex, 1.0)), radius: 6.0, border: .Some(veil(0xFFFFFF, 0.16)), hover_border: .Some(veil(0xFFFFFF, 0.6)), border_w: 1.0 })
+                v.row("sw", ui.Box { w: px(all - 66.0), h: px(22.0), style: s }) { mut _v => () }
+                v.on_input { move ev => match ev.kind { .Down { .. } => .Send(.Tint(bit, f, ev.rect.y)), _ => .Pass } }
+                v.text_box("h", hex_text(hex), px(62.0), .Hug, l.mono_right)
+                return
+            }
+            let w = (all - 8.0) / 3.0
+            number_cell(a, mut v, l, bit, f, 0, info, p.x, w, "X")
+            number_cell(a, mut v, l, bit, f, 1, info, p.y, w, "Y")
+            number_cell(a, mut v, l, bit, f, 2, info, p.z, w, "Z")
+        }
+    }
+}
+
+priv fn cell_open(a: App, bit: u64, f: u64, axis: u64) -> bool { if a.cell is .Some(c) { c.bit == bit && c.field == f && c.axis == axis } else { false } }
+
+/// The value being typed, in the place of its cell.
+priv fn typed(a: App, mut v: ui.View<Msg>, l: Look, w: f32) {
+    let .Some(c) = a.cell else { return }
+    v.field("edit", "", c.text, ui.FieldSpec { w: px(w), h: px(24.0), style: l.cell_edit }, { move s => .EditText(move s) })
+    v.on_key(.Enter, ui.Mods {}, .EditDone)
+    v.on_key(.Tab, ui.Mods {}, .EditNext)
+    v.on_key(.Escape, ui.Mods {}, .Escape)
+}
+
+priv fn toggle(mut v: ui.View<Msg>, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { bg: .Some(if on { rgb(BLUE, 1.0) } else { veil(0xFFFFFF, 0.14) }), corners: .Capsule, pad: ui.Insets.all(2.0) })
+    let knob = v.style(ui.Style { bg: .Some(rgb(0xFFFFFF, 1.0)), corners: .Circle })
+    v.row("b", ui.Box { w: px(32.0), h: px(18.0), justify: if on { .End } else { .Start }, style: track }) { mut v => v.rect("k", ui.Box { w: px(14.0), h: px(14.0), style: knob }) }
+    v.on_click(move msg)
+}
+
+/// A number that scrubs when dragged and opens for typing when clicked. Bounded fields fill like a
+/// slider; free axes carry their letter and colour.
+priv fn number_cell(a: App, mut v: ui.View<Msg>, l: Look, bit: u64, f: u64, axis: u64, info: ecs.Field, x: f32, w: f32, tag: str) {
+    if cell_open(a, bit, f, axis) { typed(a, mut v, l, w); return }
+    v.stack_at("n", axis, ui.Box { w: px(w), h: px(24.0), style: l.cell }) { mut v =>
+        if slides(info) && tag.len == 0 {
+            let k = std.f32.clamp((x - info.min) / (info.max - info.min), 0.0, 1.0)
+            v.row("bar", ui.Box { h: .Fill }) { mut v =>
+                v.rect("fill", ui.Box { w: px(k * (w - 4.0)), h: .Fill, style: l.fill })
+                if k > 0.0 { v.rect("edge", ui.Box { w: px(2.0), h: .Fill, style: l.fill_edge }) }
+            }
+        }
+        v.row("r", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            if tag.len > 0 {
+                let s = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_BOLD), color: .Some(rgb(AXIS[axis], 1.0)) })
+                word(mut v, "a", tag, s)
+            }
+            v.text_box("t", if w < 80.0 { fixed(x, 2) } else { trim_num(x) }, .Fill, .Hug, l.mono_right)
+        }
+    }
+    v.on_drag { ev => .Some(.Scrub(bit, f, axis, phase_of(ev.kind), ev.ratio_x(), ev.x - ev.start_x)) }
+    v.on_click(.Edit(bit, f, axis))
+}
+
+/// The first eight of 32 layers, each on or off.
+priv fn layers(mut v: ui.View<Msg>, l: Look, bit: u64, f: u64, n: u32, w: f32) {
+    v.row("bits", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..8 {
+            let flag: u32 = 1 << i.to_u32()
+            let on = n & flag != 0
+            v.row_at("b", i, ui.Box { w: px((w - 14.0) / 8.0), h: px(22.0), align: .Center, justify: .Center, style: if on { l.button_on } else { l.button } }) { mut v => word(mut v, "t", "${i + 1}", if on { l.ink } else { l.dim }) }
+            v.on_click(.Mask(bit, f, n ^ flag))
+        }
+    }
+}
+
+/// One small button for each named choice, three to a row.
+priv fn picks(mut v: ui.View<Msg>, l: Look, bit: u64, f: u64, names: Vec<str>, now: str, w: f32) {
+    let per: u64 = 3
+    v.col("picks", ui.Box { gap: 3.0 }) { mut v =>
+        for k in 0..(names.len() + per - 1) / per {
+            v.row_at("r", k, ui.Box { gap: 3.0 }) { mut v =>
+                for i in k * per..std.num.min((k + 1) * per, names.len()) {
+                    v.row_at("p", i, ui.Box { w: px((w - 3.0 * (per - 1).to_f32()) / per.to_f32()), h: px(22.0), align: .Center, justify: .Center, style: if names[i] == now { l.button_on } else { l.button } }) { mut v => word(mut v, "t", title_case(names[i]), if names[i] == now { l.ink } else { l.dim }) }
+                    v.on_click(.Choose(bit, f, i.to_u32()))
+                }
+            }
+        }
+    }
+}
+
+priv fn shapes(mut v: ui.View<Msg>, l: Look, n: u32) {
+    let symbols = ["cube.fill", "circle.fill", "square.fill", "cylinder.fill", "circle.circle", "cone.fill"]
+    for i in 0..symbols.len() {
+        let on = n == i.to_u32()
+        v.row_at("s", i, ui.Box { h: px(24.0), align: .Center, justify: .Center, style: if on { l.button_on } else { l.button } }) { mut v => icon(mut v, "i", symbols[i], 12.0, if on { BLUE } else { DIM }) }
+        v.on_click(.Shape(i.to_u32()))
+    }
+}
+
+/// Every step, newest first, shared by you and the agent. Clicking one goes back or forward to it.
+priv fn history(a: App, mut v: ui.View<Msg>, l: Look) {
+    let done = a.h.done.len()
+    let ahead = a.h.undone.len()
+    v.scroll("log", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+        for i in 0..std.num.min(ahead, 100) { step(mut v, l, done + ahead - i, a.h.undone[i], false, true) }
+        for k in 0..std.num.min(done, 200) { step(mut v, l, done - k, a.h.done[done - 1 - k], k == 0, false) }
+        v.row("start", ui.Box { h: px(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: if done == 0 { l.row_on } else { l.row } }) { mut v =>
+            icon(mut v, "i", "flag.fill", 10.0, FAINT)
+            v.text("t", "Scene opened", l.dim)
+        }
+        v.on_click(.Jump(0))
+    }
+}
+
+priv fn step(mut v: ui.View<Msg>, l: Look, n: u64, tx: ecs.Tx, now: bool, future: bool) {
+    let agent = tx.author == .Agent
+    v.row_at("s", n, ui.Box { h: px(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: if now { l.row_on } else { l.row } }) { mut v =>
+        icon(mut v, "i", if agent { "sparkle" } else { "person.fill" }, 10.5, if future { 0x4A505B } else if agent { AMBER } else { BLUE })
+        v.text("t", clip(tx.label, 36), if future { l.off } else { l.ink })
+        v.space()
+        word(mut v, "n", "${tx.ops.len()}", l.mono_dim)
+    }
+    v.on_click(.Jump(n))
+}
+
+fn property_command(a: App, bit: u64, field: u64, full: bool) -> str {
+    let .Some(e)=a.main_pick() else { return "" }
+    let .Some(value)=ecs.World.get(a.w,e,bit,field) else { return "" }
+    let name=a.w.key(bit)
+    let info=a.w.fields(bit)[field]
+    let prefix=if full { "set " } else { "" }
+    let target = if a.w.document.source=="" { "#${e.ix}" } else { "@${a.w.scene_id(e)}" }
+    let text = if a.w.document.source!="" && value is .Link { e: to } && a.w.alive(to) { "@${a.w.scene_id(to)}" } else { engine.show_field(info,value) }
+    "${prefix}$target $name.${info.name}=$text"
+}
+
+fn field_visible(a: App, bit:u64, f:u64, info:ecs.Field) -> bool {
+    let needle=a.inspect_filter.trim().lower()
+    let component_name=a.w.key(bit)
+    if needle.len>0 && !component_name.concat(".").concat(info.name).lower().contains(needle) && !title_case(info.name).lower().contains(needle) && !title_case(component_name).lower().contains(needle) { return false }
+    let changed=false
+    for e in a.sel {
+        let .Some(v)=ecs.World.get(a.w,e,bit,f) else { return false }
+        if a.changed_only && differs(v,engine.original(a.blank,bit,f,info)) { changed=true }
+    }
+    !a.changed_only || changed
+}
+
+fn copy_component(mut a: App,bit:u64) {
+    let .Some(e)=a.main_pick() else { return }
+    a.copied.clear()
+    if bit==0 || ecs.flag(bit) & (engine.GLOBAL|engine.PARENT)!=0 { return }
+    for cell in ecs.capture_members(a.w,e,ecs.single(bit)) {
+        if cell.value is .Link { .. } { continue }
+        a.copied.push(cell.clone())
+    }
+    a.tell(.Good,"Copied component fields")
+}
+
+fn paste_component(mut a: App,bit:u64) {
+    if a.copied.len()==0 || a.copied[0].bit!=bit { return }
+    for e in a.sel { if !a.w.has(e,bit) { a.tell(.Bad,"Selection needs the same component"); return } }
+    a.settle_agent()
+    a.h.begin("Paste component",.User)
+    for e in a.sel {
+        for cell in a.copied {
+            if !ecs.History.set(mut a.h,mut a.w,e,bit,cell.field,cell.value) {
+                a.h.rollback(mut a.w)
+                a.tell(.Bad,"Incompatible fields")
+                return
+            }
+        }
+    }
+    a.commit()
+}

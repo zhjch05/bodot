@@ -1,0 +1,87 @@
+namespace gltf
+
+/// One triangle facing +Z, 104 bytes: positions, normals, texture coordinates, indices.
+priv const DATA: str = "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAABAAIAAAA="
+priv const DOT: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
+
+/// A document around that triangle. `node` and `more` are extra JSON.
+priv fn doc(node: str, material: str, more: str) -> str {
+    r#"{"asset":{"version":"2.0","extras":{"any":[1,{"x":null}]}},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[NODE],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+    "materials":[MATERIAL],"textures":[{"source":0,"sampler":0}],"images":[{"uri":"DOT"}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"byteOffset":72,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":0,"byteOffset":96,"componentType":5123,"count":3,"type":"SCALAR"}],
+    "bufferViews":[{"buffer":0,"byteLength":104}],"buffers":[{"byteLength":104,"uri":"DATA"}]MORE}"#
+        .replace("NODE", node).replace("MATERIAL", material).replace("DATA", DATA).replace("DOT", DOT).replace("MORE", more)
+}
+
+priv fn load(text: str) -> Result<Model, str> needs { std.tasks.Tasks } { try { .Ok(read(std.bytes.of_str(text).view_of(), [])?) } catch { Bad { why } => .Err(why) } }
+
+priv fn why(text: str) -> str needs { std.tasks.Tasks } { match load(text) { .Ok(_) => "", .Err(w) => w.clone() } }
+
+priv fn corner(p: Part, i: u64) -> math.Vec3 { let v = p.index[i].to_u64() * 6; math.Vec3.add(p.center, math.Vec3.new(p.verts[v], p.verts[v + 1], p.verts[v + 2])) }
+
+test "a triangle keeps its place, material and texture" {
+    provide { std.tasks.PoolTasks } {
+        let r = load(doc("{\"mesh\":0,\"translation\":[5,0,0],\"scale\":[2,2,2]}", "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,1,1,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}},\"alphaMode\":\"MASK\",\"doubleSided\":true}", ""))
+        let .Ok(m) = r else { assert false; return }
+        assert m.parts.len() == 1 && m.triangles() == 1 && m.notes.len() == 0
+        assert m.lo == math.Vec3.new(5.0, 0.0, 0.0) && m.hi == math.Vec3.new(7.0, 2.0, 0.0)
+        assert corner(m.parts[0], 1) == math.Vec3.new(7.0, 0.0, 0.0)
+        assert std.f32.abs(m.parts[0].radius - 1.41421) < 0.001
+        let s = m.parts[0].surface
+        assert s.color.x == 0.5 && s.metallic == 0.0 && s.roughness == 1.0 && s.blend == .Cut && s.two_sided
+        assert s.base_map == 0 && s.normal_map == NONE && m.pictures.len() == 1 && m.pictures[0].srgb
+        assert m.pictures[0].pixels.len() == 4 && m.pictures[0].pixels[0] == 255 && m.pictures[0].pixels[1] == 128
+    }
+}
+
+test "a mirrored node still faces outward" {
+    provide { std.tasks.PoolTasks } {
+        let .Ok(m) = load(doc("{\"mesh\":0,\"scale\":[-1,1,1]}", "{}", "")) else { assert false; return }
+        let p = m.parts[0]
+        let face = math.Vec3.cross(math.Vec3.sub(corner(p, 1), corner(p, 0)), math.Vec3.sub(corner(p, 2), corner(p, 0)))
+        assert p.verts[5] > 0.9 && face.z > 0.0
+    }
+}
+
+test "parents move their children, and parts that share a material are joined" {
+    provide { std.tasks.PoolTasks } {
+        let .Ok(m) = load(doc("{\"children\":[1,2],\"translation\":[0,10,0]},{\"mesh\":0},{\"mesh\":0,\"translation\":[3,0,0]}", "{}", "")) else { assert false; return }
+        assert m.parts.len() == 1 && m.triangles() == 2
+        assert m.lo.y == 10.0 && m.hi.x == 4.0
+    }
+}
+
+test "missing normals give flat faces" {
+    provide { std.tasks.PoolTasks } {
+        let .Ok(m) = load(doc("{\"mesh\":0}", "{}", "").replace("\"NORMAL\":1,", "")) else { assert false; return }
+        assert m.parts[0].verts.len() == 18 && m.parts[0].verts[5] == 1.0
+    }
+}
+
+test "damaged and hostile files are refused, not trusted" {
+    provide { std.tasks.PoolTasks } {
+        let good = doc("{\"mesh\":0}", "{}", "")
+        assert why(good) == ""
+        assert why("hello").contains("not a valid glTF")
+        assert why(good.replace("\"count\":3,\"type\":\"VEC3\"", "\"count\":4000000000,\"type\":\"VEC3\"")).contains("past the end")
+        assert why(good.replace("\"byteOffset\":36", "\"byteOffset\":18446744073709551615")).contains("past the end")
+        assert why(good.replace("\"byteOffset\":96", "\"byteOffset\":12")).contains("past the last vertex")
+        assert why(doc("{\"children\":[0],\"mesh\":0}", "{}", "")).len > 0
+        assert why(doc("{\"mesh\":0}", "{}", ",\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]")).contains("KHR_draco_mesh_compression")
+        let out = good.replace(DATA, "../../secret.bin")
+        let refused = try { let _ = needs_files(std.bytes.of_str(out).view_of())?; false } catch { _ => true }
+        assert refused
+        let named = try { needs_files(std.bytes.of_str(good.replace(DATA, "my%20data.bin")).view_of())? } catch { _ => [] }
+        assert named.len() == 1 && named[0] == "my data.bin"
+    }
+}
+
+test "a picture that cannot be read is noted, and the model still loads" {
+    provide { std.tasks.PoolTasks } {
+        let .Ok(m) = load(doc("{\"mesh\":0}", "{\"normalTexture\":{\"index\":0}}", "").replace(DOT, "wood.ktx2")) else { assert false; return }
+        assert m.pictures.len() == 0 && m.parts[0].surface.normal_map == NONE
+        assert m.notes.len() == 1 && m.notes[0].contains("wood.ktx2")
+    }
+}

@@ -1,0 +1,16 @@
+/// Typed access to built-in columns.
+namespace bodot
+
+trait Source<C> {
+    fn name() -> str
+    fn column(t: engine.Table) -> view ecs.Col<C>
+    fn swap(mut t: engine.Table, mut c: ecs.Col<C>)
+}
+
+struct Builtin<C> {}
+
+impl<C: engine.Component> Source<C> for Builtin<C> {
+    fn name() -> str { engine.Component.name<C>() }
+    fn column(t: engine.Table) -> view ecs.Col<C> { engine.Component.column<C>(t) }
+    fn swap(mut t: engine.Table, mut c: ecs.Col<C>) { engine.Component.swap(mut t, mut c) }
+}

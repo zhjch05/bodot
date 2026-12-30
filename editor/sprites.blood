@@ -1,0 +1,74 @@
+namespace bodot
+
+fn selected_atlas(a: App) -> Option<engine.Atlas> {
+    let .Some(e)=a.main_pick() else { return .None }
+    let .Some(l)=a.w.find(e) else { return .None }
+    let col=a.w.tables[l.table.to_u64()].atlas.all()
+    if col.len==0 { .None } else { .Some(col[l.row.to_u64()].clone()) }
+}
+
+fn frame_region(sheet: engine.Atlas, width:u32, height:u32) -> Option<engine.FrameRect> {
+    let layout=sheet.layout()
+    let id=sheet.frame
+    if !layout.valid(id) { return .None }
+    if layout.rects.len()>0 {
+        let r=layout.rects[id.to_u64()]
+        if r.x+r.w>width || r.y+r.h>height { return .None }
+        return .Some(r)
+    }
+    if width==0 || height==0 || width%sheet.columns!=0 || height%sheet.rows!=0 { return .None }
+    let w=width/sheet.columns
+    let h=height/sheet.rows
+    .Some(engine.FrameRect { x:id%sheet.columns*w,y:id/sheet.columns*h,w,h })
+}
+
+fn sync_preview(mut a: App, mut gpu:render.Renderer, frame:u64) needs { std.sys.Fs,render.Mtl } {
+    if !a.dock_on || a.dock!=.Sprites { a.preview_key=""; return }
+    if frame%90==0 || a.preview_key.len==0 {
+        a.sprite_files.clear()
+        try {
+            for f in std.sys.Fs.list("sprites")? {
+                let n=f.name.lower()
+                if n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") { a.sprite_files.push("sprites/${f.name}") }
+            }
+        } catch { _ => () }
+    }
+    let .Some(s)=selected_atlas(a) else { a.preview_key="-"; a.preview_ratio=0.0; return }
+    if s.file.len==0 || s.file.starts_with("/") || s.file.contains("..") { a.preview_key="-"; a.preview_ratio=0.0; return }
+    let key="${s.frame} ${s.columns} ${s.rows} ${s.rects} ${s.file}"
+    if a.preview_key==key && frame%60!=0 { return }
+    let changed=try { std.sys.Fs.stat(s.file)?.modified.ns } catch { _ => 0 }
+    if a.preview_key==key && a.preview_stamp==changed { return }
+    a.preview_stamp=changed
+    a.preview_key=key.clone()
+    a.preview_ratio=0.0
+    let bytes=try { std.sys.Fs.read(s.file)? } catch { _ => return }
+    let pic=try { image.decode(bytes.view_of(),image.Caps.default())? } catch { _ => return }
+    let .Some(r)=frame_region(s,pic.w,pic.h) else { return }
+    let .Some(crop)=pack_frames([move pic],[r],r.w.to_u64()) else { return }
+    if gpu.add_sheet("/preview",r.w.to_u64(),r.h.to_u64(),crop.picture.pixels.view_of()) {
+        a.preview_ratio=r.w.to_f32()/r.h.to_f32()
+    }
+}
+
+fn sprite_browser(a:App, mut v:ui.View<Msg>, l:Look) {
+    let .Some(e)=a.main_pick() else { word(mut v,"pick","Select a sprite in the scene",l.dim); return }
+    v.row("browser",ui.Box { h:.Fill,gap:10.0,pad:ui.Insets.all(8.0) }) { mut v =>
+        v.scroll("files",ui.Box { w:px(230.0),h:.Fill,gap:4.0 }) { mut v =>
+            for i in 0..a.sprite_files.len() {
+                let file=a.sprite_files[i]
+                v.row_at("file",i,ui.Box { h:px(24.0),style:l.row }) { mut v => word(mut v,"label",file,l.dim) }
+                v.on_click(.Run("set #${e.ix} atlas.file=${ecs.quote(file)}"))
+            }
+        }
+        if selected_atlas(a) is .Some(s) {
+            if a.preview_ratio>0.0 && ui.ExternalSlot.new(2) is .Some(slot) {
+                let h=std.f32.min(92.0,144.0/a.preview_ratio)
+                v.image("frame",ui.Size { w:h*a.preview_ratio,h },ui.ImageId.external(slot))
+            } else { word(mut v,"missing","Missing sheet or invalid frame",l.dim) }
+            if s.frame>0 { text_button(mut v,"prev","‹",l.tile,.Run("set #${e.ix} atlas.frame=${s.frame-1}")) }
+            word(mut v,"id","#${s.frame}",l.bold)
+            if s.frame.to_u64()+1<s.layout().size.to_u64() { text_button(mut v,"next","›",l.tile,.Run("set #${e.ix} atlas.frame=${s.frame+1}")) }
+        }
+    }
+}

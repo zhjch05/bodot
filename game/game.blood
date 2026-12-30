@@ -1,0 +1,172 @@
+/// Roll: steer a ball, collect every ring, stay away from the red ones.
+///
+/// The host calls `start` once, then `update` before and `after` behind each physics step, 120
+/// times a second. Save this file while the editor runs and it builds the new rules for you.
+namespace game
+
+const PLAYER: u64 = engine.bit("player")
+const PICKUP: u64 = engine.bit("pickup")
+const ENEMY: u64 = engine.bit("enemy")
+const FOLLOW: u64 = engine.bit("follow")
+
+@derive(Copy, Eq)
+pub enum Phase { Playing, Won, Lost }
+
+/// Text the player sees over the picture.
+pub struct Hud { pub score: str = "", pub clock: str = "", pub title: str = "", pub note: str = "" }
+
+/// Everything about a round that is not an entity.
+pub enum Notice { Pickup(f32), Defeat, Victory }
+
+pub struct Game {
+    pub actions: engine.Actions = engine.Actions {},
+    pub notices: Vec<Notice> = [],
+    pub jump_delay: engine.Timer = engine.Timer { period: 12, elapsed: 12 },
+
+    pub phase: Phase = .Playing,
+    pub points: f32 = 0.0,
+    pub taken: u64 = 0,
+    pub total: u64 = 0,
+    pub time: f32 = 0.0,
+    pub hud: Hud = Hud {},
+    /// Set to ask the host to put the scene back and call `start` again.
+    pub restart: bool = false,
+    /// Where the camera looks from: turned by dragging or the right stick.
+    priv yaw: f32 = 0.0,
+    priv tilt: f32 = 0.0,
+    priv focus: math.Vec3 = math.Vec3.ZERO,
+}
+
+pub fn Game.new() -> Game { Game {} }
+
+/// Whether a scene has what this game needs. Other scenes play as plain simulations.
+pub fn playable(w: ecs.World<engine.Table>) -> bool { engine.first(w, PLAYER | engine.BODY) is .Some(_) && engine.first(w, engine.CAMERA) is .Some(_) }
+
+pub fn Game.start(mut g: Game, mut w: ecs.World<engine.Table>) {
+    g = Game { actions: g.actions }
+    for t in w.tables { if ecs.matches(t, PICKUP, 0) { g.total += t.pickup.len() } }
+    if player_at(w) is .Some(x) { g.focus = x.position }
+    if playable(w) { g.aim(mut w, 1.0) }
+    g.write_hud()
+}
+
+/// Reads input and decides velocities. `p` answers questions about what is where.
+pub fn Game.update(mut g: Game, mut w: ecs.World<engine.Table>, p: engine.Physics, input: engine.Input, dt: f32) {
+    g.notices.clear()
+    let _ = g.jump_delay.advance(1)
+    if g.phase != .Playing {
+        if g.actions.restart.hit(input) { g.restart = true }
+    } else { g.time += dt }
+    g.yaw -= input.look.x * 0.006 + input.right.x * 2.4 * dt
+    g.tilt = std.f32.clamp(g.tilt - input.look.y * 0.004 + input.right.y * 1.5 * dt, -0.7, 0.45)
+    let keys = if g.phase == .Playing { input } else { engine.Input.none() }
+    if steer(mut w, p, g.actions.direction(keys), g.actions.jump.hit(keys) && g.jump_delay.finished(), g.yaw, dt) { g.jump_delay.restart() }
+    chase(mut w, g.phase == .Playing, dt)
+}
+
+/// Looks at where physics left everything.
+pub fn Game.after(mut g: Game, mut w: ecs.World<engine.Table>, dt: f32) {
+    if player_at(w) is .Some(x) && g.phase == .Playing {
+        let r = x.scale.x * 0.5
+        for e in engine.near(w, PICKUP, x.position, r) {
+            if ecs.World.get(w, e, engine.bit_of(PICKUP), 0) is .Some(.Float { v }) { g.notices.push(.Pickup(v)) }
+
+            let _ = w.despawn(e)
+        }
+        // Physics leaves two balls just apart, so touching has a little slack.
+        if engine.near(w, ENEMY, x.position, r * 1.06).len() > 0 { g.notices.push(.Defeat) }
+        for event in g.notices {
+            match event {
+                .Pickup(value) => { g.points += value; g.taken += 1 }
+                .Defeat => g.phase = .Lost
+                .Victory => ()
+            }
+        }
+        if g.phase == .Playing && g.total > 0 && g.taken == g.total { g.phase = .Won; g.notices.push(.Victory) }
+    }
+    g.aim(mut w, dt)
+    g.write_hud()
+}
+
+priv fn player_at(w: ecs.World<engine.Table>) -> Option<engine.Transform> {
+    if engine.first(w, PLAYER | engine.BODY) is .Some(e) { engine.world_transform(w, e) } else { .None }
+}
+
+/// Moves `v` toward `want` on the ground plane, by at most `most`.
+priv fn toward(v: math.Vec3, want: math.Vec3, most: f32) -> math.Vec3 {
+    let d = math.Vec3.new(want.x - v.x, 0.0, want.z - v.z)
+    let n = math.Vec3.length(d)
+    if n <= most || n < 0.0001 { return math.Vec3.new(want.x, v.y, want.z) }
+    math.Vec3.add(v, math.Vec3.scale(d, most / n))
+}
+
+/// How a ball of radius `r` turns, in degrees a second, when it rolls at `v`.
+priv fn rolling(v: math.Vec3, r: f32) -> math.Vec3 { math.Vec3.scale(math.Vec3.new(v.z, 0.0, -v.x), 57.29578 / std.f32.max(r, 0.05)) }
+
+priv fn steer(mut w: ecs.World<engine.Table>, p: engine.Physics, d: math.Vec2, jump: bool, yaw: f32, dt: f32) -> bool {
+    let jumped = false
+    // Forward is away from the camera.
+    let dir = math.Quat.mul_vec3(math.Quat.from_rotation_y(yaw), math.Vec3.new(d.x, 0.0, -d.y))
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], PLAYER | engine.BODY | engine.TRANSFORM, 0) { continue }
+        for r in 0..w.tables[i].player.len() {
+            let me = w.tables[i].player.all()[r]
+            let x = w.tables[i].transform.all()[r]
+            let grounded = p.grounded(w, w.tables[i].head.ids.all()[r])
+            let v = toward(w.tables[i].body.all()[r].velocity, math.Vec3.scale(dir, me.speed), me.speed * dt * (if grounded { 3.5 } else { 1.2 }))
+            if jump && grounded { v.y = me.jump; jumped = true }
+            let body = w.tables[i].body.edit()
+            body[r].velocity = v
+            if grounded { body[r].turn = rolling(v, x.scale.x * 0.5) }
+        }
+    }
+    jumped
+}
+
+priv fn chase(mut w: ecs.World<engine.Table>, awake: bool, dt: f32) {
+    let target = player_at(w)
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], ENEMY | engine.BODY | engine.TRANSFORM, 0) { continue }
+        for r in 0..w.tables[i].enemy.len() {
+            let e = w.tables[i].enemy.all()[r]
+            let x = w.tables[i].transform.all()[r]
+            let want = math.Vec3.ZERO
+            if target is .Some(t) && awake {
+                let d = math.Vec3.sub(t.position, x.position)
+                d.y = 0.0
+                if math.Vec3.length(d) < e.sight { want = math.Vec3.scale(math.Vec3.normalize_or_zero(d), e.speed) }
+            }
+            let v = toward(w.tables[i].body.all()[r].velocity, want, e.speed * dt * 1.5)
+            let body = w.tables[i].body.edit()
+            body[r].velocity = v
+            body[r].turn = rolling(v, x.scale.x * 0.5)
+        }
+    }
+}
+
+/// Places the following camera.
+priv fn Game.aim(mut g: Game, mut w: ecs.World<engine.Table>, dt: f32) {
+    let .Some(p) = player_at(w) else { return }
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], FOLLOW | engine.CAMERA | engine.TRANSFORM, 0) { continue }
+        for r in 0..w.tables[i].follow.len() {
+            let f = w.tables[i].follow.all()[r]
+            g.focus = math.Vec3.lerp(g.focus, p.position, 1.0 - std.f32.exp(-f.stiffness * dt))
+            let q = math.Quat.mul(math.Quat.from_rotation_y(g.yaw), math.Quat.from_rotation_x(std.f32.clamp(f.pitch * 0.017453292 + g.tilt, -1.5, -0.03)))
+            let x = w.tables[i].transform.edit()
+            x[r].rotation = q
+            x[r].position = math.Vec3.add(g.focus, math.Quat.mul_vec3(q, math.Vec3.new(0.0, 0.0, f.distance)))
+        }
+    }
+}
+
+priv fn Game.write_hud(mut g: Game) {
+    let s = g.time.to_u64()
+    let clock = "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+    g.hud = Hud {
+        score: if g.total > 0 { "${g.taken} / ${g.total}" } else { "" },
+        clock: clock.clone(),
+        title: match g.phase { .Playing => "", .Won => "You got them all", .Lost => "Caught" },
+        note: match g.phase { .Playing => "", .Won => "$clock. Press Enter to play again", .Lost => "Press Enter to try again" },
+    }
+}

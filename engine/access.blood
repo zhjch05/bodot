@@ -1,0 +1,8 @@
+namespace engine
+
+@deriver(ecs.derive_component, uses: [ecs.exchange])
+pub trait Component {
+    fn name() -> str
+    fn column(t: Table) -> view ecs.Col<Self>
+    fn swap(mut t: Table, mut c: ecs.Col<Self>)
+}

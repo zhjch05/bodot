@@ -1,0 +1,110 @@
+namespace game
+
+priv fn world_of(text: str) -> ecs.World<engine.Table> {
+    let w = ecs.World.new<engine.Table>()
+    let r = engine.load(mut w, text)
+    if !r.ok { assert r.text == "" }
+    w
+}
+
+priv const ARENA: str = """
+    spawn "Player" player body mesh.shape=sphere transform.position=(0, 0.5, 0)
+    spawn "Camera" camera follow
+    """
+
+priv fn play(mut g: Game, mut w: ecs.World<engine.Table>, mut p: engine.Physics, mut i: engine.Input, n: u64) needs { std.tasks.Tasks } {
+    for _k in 0..n {
+        g.update(mut w, p, i, engine.STEP)
+        p.step(mut w, engine.STEP)
+        g.after(mut w, engine.STEP)
+        i.settle()
+    }
+}
+
+priv fn at(w: ecs.World<engine.Table>) -> math.Vec3 { if player_at(w) is .Some(x) { x.position } else { math.Vec3.ZERO } }
+
+test "holding W rolls away from the camera, and turning the camera turns W" {
+    provide { std.tasks.PoolTasks } {
+        let w = world_of(ARENA)
+        let g = Game.new()
+        g.start(mut w)
+        let p = engine.Physics.new()
+        let i = engine.Input.none()
+        i.set('w', true)
+        play(mut g, mut w, mut p, mut i, 60)
+        assert at(w).z < -1.0 && std.f32.abs(at(w).x) < 0.01
+        g.start(mut w)
+        g.yaw = 1.5707963
+        let from = at(w)
+        play(mut g, mut w, mut p, mut i, 120)
+        assert at(w).x < from.x - 2.0
+    }
+}
+
+test "a tap of space jumps once, and only from the ground" {
+    provide { std.tasks.PoolTasks } {
+        let w = world_of(ARENA)
+        let g = Game.new()
+        g.start(mut w)
+        let p = engine.Physics.new()
+        let i = engine.Input.none()
+        let top: f32 = 0.0
+        for k in 0..240 {
+            if k == 5 || k == 40 { i.set(engine.KEY_SPACE, true); i.set(engine.KEY_SPACE, false) }
+            play(mut g, mut w, mut p, mut i, 1)
+            top = std.f32.max(top, at(w).y)
+        }
+        // 6 m/s against gravity rises 1.8 m. A second jump in the air would go higher.
+        assert top > 2.0 && top < 2.5
+        assert at(w).y < 0.55
+    }
+}
+
+test "rings score and win, hunters end the round" {
+    provide { std.tasks.PoolTasks } {
+        let w = world_of(ARENA.concat("\nspawn \"Ring\" pickup pickup.points=5 transform.position=(0, 0.5, -2)\n"))
+        let g = Game.new()
+        g.start(mut w)
+        let p = engine.Physics.new()
+        let i = engine.Input.none()
+        i.set('w', true)
+        assert g.total == 1 && g.hud.score == "0 / 1"
+        play(mut g, mut w, mut p, mut i, 120)
+        assert g.phase == .Won && g.points == 5.0
+        i.clear()
+        i.set(engine.KEY_ENTER, true)
+        play(mut g, mut w, mut p, mut i, 1)
+        assert g.restart
+
+        let w2 = world_of(ARENA.concat("\nspawn \"Hunter\" enemy body transform.position=(4, 0.5, 0)\n"))
+        g.start(mut w2)
+        i.clear()
+        play(mut g, mut w2, mut p, mut i, 360)
+        assert g.phase == .Lost
+    }
+}
+
+test "the clock gives a 60, 120 or 144 Hz display the same game speed" {
+    for hz in [60.0f32, 120.0, 144.0, 97.0] {
+        let c = engine.Clock.new()
+        let n: u64 = 0
+        for _k in 0..(hz * 10.0).to_u64() { n += c.take(1.0 / hz) }
+        assert n >= 1190 && n <= 1201
+    }
+    // A stutter slows the game down; it does not make it leap.
+    let c = engine.Clock.new()
+    assert c.take(1.0) == 6
+}
+
+test "two readers can observe a pickup until the next tick" { provide { std.tasks.PoolTasks } {
+    let w=world_of(ARENA.concat("\nspawn \"Coin\" pickup.points=7 transform.position=(0,0.5,0)"))
+    let g=Game.new()
+    g.start(mut w)
+    let p=engine.Physics.new()
+    let i=engine.Input.none()
+    play(mut g,mut w,mut p,mut i,1)
+    assert g.points==7.0 && g.notices.len()==2 && g.notices[0] is .Pickup(n) && n==7.0
+    assert g.notices[1] is .Victory
+    play(mut g,mut w,mut p,mut i,1)
+    assert g.notices.len()==0 && g.points==7.0
+} }

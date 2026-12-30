@@ -1,0 +1,6 @@
+Package {
+    name: "components"
+    src: "."
+    caps: []
+    deps: [Dep { name: "ecs" }]
+}

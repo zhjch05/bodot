@@ -1,0 +1,72 @@
+/// Persistent identifiers belong to the authored world. Checking the generation
+/// prevents a replacement entity in a recycled slot from inheriting the old key.
+namespace ecs
+
+/// Ordered source tokens, including inherited declarations and resets.
+pub struct SourceToken {
+    pub file: str, pub line: u64, pub record: str, pub target: str, pub token: str,
+}
+
+pub struct Origin {
+    pub trace: Vec<SourceToken> = [],
+    pub id: str,
+    pub entity: Entity,
+    pub mask: Membership,
+    pub baseline: str,
+    pub origin: str,
+}
+
+pub struct Document {
+    pub bindings: Vec<Binding> = [],
+    /// Empty for an unsaved document. The editor advances this only after publication.
+    pub disk: str = "",
+    pub rebased: bool = false,
+    pub revision: str = "",
+    pub assets: Vec<str> = [],
+    pub source: str = "",
+    pub reserved: Set<str> = Set.new<str>(),
+    pub rows: Vec<Origin> = [],
+    pub index: Map<str, u32> = Map.new<str, u32>(),
+}
+
+pub fn World.named<T: Table + std.Storable>(w: World<T>, id: str) -> Option<Entity> {
+    let .Some(ix) = w.document.index.get_view(id) else {
+        // New editor spawns have a deterministic provisional id until saved.
+        for t in w.tables {
+            for e in Table.head(t).ids.all() {
+                if w.scene_id(e) == id { return .Some(e) }
+            }
+        }
+        return .None
+    }
+    let e = w.document.rows[ix.to_u64()].entity
+    if w.alive(e) { .Some(e) } else { .None }
+}
+
+pub fn World.scene_id<T: Table + std.Storable>(w: World<T>, e: Entity) -> str {
+    let i = e.ix.to_u64()
+    if i < w.document.rows.len() && w.document.rows[i].entity == e { return w.document.rows[i].id.clone() }
+    let id = "e${e.ix}_${e.gen}"
+    while w.document.index.contains(id) || w.document.reserved.contains(id) { id = "_$id" }
+    id
+}
+
+/// Unsaved authoring intent is independent of the resolved component value.
+/// Handles include generations so recycled slots cannot adopt an old override.
+pub struct Binding { pub e: Entity, pub bit:u64, pub field:u64, pub token:str }
+
+pub fn Document.binding(d: Document,e:Entity,bit:u64,field:u64) -> str {
+    for b in d.bindings { if b.e==e && b.bit==bit && b.field==field { return b.token.clone() } }
+    ""
+}
+
+pub fn Document.bind(mut d:Document,e:Entity,bit:u64,field:u64,token:str) {
+    for i in 0..d.bindings.len() {
+        let b=d.bindings[i]
+        if b.e==e && b.bit==bit && b.field==field {
+            d.bindings[i].token=token.clone()
+            return
+        }
+    }
+    if token!="" { d.bindings.push(Binding { e,bit,field,token:token.clone() }) }
+}

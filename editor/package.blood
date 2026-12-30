@@ -1,0 +1,24 @@
+/// `bodot`: the editor, the headless renderer and the agent endpoint in one binary.
+Package {
+    name: "bodot"
+    src: "."
+    deps: [
+        Dep { name: "resources" }
+        Dep { name: "components" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ecs" }
+        Dep { name: "engine" }
+        Dep { name: "rigid" }
+        Dep { name: "gltf" }
+        Dep { name: "game" }
+        Dep { name: "pad", allow_ffi: true }
+        Dep { name: "dialog", allow_ffi: true }
+        Dep { name: "render", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

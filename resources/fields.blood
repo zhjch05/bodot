@@ -1,0 +1,177 @@
+namespace resources
+
+/// A single declared leaf. The system signature determines read or write access.
+pub struct At<T, F> { pub value: F }
+
+pub fn overlaps(keys: Vec<str>, key: str) -> bool {
+    for other in keys {
+        if key == other { return true }
+        if key.len > other.len && key.starts_with(other) && (key.find("#") ?? key.len) == other.len { return true }
+        if other.len > key.len && other.starts_with(key) && (other.find("#") ?? other.len) == key.len { return true }
+    }
+    false
+}
+
+pub fn field_key<T: Key>(path: str) -> str { "${Key.path<T>()}#$path" }
+
+fn position(record: Record, path: str) -> u64 {
+    for i in 0..record.names.len() { if record.names[i] == path { return i } }
+    assert false
+    0
+}
+
+/// Workers start with holes for all unowned fields. When several workers
+/// initialize a missing resource, the first join supplies the untouched defaults.
+fn transfer_field(mut src: State, mut dest: State, root: str, path: str, restoring: bool) {
+    let from = src.values.index_of(root) ?? src.values.len()
+    if from == src.values.len() { return }
+    let to = dest.values.index_of(root) ?? dest.values.len()
+    if to == dest.values.len() {
+        if restoring {
+            let .Some(entry) = src.values.remove(root) else { assert false; return }
+            dest.values.insert(root.clone(), move entry)
+            return
+        }
+        let .Some(entry) = src.values.get_view(root) else { assert false; return }
+        let blank = Record {}
+        for i in 0..entry.value.names.len() { append_cell(mut blank, entry.value.names[i], .Vacant) }
+        dest.values.insert(root.clone(), Stored<Record> { value: move blank, stamp: entry.stamp })
+    }
+    let source = src.values.values_view_mut()
+    let target = dest.values.values_view_mut()
+    let i = position(source[from].value, path)
+    target[to].value.fields[i] = std.mem.replace(mut source[from].value.fields[i], Cell.Vacant)
+    target[to].value.stamps[i] = source[from].value.stamps[i]
+    target[to].stamp = std.num.max(target[to].stamp, source[from].stamp)
+}
+
+fn ensure<T: Key + Native + std.Default + std.Storable>(mut state: State) {
+    if state.values.get_view(Key.path<T>()) is .Some(_) { return }
+    let value = std.Default.default<T>()
+    let record = Record {}
+    Native.exchange(mut value, mut record)
+    state.values.insert(Key.path<T>(), Stored<Record> { value: move record, stamp: 0 })
+}
+
+fn take_cell<T: Key + Native>(mut state: State, path: str) -> Cell {
+    let index = state.values.index_of(Key.path<T>()) ?? state.values.len()
+    if index == state.values.len() { assert false; return .Vacant }
+    let slots = state.values.values_view_mut()
+    std.mem.replace(mut slots[index].value.fields[Native.index<T>(path)], Cell.Vacant)
+}
+
+fn commit<T: Key + Native>(mut state: State, path: str, move cell: Cell) {
+    let index = state.values.index_of(Key.path<T>()) ?? state.values.len()
+    if index == state.values.len() { assert false; return }
+    let slots = state.values.values_view_mut()
+    let i = Native.index<T>(path)
+    let stamp = std.num.max(slots[index].stamp + 1, std.perf.now_ns())
+    slots[index].value.fields[i] = move cell
+    slots[index].value.stamps[i] = stamp
+    slots[index].stamp = stamp
+}
+
+pub fn edit<T: Key + Native + std.Default + std.Storable, F: Field>(mut state: State, path: str) -> F {
+    ensure<T>(mut state)
+    Field.take<F>(take_cell<T>(mut state, path))
+}
+pub fn save<T: Key + Native, F: Field + std.Default + std.Storable>(mut state: State, path: str, mut item: F) {
+    commit<T>(mut state, path, Field.store(std.mem.take(mut item)))
+}
+pub fn edit_packed<T: Key + Native + std.Default + std.Storable, F: bind.Pack + std.Default>(mut state: State, path: str) -> F {
+    ensure<T>(mut state)
+    decode<F>(take_cell<T>(mut state, path))
+}
+pub fn save_packed<T: Key + Native, F: bind.Pack>(mut state: State, path: str, mut item: F) {
+    commit<T>(mut state, path, .Packed(pack(item)))
+}
+
+pub fn defaults<T: Key + Native + std.Default + std.Storable>(state: State, source: Option<view State>) -> T {
+    if borrow<T>(state, source).record is .Some(_) { return Native.empty<T>() }
+    std.Default.default<T>()
+}
+
+pub fn inspect<T: Key + Native, F: Field + std.Clone>(state: State, source: Option<view State>, path: str, fallback: F) -> F {
+    let read = borrow<T>(state, source)
+    let .Some(cell) = lookup(read, path) else { return fallback.clone() }
+    Field.take<F>(cell.to_owned())
+}
+pub fn inspect_packed<T: Key + Native, F: bind.Pack + std.Default + std.Clone>(state: State, source: Option<view State>, path: str, fallback: F) -> F {
+    let read = borrow<T>(state, source)
+    let .Some(cell) = lookup(read, path) else { return fallback.clone() }
+    decode<F>(cell)
+}
+
+fn peek_from<T: Key + Native, F: Field + std.Storable>(state: State, path: str, fallback: view F) -> view F from { state, fallback } {
+    let .Some(entry) = state.values.get_view(Key.path<T>()) else { return fallback }
+    let .Some(item) = Field.borrow<F>(entry.value.fields[Native.index<T>(path)]) else { assert false; return fallback }
+    item
+}
+
+pub fn peek<T: Key + Native, F: Field + std.Storable>(state: State, source: Option<view State>, path: str, fallback: view F) -> view F from { state, source, fallback } {
+    if source is .Some(world) { return peek_from<T, F>(world, path, fallback) }
+    peek_from<T, F>(state, path, fallback)
+}
+
+/// Projection declarations associate each selected leaf name with its owner.
+/// The declaration is metadata only. Systems receive the inferred field types.
+pub struct Selection<T> {}
+pub fn selection<T>() -> Selection<T> { Selection<T> {} }
+
+pub struct Leaf { pub path: str, pub ty: std.meta.Ty }
+
+priv fn find_leaf(s: std.meta.Schema, owner: std.meta.Def, prefix: str, selector: str, mut stack: Vec<u64>, mut matches: Vec<Leaf>) fails { std.meta.Refused } {
+    if stack.contains(owner.id) { fail std.meta.Refused { field: selector.clone(), reason: "recursive resource layout" } }
+    stack.push(owner.id)
+    let .Struct { fields, .. } = std.meta.def_info(s, owner).shape else { fail std.meta.Refused { field: selector.clone(), reason: "expected a resource struct" } }
+    for f in fields {
+        if f.name == "__shape" { continue }
+        let path = "$prefix${f.name}"
+        if group_type(s, f.ty) is .Some(child) {
+            find_leaf(s, child, "$path.", selector, mut stack, mut matches)?
+        } else if f.name == selector || path.replace(".", "__") == selector {
+            matches.push(Leaf { path, ty: f.ty })
+        }
+    }
+    let _ = stack.pop() ?? 0
+}
+
+pub fn resolve_leaf(s: std.meta.Schema, owner: std.meta.Ty, selector: str) -> Leaf fails { std.meta.Refused } {
+    let .Some(def) = group_type(s, owner) else { fail std.meta.Refused { field: selector.clone(), reason: "use the resource type as the selector's type" } }
+    let matches: Vec<Leaf> = []
+    let stack: Vec<u64> = []
+    find_leaf(s, def, "", selector, mut stack, mut matches)?
+    if matches.len() == 0 { fail std.meta.Refused { field: selector.clone(), reason: "unknown resource leaf" } }
+    if matches.len() != 1 { fail std.meta.Refused { field: selector.clone(), reason: "ambiguous resource leaf, qualify the name with group__leaf" } }
+    matches[0].clone()
+}
+
+@deriver(resources.derive_projection, outputs: ["struct {T}.View", "struct {T}.Mut"], uses: [resources.Selection])
+pub trait Projection {}
+
+pub fn derive_projection(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    let views: Vec<std.meta.StructField> = []
+    let writes: Vec<std.meta.StructField> = []
+    for f in s.fields() {
+        if f.name == "__selection" { fail std.meta.Refused { field: f.name.clone(), reason: "reserved projection field" } }
+        let leaf = resolve_leaf(s, f.ty, f.name)?
+        let ty = leaf.ty
+        if direct(s, ty) && !(s.types[ty.id] is .Scalar { .. }) && !(s.types[ty.id] is .Bool) {
+            ty = std.meta.push_ty(mut b, .View { elem: leaf.ty })
+        }
+        views.push(std.meta.StructField { name: f.name.clone(), ty, private: f.private })
+        writes.push(std.meta.StructField { name: f.name.clone(), ty: leaf.ty, private: f.private })
+    }
+    if views.len() == 0 { fail std.meta.Refused { field: "", reason: "select at least one resource leaf" } }
+    let owner = std.meta.named_ty(mut b, s.target)
+    let marker = std.meta.declared_use(s, "resources.Selection")?
+    let ty = std.meta.push_ty(mut b, .Named { def: marker, args: [owner] })
+    views.push(std.meta.StructField { name: "__selection", ty })
+    writes.push(std.meta.StructField { name: "__selection", ty })
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.View", fields: views },
+        .Struct { name: "${info.name}.Mut", fields: writes },
+    ])
+}

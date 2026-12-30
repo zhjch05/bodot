@@ -1,0 +1,57 @@
+/// An independent query owns column handles for the duration of one call.
+/// A group cannot resize, reorder, or detach rows. IDs are snapshots.
+namespace bodot
+
+struct Block<C> { table: u64, ids: Vec<ecs.Entity>, data: ecs.Col<C> }
+pub struct Rows<C> { priv blocks: Vec<Block<C>> = [], priv count: u64 = 0 }
+
+pub fn Rows.len<C>(rows: Rows<C>) -> u64 { rows.count }
+pub fn Rows.each<C>(rows: Rows<C>, f: (ecs.Entity, C) -> ()) {
+    for block in rows.blocks {
+        let values = block.data.all()
+        for i in 0..values.len() { f(block.ids[i], values[i]) }
+    }
+}
+pub fn Rows.edit<C: std.Storable>(mut rows: Rows<C>, f: (ecs.Entity, mut C) -> ()) {
+    for k in 0..rows.blocks.len() {
+        let values = rows.blocks[k].data.edit()
+        for i in 0..values.len() { f(rows.blocks[k].ids[i], mut values[i]) }
+    }
+}
+
+priv fn gather<C: std.Storable, S: Source<C>>(mut q: Query) -> Rows<C> {
+    let rows = Rows<C> {}
+    let bit = mask(Source.name<S>())
+    for i in 0..q.tables.len() {
+        if q.tables[i].head.mask & bit == 0 || q.tables[i].head.ids.len() == 0 { continue }
+        let ids = q.tables[i].head.ids.all().to_vec()
+        let data = ecs.Col.new<C>()
+        Source.swap<S>(mut q.tables[i], mut data)
+        rows.count += ids.len()
+        rows.blocks.push(Block<C> { table: i, ids, data })
+    }
+    rows
+}
+
+priv fn release<C: std.Storable, S: Source<C>>(mut q: Query, mut rows: Rows<C>) {
+    for i in 0..rows.blocks.len() {
+        let table = rows.blocks[i].table
+        Source.swap<S>(mut q.tables[table], mut rows.blocks[i].data)
+    }
+}
+
+pub fn builtin_group<C: engine.Component + std.Storable>(mut q: Query) -> Rows<C> { gather<C, Builtin<C>>(mut q) }
+pub fn builtin_release<C: engine.Component + std.Storable>(mut q: Query, mut rows: Rows<C>) { release<C, Builtin<C>>(mut q, mut rows) }
+
+pub fn group_query(mut q: Query) { q.grouped = true }
+
+pub fn builtin_optional<C: engine.Component + std.Clone + std.Storable>(q: Query, row: u64) -> Option<C> {
+    let data = builtin_view<C>(q)
+    if row < data.len() { copied(data[row]) } else { .None }
+}
+pub fn optional_query(mut q: Query) {
+    if q.action != .Inspect { return }
+    if q.last_read == 0 && q.access.len() > 0 { q.access[q.access.len() - 1].optional = true }
+    else { q.optional = q.optional | q.last_read }
+}
+priv fn copied<C: std.Clone + std.Storable>(value: C) -> Option<C> { .Some(value.clone()) }

@@ -1,0 +1,10 @@
+/// A per-world, one-tick message buffer. Producers append during a stage.
+/// Each downstream reader sees the same ordered slice, through AfterPhysics.
+namespace ecs
+
+pub struct Events<T> { priv items: Vec<T> = [] }
+
+pub fn Events.new<T>() -> Events<T> { Events<T> {} }
+pub fn Events.send<T>(mut events: Events<T>, move item: T) { events.items.push(move item) }
+pub fn Events.read<T>(events: Events<T>) -> [T] { events.items.view_of() }
+pub fn Events.clear<T>(mut events: Events<T>) { events.items.clear() }

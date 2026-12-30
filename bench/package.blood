@@ -1,0 +1,11 @@
+/// `bench`: engine throughput measurements.
+Package {
+    name: "bench"
+    src: "."
+    entry: "bench.main"
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "ecs" }
+        Dep { name: "engine" }
+    ]
+}

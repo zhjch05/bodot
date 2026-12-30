@@ -1,0 +1,161 @@
+/// Source revisions cover the exact root bytes and only the transitively mounted
+/// assets. Length framing keeps file names and content digests unambiguous.
+namespace bodot
+
+fn content_id(text: str) -> str {
+    std.text.to_hex(std.hash.blake3(std.bytes.of_str(text).view_of()).to_vec())
+}
+
+fn revision_of(g: Guard, text: str) -> str {
+    let key = content_id(text)
+    for pair in g.files { key = "$key ${pair.0.len} ${pair.0} ${pair.1}" }
+    content_id(key)
+}
+
+struct Guard {
+    expected: str = "",
+    files: Vec<(str,str)> = [],
+}
+
+fn scene_guard(w: ecs.World<engine.Table>) -> Guard {
+    let g = Guard { expected:w.document.revision.clone() }
+    for path in w.document.assets {
+        if w.library.get_view(path) is .Some(src) { g.files.push((path.clone(),content_id(src))) }
+    }
+    move g
+}
+
+/// Keep the lock on a separate inode because write_atomic replaces the target.
+/// All Bodot writers in the project participate, including writes to mounts.
+fn publish(path: str, text: str, guard: Guard, create: bool) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(HOME)?
+        let fd = std.sys.Fs.open(".bodot/scenes.lock",.ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.lock(fd,.ExclusiveNonBlocking)? } catch { _ => return "conflict: cannot acquire scene writer lock" }
+        publish_locked(path,text,guard,create)
+    } catch { _ => "cannot lock $path" }
+}
+
+fn publish_locked(path: str, text: str, guard: Guard, create: bool) -> str needs { std.sys.Fs } {
+    try {
+        for pair in guard.files {
+            if pair.0.starts_with("blood:") { continue }
+            let now = std.sys.Fs.read_text(pair.0) ?? ""
+            if now=="" || content_id(now)!=pair.1 { return "conflict: ${pair.0} changed or missing" }
+        }
+        if create {
+            if std.sys.Fs.exists(path)? { return "conflict: $path already exists" }
+        } else {
+            let now = std.sys.Fs.read_text(path) ?? ""
+            if now=="" || revision_of(guard,now)!=guard.expected { return "conflict: $path changed or missing" }
+        }
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(text).view_of())?
+        ""
+    } catch { _ => "cannot lock or write $path" }
+}
+
+/// A digest alone cannot reconstruct the three-way base. Keep source snapshots
+/// local to the project, including the exact virtual and file mounts used.
+@derive(std.Json)
+struct SavedAsset { path: str, text: str }
+@derive(std.Json)
+struct SavedSource { root: str, assets: Vec<SavedAsset> }
+
+fn remember(w: ecs.World<engine.Table>, text: str, revision: str) -> bool needs { std.sys.Fs } {
+    let path=".bodot/bases/$revision"
+    try {
+        std.sys.Fs.make_dir_all(".bodot/bases")?
+        if std.sys.Fs.exists(path)? { return retain(revision,CACHE_LIMIT) }
+        let assets: Vec<SavedAsset>=[]
+        for key in w.document.assets {
+            let .Some(src)=w.library.get_view(key) else { return false }
+            assets.push(SavedAsset { path:key.clone(),text:src.to_owned() })
+        }
+        let json=std.json.encode(SavedSource { root:text.clone(),assets })
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(json).view_of())?
+        retain(revision,CACHE_LIMIT)
+    } catch { _ => false }
+}
+
+fn recall(mut base: ecs.World<engine.Table>, revision: str) -> bool needs { std.sys.Fs } {
+    if !valid_revision(revision) { return false }
+    try {
+        let src=std.json.decode<SavedSource>(std.sys.Fs.read_text(".bodot/bases/$revision")?)?
+        for asset in src.assets { base.library.insert(asset.path.clone(),asset.text.clone()) }
+        if !engine.load(mut base,src.root).ok { return false }
+        revision_of(scene_guard(base),src.root)==revision
+    } catch { _ => false }
+}
+
+priv fn valid_revision(revision:str) -> bool {
+    if revision.len!=64 { return false }
+    for i in 0..revision.len {
+        let c=revision.byte(i)
+        if !(c>='0' && c<='9') && !(c>='a' && c<='f') { return false }
+    }
+    true
+}
+
+/// Calls run under scenes.lock, shared with commits. A tab already carries its
+/// own merge base in memory. Long-lived offline jobs can explicitly pin theirs.
+priv const CACHE_LIMIT:u64=64
+priv const RECENT:str=".bodot/base-order"
+struct CachedBase { name:str, modified:i64 }
+
+fn pin_revision(revision:str,on:bool) -> bool needs { std.sys.Fs } {
+    if !valid_revision(revision) { return false }
+    try {
+        if !std.sys.Fs.exists(".bodot/bases/$revision")? { return false }
+        let pin=".bodot/pins/$revision"
+        if on {
+            std.sys.Fs.make_dir_all(".bodot/pins")?
+            std.sys.Fs.write_atomic(pin,std.bytes.of_str(revision).view_of())?
+        } else if std.sys.Fs.exists(pin)? { std.sys.Fs.remove(pin)? }
+        retain(revision,CACHE_LIMIT)
+    } catch { _ => false }
+}
+
+/// Most recently used first. Import pre-index snapshots by modification time.
+/// Only regular, digest-named snapshots in the dedicated directory qualify.
+fn retain(current:str,limit:u64) -> bool needs { std.sys.Fs } {
+    try {
+        let files=Set.new<str>()
+        let older:Vec<CachedBase>=[]
+        let ordered:Vec<str>=[]
+        let previous=if std.sys.Fs.exists(RECENT)? { std.sys.Fs.read_text(RECENT)? } else { "" }
+        for entry in std.sys.Fs.list(".bodot/bases")? {
+            if entry.kind==.File && valid_revision(entry.name) { files.insert(entry.name.clone()) }
+        }
+        let seen=Set.new<str>()
+        if files.contains(current) { ordered.push(current.clone()); seen.insert(current.clone()) }
+        for id in previous.split("\n") {
+            if files.contains(id) && !seen.contains(id) { ordered.push(id.clone()); seen.insert(id.clone()) }
+        }
+        for entry in std.sys.Fs.list(".bodot/bases")? {
+            if !files.contains(entry.name) || seen.contains(entry.name) { continue }
+            let stat=std.sys.Fs.stat(".bodot/bases/${entry.name}")?
+            older.push(CachedBase { name:entry.name.clone(),modified:stat.modified.ns })
+        }
+        older.sort_by_key({ e => e.modified })
+        for i in 0..older.len() { ordered.push(older[older.len()-1-i].name.clone()) }
+        let keep=std.text.Builder.new()
+        let count=0u64
+        for id in ordered {
+            if !std.sys.Fs.exists(".bodot/pins/$id")? {
+                if count>=limit {
+                    let path=".bodot/bases/$id"
+                    let json=std.sys.Fs.read_text(path) ?? ""
+                    let parsed=try { let _=std.json.decode<SavedSource>(json)?; true } catch { _ => false }
+                    if parsed { std.sys.Fs.remove(path)? }
+                    continue
+                }
+                count+=1
+            }
+            keep.push_line(id)
+        }
+        let order=keep.finish()
+        if order!=previous { std.sys.Fs.write_atomic(RECENT,std.bytes.of_str(order).view_of())? }
+        true
+    } catch { _ => false }
+}

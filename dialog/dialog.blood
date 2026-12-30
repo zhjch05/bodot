@@ -1,0 +1,51 @@
+/// One call: ask the user for a file.
+namespace dialog
+
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+
+pub extern service Panel {
+    @objc_class("NSPasteboard") fn pasteboard() -> Obj
+    @objc("generalPasteboard") fn general(c: Obj) -> Obj
+    @objc("clearContents") fn clear(o: Obj) -> i64
+    @objc("setString:forType:") fn put(o: Obj,s: Obj,t: Obj) -> bool
+    @objc_class("NSOpenPanel") fn panel_class() -> Obj
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("openPanel") fn open_panel(c: Obj) -> Obj
+    @objc("alloc") fn alloc(c: Obj) -> Obj
+    @objc("initWithBytes:length:encoding:") fn string_init(o: Obj, s: [u8], encoding: u64) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("componentsSeparatedByString:") fn cut(s: Obj, by: Obj) -> Obj
+    @objc("setAllowedFileTypes:") fn set_types(p: Obj, types: Obj)
+    @objc("setMessage:") fn set_message(p: Obj, s: Obj)
+    @objc("setPrompt:") fn set_prompt(p: Obj, s: Obj)
+    @objc("runModal") fn run(p: Obj) -> i64
+    @objc("URL") fn url(p: Obj) -> Option<Obj>
+    @objc("path") fn path(u: Obj) -> Option<Obj>
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.CStr
+}
+
+priv fn text(s: str) -> Obj needs { Panel } { Panel.string_init(Panel.alloc(Panel.string_class()), std.bytes.of_str(s).view_of(), 4) }
+
+/// Waits for the user to choose a file whose extension is in `types`, such as "png,jpg".
+/// Returns nothing if they cancel.
+pub fn choose(types: str, message: str, button: str) -> Option<str> needs { Panel } {
+    let p = Panel.open_panel(Panel.panel_class())
+    let (t, comma, m, b) = (text(types), text(","), text(message), text(button))
+    defer { for o in [t, comma, m, b] { Panel.release(o) } }
+    Panel.set_types(p, Panel.cut(t, comma))
+    Panel.set_message(p, m)
+    Panel.set_prompt(p, b)
+    if Panel.run(p) != 1 { return .None }
+    let .Some(u) = Panel.url(p) else { return .None }
+    let .Some(s) = Panel.path(u) else { return .None }
+    try { .Some(std.ffi.CStr.to_str(Panel.utf8(s))?) } catch { _ => .None }
+}
+
+pub fn copy_text(value: str) -> bool needs { Panel } {
+    let board=Panel.general(Panel.pasteboard())
+    let s=text(value)
+    let kind=text("public.utf8-plain-text")
+    defer { Panel.release(s); Panel.release(kind) }
+    let _ = Panel.clear(board)
+    Panel.put(board,s,kind)
+}

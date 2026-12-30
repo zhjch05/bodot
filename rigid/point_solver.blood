@@ -1,0 +1,176 @@
+/// Single-point planar manifolds. Each triple holds (x, y, angular Z).
+/// A serial pass can update both endpoints directly without atomics or
+/// colour barriers. Multi-point and joint systems use the coupled solver.
+namespace rigid
+
+struct PointWork {
+    refs: Vec<Ref> = [],
+    v: Vec<simd<f32, 4>> = [], d: Vec<simd<f32, 4>> = [], rows: Vec<PointRow> = [],
+}
+
+@derive(Copy)
+struct PointAxis {
+    a: simd<f32, 4>, b: simd<f32, 4>, ia: simd<f32, 4>, ib: simd<f32, 4>, mass: f32,
+}
+
+@derive(Copy)
+struct PointRow {
+    a: u64, b: u64, contact: u64, patch: u64, n: PointAxis, t: PointAxis,
+    k: Soft, initial: f32, gap: f32, speed: f32, mu: f32, bounce: f32, roll: f32,
+    spin_mass: f32, za: f32, zb: f32, j: f32, friction: f32, torque: f32, peak: f32 = 0.0,
+}
+
+@inline priv fn axis2(n: math.Vec3, a: math.Vec3, b: math.Vec3, ma: math.Vec3, mb: math.Vec3) -> PointAxis {
+    let x = v3(n.x, n.y, a.x * n.y - a.y * n.x)
+    let y = v3(n.x, n.y, b.x * n.y - b.y * n.x)
+    let ia = math.Vec3.mul(ma, x)
+    let ib = math.Vec3.mul(mb, y)
+    PointAxis { a: pack2(x), b: pack2(y), ia: pack2(ia), ib: pack2(ib), mass: reciprocal(dot(x, ia) + dot(y, ib)) }
+}
+
+@inline priv fn pack2(v: math.Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, 0.0]) }
+@inline priv fn unpack2(v: simd<f32, 4>) -> math.Vec3 { let t = std.simd.f32x4.to_array(v); v3(t[0], t[1], t[2]) }
+@inline(always) priv fn relative(axis: PointAxis, a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let t = std.simd.f32x4.to_array(b * axis.b - a * axis.a)
+    t[0] + t[1] + t[2]
+}
+@inline priv fn angular(v: simd<f32, 4>) -> f32 { std.simd.f32x4.to_array(v)[2] }
+@inline priv fn spin2(z: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([0.0, 0.0, z, 0.0]) }
+
+fn point_step(mut s: Space, ms: Vec<Mover>, h: f32, steps: u64) needs { std.tasks.Tasks } {
+    let work = std.mem.replace(mut s.work.points, PointWork {})
+    let hz = fmin(60.0, 0.125 / h)
+    let gentle = soft(hz, 10.0, h)
+    let firm = soft(2.0 * hz, 10.0, h)
+    let count = work.refs.len()
+    let refs = work.refs.view_of()
+    let sp = s
+    let existing = std.num.min(count, work.rows.len())
+    while work.rows.len() < count { work.rows.push(build_point(s, refs[work.rows.len()], gentle, firm)) }
+    std.tasks.par_for_chunks_mut(mut work.rows[0..existing], 64, { chunk, mut out =>
+        for i in 0..out.len() { out[i] = build_point(sp, refs[chunk * 64 + i], gentle, firm) }
+    })
+    let t0 = std.perf.now_ns()
+    while work.v.len() < s.bodies.len() { work.v.push(all(0.0)); work.d.push(all(0.0)) }
+    for i in 0..s.bodies.len() {
+        let b = s.bodies[i]
+        work.v[i] = if b.mode == .Fixed { all(0.0) } else { pack2(v3(b.v.x, b.v.y, b.w.z)) }
+        work.d[i] = all(0.0)
+    }
+    iterate(mut work.rows[0..count], mut work.v.view_of_mut(), mut work.d.view_of_mut(), ms.view_of(), h, steps)
+    for r in work.rows[0..count] {
+        let j = r.j
+        if r.speed < -1.0 && r.peak > 0.0 && r.bounce > 0.0 {
+            let (a, b) = (work.v[r.a], work.v[r.b])
+            j = fmax(0.0, j - r.n.mass * (relative(r.n, a, b) + r.bounce * r.speed))
+            a = std.simd.f32x4.fma(r.n.ia, all(-(j - r.j)), a)
+            b = std.simd.f32x4.fma(r.n.ib, all(j - r.j), b)
+            work.v[r.a] = a
+            work.v[r.b] = b
+        }
+        s.contacts[r.contact].patches[r.patch].grips[0].j = j
+        s.contacts[r.contact].patches[r.patch].rub = mul(xy(unpack2(r.t.a)), r.friction)
+        s.contacts[r.contact].patches[r.patch].roll.z = r.torque
+    }
+    for m in ms {
+        let i = m.id.to_u64()
+        put(s.vel.view_of(), i, xy(unpack2(work.v[i])), v3(0.0, 0.0, angular(work.v[i])))
+        put(s.del.view_of(), i, xy(unpack2(work.d[i])), v3(0.0, 0.0, angular(work.d[i])))
+    }
+    s.counts.contacts = count
+    s.counts.ns[3] = std.perf.now_ns() - t0
+    s.work.points = work
+}
+
+priv fn iterate(mut rows: [PointRow], mut v: [simd<f32, 4>], mut d: [simd<f32, 4>], ms: [Mover], h: f32, steps: u64) {
+    let inv = 1.0 / h
+    for _step in 0..steps {
+        for m in ms {
+            let i = m.id.to_u64()
+            let speed = unpack2(v[i])
+            let scale = 1.0 / (1.0 + h * m.drag)
+            v[i] = pack2(v3(if m.lock & 1 == 0 { (speed.x + m.gravity.x * h) * scale } else { 0.0 },
+                if m.lock & 2 == 0 { (speed.y + m.gravity.y * h) * scale } else { 0.0 }, speed.z / (1.0 + h * m.spin_drag)))
+        }
+        for i in 0..rows.len() {
+            let (a, b) = (v[rows[i].a], v[rows[i].b])
+            a = std.simd.f32x4.fma(rows[i].n.ia, all(-(rows[i].j)), a)
+            b = std.simd.f32x4.fma(rows[i].n.ib, all(rows[i].j), b)
+            a = std.simd.f32x4.fma(rows[i].t.ia, all(-(rows[i].friction)), a)
+            b = std.simd.f32x4.fma(rows[i].t.ib, all(rows[i].friction), b)
+            a = a - spin2(rows[i].za * rows[i].torque)
+            b = b + spin2(rows[i].zb * rows[i].torque)
+            v[rows[i].a] = a
+            v[rows[i].b] = b
+        }
+        solve_points(mut rows, mut v, d, inv, true)
+        for m in ms {
+            let i = m.id.to_u64()
+            d[i] = std.simd.f32x4.fma(v[i], all(h), d[i])
+        }
+        solve_points(mut rows, mut v, d, inv, false)
+    }
+}
+
+@inline(always) priv fn solve_points(mut rows: [PointRow], mut v: [simd<f32, 4>], d: [simd<f32, 4>], inv: f32, push: bool) {
+    for i in 0..rows.len() {
+        let (a, b) = (v[rows[i].a], v[rows[i].b])
+        // Only integration changes the separation. The next push reuses it.
+        if !push { rows[i].gap = rows[i].initial + relative(rows[i].n, d[rows[i].a], d[rows[i].b]) }
+        let gap = rows[i].gap
+        let vn = relative(rows[i].n, a, b)
+        let dj = if push && gap <= 0.0 {
+            -rows[i].n.mass * (rows[i].k.mass * vn + fmax(rows[i].k.bias * gap * rows[i].k.mass, -3.0)) - rows[i].k.fade * rows[i].j
+        } else { -rows[i].n.mass * (vn + fmax(gap * inv, 0.0)) }
+        let j = fmax(0.0, rows[i].j + dj)
+        a = std.simd.f32x4.fma(rows[i].n.ia, all(-(j - rows[i].j)), a)
+        b = std.simd.f32x4.fma(rows[i].n.ib, all(j - rows[i].j), b)
+        rows[i].j = j
+        rows[i].peak = fmax(rows[i].peak, j)
+        if !push {
+            let limit = rows[i].roll * j
+            let torque = fclamp(rows[i].torque - rows[i].spin_mass * (angular(b) - angular(a)), -limit, limit)
+            a = a - spin2((torque - rows[i].torque) * rows[i].za)
+            b = b + spin2((torque - rows[i].torque) * rows[i].zb)
+            rows[i].torque = torque
+            let cap = rows[i].mu * j
+            let friction = fclamp(rows[i].friction - rows[i].t.mass * relative(rows[i].t, a, b), -cap, cap)
+            a = std.simd.f32x4.fma(rows[i].t.ia, all(-(friction - rows[i].friction)), a)
+            b = std.simd.f32x4.fma(rows[i].t.ib, all(friction - rows[i].friction), b)
+            rows[i].friction = friction
+        }
+        v[rows[i].a] = a
+        v[rows[i].b] = b
+    }
+}
+
+priv fn build_point(s: Space, index: Ref, gentle: Soft, firm: Soft) -> PointRow {
+    let (i, k) = (index.c.to_u64(), index.k.to_u64())
+    let c = s.contacts[i]
+    let (pa, pb) = (s.parts[c.a.to_u64()], s.parts[c.b.to_u64()])
+    let (a, b) = (pa.body.to_u64(), pb.body.to_u64())
+    let x = s.bodies[a]
+    let y = s.bodies[b]
+    let patch = c.patches[k]
+    let ma = mobility(x)
+    let mb = mobility(y)
+    ma.z = x.inv_i.zz
+    mb.z = y.inv_i.zz
+    let g = patch.grips[0]
+    let middle = mul(add(add(x.p, rot(x.q, g.a)), add(y.p, rot(y.q, g.b))), 0.5)
+    let normal = rot(x.q, patch.n)
+    let tangent = perp(normal)
+    let n = axis2(normal, sub(middle, x.p), sub(middle, y.p), ma, mb)
+    let t = axis2(tangent, sub(middle, x.p), sub(middle, y.p), ma, mb)
+    let roll = if (pa.shape.kind == .Ball || x.inv_m == 0.0) && (pb.shape.kind == .Ball || y.inv_m == 0.0) {
+        fmax(if pa.shape.kind == .Ball { pa.roll * pa.shape.half.x } else { 0.0 }, if pb.shape.kind == .Ball { pb.roll * pb.shape.half.x } else { 0.0 })
+    } else { 0.0 }
+    PointRow { a, b, contact: i, patch: k, n, t,
+        k: if x.inv_m > 0.0 && y.inv_m > 0.0 { gentle } else { firm },
+        initial: g.gap, gap: g.gap, speed: dot(normal, sub(y.v, x.v)) + angular(n.b) * y.w.z - angular(n.a) * x.w.z,
+        mu: std.f32.sqrt(fmax(pa.friction * pb.friction, 0.0)), bounce: fmax(pa.bounce, pb.bounce),
+        roll, spin_mass: reciprocal(ma.z + mb.z), za: ma.z, zb: mb.z,
+        j: if n.mass > 0.0 { g.j } else { 0.0 },
+        friction: if t.mass > 0.0 { dot(tangent, patch.rub) } else { 0.0 },
+        torque: if roll > 0.0 { patch.roll.z } else { 0.0 } }
+}

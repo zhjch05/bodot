@@ -1,0 +1,831 @@
+namespace engine
+
+priv fn world_of(text: str) -> ecs.World<Table> {
+    let w = ecs.World.new<Table>()
+    let r = load(mut w, text)
+    if !r.ok { assert r.text == "" }
+    w
+}
+
+test "component constants match their columns" {
+    assert NAME == 1 && TRANSFORM == 2 && MESH == 8 && HIDDEN == 1 << 13
+    // Game components go before `global`, which stays last.
+    assert GLOBAL == 1 << (ecs.Table.comp_count<Table>() - 1)
+}
+
+test "tokens keep quotes and vectors whole" {
+    let t = tokens("spawn \"Big Lamp\"  a.b=(1, 2, 3) body")
+    assert t.len() == 4 && t[1] == "\"Big Lamp\"" && t[2] == "a.b=(1, 2, 3)"
+}
+
+test "the showcase loads, and saving it round-trips exactly" {
+    let w = world_of(showcase())
+    assert w.named("carousel") is .Some(_) && w.named("rider_5") is .Some(_)
+    let a = save(w)
+    let b = save(world_of(a))
+    assert w.len() > 140
+    assert a == b
+}
+
+test "edits are atomic, clamped and undoable" {
+    let w = world_of("spawn \"A\" mesh material\nspawn \"B\" mesh material")
+    let h = ecs.History.new()
+    let before = save(w)
+    assert !run(mut w, mut h, [], "set \"A\" material.roughness=0.9 material.nope=1").ok
+    assert save(w) == before
+    assert run(mut w, mut h, [], "set all material.roughness=9 transform.position+=(1, 0, 0)").ok
+    let e = resolve(w, [], "\"B\"")[0]
+    let .Some(.Float { v }) = ecs.World.get(w, e, bit_of(MATERIAL), 2) else { assert false; return }
+    assert v == 1.0
+    h.commit()
+    assert h.undo(mut w) && save(w) == before
+}
+
+test "bad lines explain themselves" {
+    let w = world_of("spawn \"A\"")
+    let h = ecs.History.new()
+    for line in ["fly \"A\"", "set \"Z\" a=1", "set \"A\" transform.position=(1, 2)", "add \"A\" wings", "spawn #0 \"dup\"", "set", "set \"A\" ="] {
+        let r = run(mut w, mut h, [], line)
+        assert !r.ok && r.text.len > 0
+    }
+    let r = load(mut w, "spawn \"X\"\nspawn wat")
+    assert !r.ok && r.text.starts_with("line 2") && w.len() == 1
+}
+
+test "every planner example produces lines that run" {
+    for text in ["add 12 gold spheres in a circle", "make it night", "rain 40 balls", "delete all cubes", "make the spheres blue", "add a red light", "build a tower of 5 boxes", "make everything bigger", "sunset please", "stop the spheres"] {
+        let w = world_of(showcase())
+        let h = ecs.History.new()
+        let p = plan([], math.Vec3.ZERO, text)
+        if p.lines.len() == 0 { assert text == "understood" }
+        for line in p.lines {
+            let r = run(mut w, mut h, [], line)
+            if !r.ok { assert "$line: ${r.text}" == "" }
+        }
+    }
+    assert plan([], math.Vec3.ZERO, "tell me a joke").lines.len() == 0
+}
+
+test "children follow parents" {
+    let w = world_of("spawn #0 \"P\" transform.position=(5, 0, 0) transform.rotation=(0, 90, 0) transform.scale=2\nspawn #1 \"C\" parent.entity=#0 transform.position=(1, 0, 0)")
+    propagate(mut w)
+    let .Some(c) = w.at(1) else { assert false; return }
+    let .Some(t) = world_transform(w, c) else { assert false; return }
+    assert math.Vec3.distance(t.position, math.Vec3.new(5.0, 0.0, -2.0)) < 0.001
+}
+
+test "dropped balls settle on the floor without sinking or overlapping much" {
+    provide { std.tasks.PoolTasks } {
+        let w = world_of("")
+        let h = ecs.History.new()
+        for i in 0..200 { assert run(mut w, mut h, [], "spawn \"b\" body mesh.shape=sphere transform.position=(${f2(noise(i) * 3.0)}, ${f2(1.0 + i.to_f32() * 0.1)}, ${f2(noise(i + 400) * 3.0)})").ok }
+        let p = Physics {}
+        for i in 0..600 { step(mut w, mut p, i.to_f32() / 60.0, 0.016667) }
+        let xs = w.tables[0].transform.all().to_vec()
+        let deep: u64 = 0
+        for i in 0..xs.len() {
+            assert xs[i].position.y > 0.45 && xs[i].position.y < 8.0
+            for j in 0..i { if math.Vec3.distance(xs[i].position, xs[j].position) < 0.8 { deep += 1 } }
+        }
+        assert deep < 10
+    }
+}
+
+test "a model needs no mesh, and painting it does not add one" {
+    let w = world_of("spawn \"Lamp\" model.file=\"models/old lamp.glb\" transform.scale=2\nspawn \"Gold\" model.file=\"a.glb\" material.metallic=1")
+    let h = ecs.History.new()
+    let lamp = resolve(w, [], "\"Lamp\"")[0]
+    assert w.mask(lamp) == NAME | TRANSFORM | MODEL
+    assert w.mask(resolve(w, [], "\"Gold\"")[0]) & MESH == 0
+    let _ = run(mut w, mut h, [], "add \"Lamp\" material")
+    assert w.mask(lamp) == NAME | TRANSFORM | MODEL | MATERIAL
+    let _ = run(mut w, mut h, [], "drop \"Lamp\" material")
+    let text = save(w)
+    assert text.contains("model.file=\"models/old lamp.glb\"")
+    assert save(world_of(text)) == text
+}
+
+// ---- physics through components
+
+priv fn scene_of(text: str) -> ecs.World<Table> {
+    let w = ecs.World.new<Table>()
+    let r = load(mut w, text)
+    if !r.ok { assert r.text == "" }
+    w
+}
+priv fn named(w: ecs.World<Table>, name: str) -> ecs.Entity { resolve(w, [], "\"$name\"")[0] }
+priv fn spot(w: ecs.World<Table>, name: str) -> math.Vec3 { if world_transform(w, named(w, name)) is .Some(x) { x.position } else { math.Vec3.ZERO } }
+priv fn body_named(w: ecs.World<Table>, name: str) -> Body { if w.find(named(w, name)) is .Some(l) { w.tables[l.table.to_u64()].body.all()[l.row.to_u64()] } else { Body {} } }
+priv fn run_for(mut p: Physics, mut w: ecs.World<Table>, seconds: f32) needs { std.tasks.Tasks } { for _i in 0..(seconds * 120.0 + 0.5).to_u64() { p.step(mut w, STEP) } }
+priv fn close_to(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+priv fn put(mut w: ecs.World<Table>, line: str) { let h = ecs.History.new(); let r = run(mut w, mut h, [], line); if !r.ok { assert r.text == "" } }
+
+test "a body takes the shape it looks like" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Slab" mesh.shape=cube collider transform.scale=(4, 1, 4) transform.position=(0, 0.5, 0)
+        spawn "Box" mesh.shape=cube body transform.scale=(1, 0.4, 1) transform.position=(0, 2, 0)
+        spawn "Can" mesh.shape=cylinder body transform.position=(6, 2, 0)
+        spawn "Egg" mesh.shape=sphere body transform.scale=(1, 2, 1) body.turn_drag=2 transform.position=(9, 3, 0) transform.rotation=(0, 0, 80)
+        spawn "Dot" body transform.scale=0.5 transform.position=(12, 2, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 4.0)
+    assert close_to(spot(w, "Box").y, 1.2, 0.01) && close_to(spot(w, "Can").y, 0.5, 0.01) && close_to(spot(w, "Dot").y, 0.25, 0.01)
+    assert close_to(spot(w, "Egg").y, 0.5, 0.05)
+    assert p.asleep(named(w, "Box"))
+} }
+
+test "whatever changes a component, physics follows" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "A" mesh.shape=cube body transform.position=(0, 0.5, 0)
+        spawn "B" mesh.shape=cube body transform.position=(5, 0.5, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 2.0)
+    assert p.asleep(named(w, "A"))
+    put(mut w, "set \"A\" body.velocity=(0, 5, 0)")
+    run_for(mut p, mut w, 0.2)
+    assert spot(w, "A").y > 1.0 && p.asleep(named(w, "B"))
+    put(mut w, "set \"B\" transform.position=(5, 9, 0)")
+    run_for(mut p, mut w, 0.1)
+    assert spot(w, "B").y < 9.0 && spot(w, "B").y > 8.8
+    put(mut w, "set \"B\" body.gravity=-1")
+    run_for(mut p, mut w, 1.5)
+    assert spot(w, "B").y > 9.5
+    // Growing changes the shape at once; dropping the body lets go of it.
+    run_for(mut p, mut w, 1.0)
+    put(mut w, "set \"A\" transform.scale=2")
+    run_for(mut p, mut w, 2.0)
+    assert close_to(spot(w, "A").y, 1.0, 0.02)
+    put(mut w, "drop \"B\" body")
+    let y = spot(w, "B").y
+    run_for(mut p, mut w, 0.5)
+    assert spot(w, "B").y == y && p.counts().bodies == 1
+    put(mut w, "delete \"A\"")
+    p.step(mut w, STEP)
+    assert p.counts().bodies == 0
+} }
+
+test "children make compounds, and children of groups fall on their own" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn #1 "Hammer" body transform.position=(0, 3, 0)
+        spawn #2 "Head" mesh.shape=cube collider parent.entity=#1 transform.position=(1, 0, 0)
+        spawn #3 "Grip" mesh.shape=cube collider parent.entity=#1 transform.position=(-0.5, 0, 0) transform.scale=(2, 0.2, 0.2)
+        spawn #4 "Studs" mesh.shape=sphere parent.entity=#1 transform.position=(0, 5, 0)
+        spawn #5 "Group" transform.position=(20, 0, 0) transform.scale=2 transform.rotation=(0, 90, 0)
+        spawn #6 "Loose" mesh.shape=cube body parent.entity=#5 transform.position=(1, 2, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 4.0)
+    propagate(mut w)
+    // The heavy head lands flat and holds the grip out level.
+    assert close_to(spot(w, "Head").y, 0.5, 0.01) && close_to(spot(w, "Grip").y, 0.5, 0.02)
+    assert p.counts().bodies == 2
+    let l = spot(w, "Loose")
+    // It fell four metres and bounced; landing flat, it must not wander.
+    assert close_to(l.y, 1.0, 0.01) && close_to(l.x, 20.0, 0.01) && close_to(l.z, -2.0, 0.01)
+} }
+
+test "what moves by itself carries what stands on it" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Lift" mesh.shape=cube body.mass=0 body.velocity=(0.5, 1, 0) transform.scale=(3, 0.2, 3) transform.position=(0, 0.5, 0)
+        spawn "Rider" mesh.shape=cube body body.friction=1 transform.position=(0, 1.1, 0)
+        spawn "Table" mesh.shape=cube collider spin.speed=30 transform.scale=(4, 0.2, 4) transform.position=(20, 0.5, 0)
+        spawn "Cup" mesh.shape=cube body body.friction=1 transform.scale=0.5 transform.position=(21, 0.85, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 3.0)
+    assert close_to(spot(w, "Lift").y, 3.5, 0.01) && close_to(spot(w, "Rider").y, 4.1, 0.02) && close_to(spot(w, "Rider").x, 1.5, 0.05)
+    // A quarter turn about Y takes +X to -Z.
+    assert close_to(spot(w, "Cup").x, 20.0, 0.12) && close_to(spot(w, "Cup").z, -1.0, 0.12)
+} }
+
+test "joints by component: a gate, a motor and a lamp on a child" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn #1 "Gate" mesh.shape=cube body joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.axis=(0, 1, 0) joint.low=-45 joint.high=45 body.velocity=(0, 0, 3) transform.position=(0, 2, 0) transform.scale=(2, 2, 0.1)
+        spawn #2 "Wheel" mesh.shape=cylinder body joint joint.kind=hinge joint.axis=(0, 1, 0) joint.speed=180 joint.torque=50 transform.position=(6, 2, 0)
+        spawn #3 "Beam" mesh.shape=cube body joint joint.kind=ball joint.anchor=(-0.5, 0, 0) transform.position=(12, 3, 0) transform.scale=(3, 0.2, 0.2)
+        spawn #4 "Hook" parent.entity=#3 joint joint.kind=ball transform.position=(0.5, 0, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 2.0)
+    let g = spot(w, "Gate")
+    assert close_to(math.Vec3.length(math.Vec3.sub(g, math.Vec3.new(-1.0, 2.0, 0.0))), 1.0, 0.01) && close_to(g.y, 2.0, 0.01) && g.z * g.z < 0.52
+    assert close_to(body_named(w, "Wheel").turn.y, 180.0, 1.0)
+    assert close_to(spot(w, "Beam").y, 3.0, 0.02)
+    put(mut w, "set \"Wheel\" joint.speed=-90")
+    run_for(mut p, mut w, 1.0)
+    assert close_to(body_named(w, "Wheel").turn.y, -90.0, 1.0)
+    put(mut w, "delete \"Hook\"")
+    run_for(mut p, mut w, 0.5)
+    assert spot(w, "Beam").y < 2.8
+} }
+
+test "models collide as hulls when loose and as triangles when fixed" { provide { std.tasks.PoolTasks } {
+    // A valley made of two slopes: a hull would fill it in.
+    let pts: Vec<math.Vec3> = [math.Vec3.new(-2.0, 2.0, -2.0), math.Vec3.new(-2.0, 2.0, 2.0), math.Vec3.new(0.0, 0.5, -2.0), math.Vec3.new(0.0, 0.5, 2.0), math.Vec3.new(2.0, 2.0, -2.0), math.Vec3.new(2.0, 2.0, 2.0)]
+    let ix: Vec<u32> = [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]
+    let w = scene_of("""
+        spawn "Valley" model.file="v.glb" collider
+        spawn "Ball" mesh.shape=sphere body body.turn_drag=3 transform.position=(1, 3, 0)
+        spawn "Rock" model.file="v.glb" body transform.position=(9, 3, 0)
+        """)
+    let p = Physics.new()
+    p.learn("v.glb", move pts, move ix)
+    run_for(mut p, mut w, 6.0)
+    // Resting in a V whose sides rise 1.5 over 2: 0.5 + 0.5 * 1.25.
+    assert close_to(spot(w, "Ball").x, 0.0, 0.02) && close_to(spot(w, "Ball").y, 1.125, 0.02)
+    assert close_to(spot(w, "Rock").y, -0.5, 0.05)
+} }
+
+test "touches, triggers, rays and standing" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Rules" rules.gravity=9.81
+        spawn "Ball" mesh.shape=sphere body transform.position=(0, 3, 0)
+        spawn "Gate" collider.sensor=true transform.position=(0, 1.8, 0) transform.scale=(2, 0.2, 2)
+        spawn "Shelf" mesh.shape=cube collider transform.position=(0, 6, 0)
+        """)
+    let p = Physics.new()
+    let (gate, ground) = (0u64, 0u64)
+    for _i in 0..240 {
+        p.step(mut w, STEP)
+        for t in p.touches {
+            if t.sensor && t.began { gate += 1; assert t.a == named(w, "Ball") && t.b == named(w, "Gate") }
+            if t.b == ecs.NONE && t.began { ground += 1 }
+        }
+    }
+    assert gate == 1 && ground >= 1 && p.grounded(w, named(w, "Ball"))
+    let .Some(h) = p.cast(w, math.Vec3.new(0.0, 5.0, 0.0), math.Vec3.NEG_Y, 0.0, 50.0, ecs.NONE) else { assert false; return }
+    assert h.entity == named(w, "Ball") && close_to(h.distance, 4.0, 0.01)
+    let .Some(h) = p.cast(w, math.Vec3.new(0.0, 5.0, 0.0), math.Vec3.NEG_Y, 0.0, 50.0, named(w, "Ball")) else { assert false; return }
+    assert h.entity == ecs.NONE && close_to(h.distance, 5.0, 0.01)
+    assert p.around(w, math.Vec3.new(0.0, 5.4, 0.0), 0.2).contains(named(w, "Shelf"))
+    put(mut w, "set \"Ball\" body.velocity=(0, 5, 0)")
+    for _i in 0..12 { p.step(mut w, STEP) }
+    assert !p.grounded(w, named(w, "Ball"))
+} }
+
+test "2D keeps depth for drawing and nothing else" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Rules" rules.flat=true
+        spawn "Low" mesh.shape=cube body transform.position=(0, 0.5, 0)
+        spawn "High" mesh.shape=cube body transform.position=(0.1, 3, -4)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 2.0)
+    let h = spot(w, "High")
+    assert h.z == -4.0 && close_to(h.y, 1.5, 0.02) && close_to(h.x, 0.1, 0.02)
+} }
+
+test "bad numbers do not spread" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "A" mesh.shape=cube body transform.position=(0, 0.5, 0)
+        spawn "B" mesh.shape=cube body transform.position=(0, 1.5, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 0.2)
+    if w.find(named(w, "A")) is .Some(l) { let bad = 0.0 / (spot(w, "A").z * 0.0); let bs = w.tables[l.table.to_u64()].body.edit(); bs[l.row.to_u64()].velocity.x = bad }
+    put(mut w, "set \"B\" transform.scale=0")
+    run_for(mut p, mut w, 0.5)
+    assert math.Vec3.is_finite(spot(w, "A")) && math.Vec3.is_finite(spot(w, "B"))
+} }
+
+test "every new component survives a save" {
+    let line = "spawn #0 \"X\" body.turn=(1, 2, 3) body.friction=0.25 collider.form=capsule collider.sensor=true joint.kind=slider joint.low=-2 joint.to=#0 lock.turn_x=true rules.flat=true"
+    let w = scene_of(line)
+    let again = scene_of(save(w))
+    assert save(again) == save(w) && save(w).contains("collider.form=capsule") && save(w).contains("joint.kind=slider") && save(w).contains("joint.low=-2") && save(w).contains("joint.to=#0")
+}
+
+test "a flat landing stays flat and straight" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Dead" mesh.shape=cube body body.bounce=0 transform.position=(0, 6, 0) transform.rotation=(0, 20, 0)
+        spawn "Live" mesh.shape=cube body body.bounce=0.6 transform.position=(9, 6, 0) transform.scale=(2, 0.5, 1)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 6.0)
+    // The bouncy slab lands about eight times, and each landing may add a little.
+    for (n, x, y, by) in [("Dead", 0.0f32, 0.5f32, 0.01f32), ("Live", 9.0f32, 0.25f32, 0.06f32)] {
+        let q = spot(w, n)
+        assert close_to(q.x, x, by) && close_to(q.y, y, 0.005) && close_to(q.z, 0.0, by)
+    }
+} }
+
+test "a link never moves to whatever reuses the slot" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn #1 "Cart" transform.position=(5, 0, 0)
+        spawn #2 "Cargo" parent.entity=#1 transform.position=(0, 9, 0)
+        spawn #3 "Hook" mesh.shape=cube collider transform.position=(0, 20, 0)
+        spawn #4 "Load" mesh.shape=cube body joint joint.kind=ball joint.to=#3 joint.anchor=(0, 2, 0) transform.position=(0, 18, 0)
+        """)
+    let p = Physics.new()
+    run_for(mut p, mut w, 0.5)
+    assert spot(w, "Load").y > 17.9 && spot(w, "Cargo").x == 5.0
+    put(mut w, "delete \"Hook\"")
+    put(mut w, "spawn \"Intruder\" transform.position=(50, 0, 0)")
+    put(mut w, "delete \"Cart\"")
+    put(mut w, "spawn \"Intruder 2\" transform.position=(50, 0, 0)")
+    assert named(w, "Intruder").ix == 3 && named(w, "Intruder 2").ix == 1
+    propagate(mut w)
+    run_for(mut p, mut w, 0.5)
+    // Cargo keeps its own place, and the load falls.
+    assert spot(w, "Cargo").x == 0.0
+    assert spot(w, "Load").y < 17.5
+} }
+
+test "settings belong to the variant that is set, in any order" {
+    let w = scene_of("spawn \"Door\" joint.low=-30 joint.kind=hinge joint.axis=(0, 0, 1)\nspawn \"Rope\" joint.kind=rope joint.length=3\nspawn \"Box\" collider.size=2 collider.form=box")
+    let h = ecs.History.new()
+    let door = run(mut w, mut h, [], "set \"Door\" joint.length=2")
+    assert !door.ok && door.text == "a hinge joint has no 'length'; set joint.kind first"
+    // Nothing changes when one of several targets cannot take a setting.
+    let before = save(w)
+    assert !run(mut w, mut h, [], "set with:joint joint.spring=2 joint.length=1").ok && save(w) == before
+    assert run(mut w, mut h, [], "set with:joint joint.spring=2").ok
+    assert save(w).contains("joint.kind=hinge joint.axis=(0.0, 0.0, 1.0) joint.low=-30.0 joint.spring=2.0") && save(w).contains("joint.kind=rope joint.length=3.0 joint.spring=2.0")
+    assert !run(mut w, mut h, [], "set \"Door\" joint.kind=glue").ok
+    h.commit()
+    let turned = save(w)
+    assert run(mut w, mut h, [], "set \"Door\" joint.kind=slider joint.high=1").ok
+    h.commit()
+    assert save(w) != turned && h.undo(mut w) && save(w) == turned
+    let again = scene_of(turned)
+    assert save(again) == turned
+}
+
+test "a scene from before links were typed still loads, and dead links are not saved" {
+    let w = scene_of("spawn #1 \"Child\" parent.slot=#2\nspawn #2 \"Mother\" transform.position=(3, 0, 0)")
+    propagate(mut w)
+    assert spot(w, "Child").x == 3.0 && save(w).contains("parent.entity=#2")
+    put(mut w, "delete \"Mother\"")
+    assert !save(w).contains("#2")
+    put(mut w, "set \"Child\" parent.entity=none")
+}
+
+test "the schema tells an agent which settings go with which kind" {
+    let s = schema()
+    assert s.contains("kind=ball|hinge|slider|fixed|rope") && s.contains("with joint.kind=rope: length=") && s.contains("with collider.form=box: size=")
+}
+
+test "undoing a delete brings its links back" {
+    let w = scene_of("spawn #1 \"Mother\" transform.position=(3, 0, 0)\nspawn #2 \"Child\" transform.position=(1, 0, 0) parent.entity=#1\nspawn #3 \"Hook\"\nspawn #4 \"Load\" body joint.to=#3")
+    let h = ecs.History.new()
+    propagate(mut w)
+    let (at, was) = (spot(w, "Child").x, save(w))
+    assert run(mut w, mut h, [], "delete \"Mother\"").ok && run(mut w, mut h, [], "delete \"Hook\"").ok
+    h.commit()
+    propagate(mut w)
+    let alone = spot(w, "Child").x
+    assert at == 4.0 && "$alone" == "1.0"
+    assert !save(w).contains("joint.to")
+    while h.undo(mut w) {}
+    propagate(mut w)
+    assert spot(w, "Child").x == 4.0 && save(w) == was
+}
+
+test "a long chain of parents settles, whatever order it was made in" {
+    let text = ""
+    for i: u32 in 0..12 { text = "$text\nspawn #${i + 1} \"L$i\" transform.position=(1, 0, 0) parent.entity=#${i + 2}" }
+    let w = scene_of("$text\nspawn #13 \"Top\" transform.position=(5, 0, 0)")
+    propagate(mut w)
+    assert spot(w, "L0").x == 17.0 && spot(w, "L11").x == 6.0
+    let still = w.tables[0].global.stamp()
+    propagate(mut w)
+    assert w.tables[0].global.stamp() == still
+    // Moving the top reaches the bottom.
+    put(mut w, "set \"Top\" transform.position=(0, 0, 0)")
+    propagate(mut w)
+    assert spot(w, "L0").x == 12.0
+    put(mut w, "set \"L11\" parent.entity=none")
+    propagate(mut w)
+    assert spot(w, "L0").x == 12.0 && spot(w, "L11").x == 1.0
+}
+
+test "physics leaves a scene at rest untouched, and an unrelated edit does not stir it" {
+    provide { std.tasks.PoolTasks } {
+        let w = scene_of("spawn \"Post\" mesh.shape=cube body.mass=0\nspawn \"Box\" mesh.shape=cube body transform.position=(0, 1, 0) joint.kind=fixed joint.to=#0\nspawn \"Loose\" mesh.shape=cube body transform.position=(5, 0.5, 0)\nspawn \"Lamp\" light")
+        let p = Physics.new()
+        for _i in 0..600 { p.step(mut w, STEP) }
+        assert p.asleep(named(w, "Loose")) && p.asleep(named(w, "Box"))
+        let before: Vec<u64> = [t.transform.stamp() for t in w.tables]
+        put(mut w, "set \"Lamp\" light.intensity=3")
+        put(mut w, "set \"Loose\" name.text=\"Free\" material.color=(1, 0, 0)")
+        put(mut w, "spawn \"Another lamp\" light")
+        for _i in 0..5 { p.step(mut w, STEP) }
+        let after: Vec<u64> = [w.tables[i].transform.stamp() for i in 0..before.len()]
+        assert before[0] == after[0] && before[1] == after[1] && p.asleep(named(w, "Box"))
+        // A touch by anyone is still noticed.
+        if w.find(named(w, "Free")) is .Some(l) { let xs = w.tables[l.table.to_u64()].transform.edit(); xs[l.row.to_u64()].position.y = 3.0 }
+        for _i in 0..20 { p.step(mut w, STEP) }
+        assert !p.asleep(named(w, "Free")) && spot(w, "Free").y < 2.95 && spot(w, "Free").y > 2.0
+    }
+}
+
+test "a script that resizes a body or gives it mass reshapes its collider" {
+    provide { std.tasks.PoolTasks } {
+        let w = scene_of("spawn \"Box\" mesh.shape=cube body transform.position=(0, 0.5, 0)\nspawn \"Ring\" mesh.shape=torus body.mass=0 transform.position=(9, 3, 0)")
+        let p = Physics.new()
+        for _i in 0..10 { p.step(mut w, STEP) }
+        if w.find(named(w, "Box")) is .Some(l) { let xs = w.tables[l.table.to_u64()].transform.edit(); xs[l.row.to_u64()].scale = math.Vec3.splat(2.0) }
+        if w.find(named(w, "Ring")) is .Some(l) { let bs = w.tables[l.table.to_u64()].body.edit(); bs[l.row.to_u64()].mass = 1.0 }
+        for _i in 0..600 { p.step(mut w, STEP) }
+        let y = spot(w, "Box").y
+        assert y > 0.97 && y < 1.03
+        assert spot(w, "Ring").y < 0.3 && spot(w, "Ring").y > 0.05
+    }
+}
+
+test "colliders under a frame follow edits to the frame" {
+    provide { std.tasks.PoolTasks } {
+        let w = scene_of("spawn #1 \"Body\" body transform.position=(0, 3, 0)\nspawn #2 \"Frame\" parent.entity=#1\nspawn #3 \"Leg\" collider.form=box parent.entity=#2")
+        let p = Physics.new()
+        for _i in 0..400 { p.step(mut w, STEP) }
+        assert spot(w, "Body").y < 0.6
+        put(mut w, "set \"Frame\" transform.position=(0, -1, 0)")
+        put(mut w, "set \"Body\" transform.position=(0, 3, 0)")
+        for _i in 0..400 { p.step(mut w, STEP) }
+        let y = spot(w, "Body").y
+        assert y > 1.4 && y < 1.6
+    }
+}
+
+test "a joint lets go of a plain entity and takes hold again after undo" {
+    provide { std.tasks.PoolTasks } {
+        let w = scene_of("spawn #1 \"Hook\" transform.position=(0, 9, 0)\nspawn #2 \"Load\" mesh.shape=cube body transform.position=(0, 8, 0) joint.kind=fixed joint.to=#1")
+        let h = ecs.History.new()
+        let p = Physics.new()
+        for _i in 0..60 { p.step(mut w, STEP) }
+        assert spot(w, "Load").y > 7.9
+        assert run(mut w, mut h, [], "delete \"Hook\"").ok
+        h.commit()
+        for _i in 0..30 { p.step(mut w, STEP) }
+        let low = spot(w, "Load").y
+        assert low < 7.8
+        assert h.undo(mut w)
+        for _i in 0..60 { p.step(mut w, STEP) }
+        assert spot(w, "Load").y > low - 0.3
+    }
+}
+
+test "a deleted trigger ends against its original entity generation" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "A" mesh.shape=cube body transform.position=(0, 3, 0)
+        spawn "Gate" collider.sensor=true transform.position=(0, 3, 0)
+        """)
+    let p = Physics.new()
+    let gate = named(w, "Gate")
+    p.step(mut w, STEP)
+    assert p.touches.len() == 1 && p.touches[0].began
+    put(mut w, "delete \"Gate\"")
+    put(mut w, "spawn \"Next\" collider transform.position=(10, 4, 0)")
+    p.step(mut w, STEP)
+    assert p.touches.len() == 1 && !p.touches[0].began && p.touches[0].b == gate && !w.alive(gate)
+    p.step(mut w, STEP)
+    assert p.touches.len() == 0
+} }
+
+test "flat drawing and casts agree before and after a driven step" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "Rules" rules.flat=true
+        spawn "Paddle" mesh.shape=sphere body.mass=0 body.velocity=(0, 0, 50) body.turn=(90, 0, 0) transform.scale=(2, 2, 40) transform.position=(0, 4, -5)
+        """)
+    let p = Physics.new()
+    let e = named(w, "Paddle")
+    let lines = p.wires(w, [e])
+    assert lines.len() == 24
+    for (a, b) in lines { assert a.z == -5.0 && b.z == -5.0 }
+    run_for(mut p, mut w, 0.5)
+    let .Some(h) = p.cast(w, math.Vec3.new(-3.0, 4.0, 7.0), math.Vec3.X, 0.0, 10.0, ecs.NONE) else { assert false; return }
+    assert h.entity == e && close_to(h.distance, 2.0, 0.001) && spot(w, "Paddle").z == -5.0
+} }
+
+test "a game can sweep a box and ignore its own collider in both worlds" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let w = scene_of("""
+            spawn "Caster" mesh.shape=cube body transform.position=(0, 4, 0)
+            spawn "Wall" collider transform.position=(4, 4, 0)
+            """)
+        if flat { put(mut w, "spawn \"Rules\" rules.flat=true") }
+        let p = Physics.new()
+        p.step(mut w, STEP)
+        let .Some(start) = p.collider_shape(named(w, "Caster")) else { assert false; return }
+        let .Some(h) = p.cast_shape(w, start, math.Vec3.new(6.0, 0.0, 0.0), math.Vec3.ZERO, 1, named(w, "Caster")) else { assert false; return }
+        assert h.entity == named(w, "Wall") && close_to(h.fraction, 0.5, 0.001) && close_to(h.distance, 3.0, 0.001)
+    }
+} }
+
+test "game shape queries can sweep a scene mesh against another mesh" { provide { std.tasks.PoolTasks } {
+    for flat in [false, true] {
+        let w = scene_of("""
+            spawn "Source" mesh.shape=torus collider transform.position=(-3, 2, 0)
+            spawn "Target" mesh.shape=torus collider transform.position=(0, 2, 0)
+            """)
+        if flat { put(mut w, "spawn \"Rules\" rules.flat=true") }
+        let p = Physics.new()
+        p.step(mut w, STEP)
+        let source = named(w, "Source")
+        let .Some(start) = p.collider_shape(source) else { assert false; return }
+        assert start.shape.kind == .Mesh
+        let .Some(h) = p.cast_shape(w, start, math.Vec3.new(4.0, 0.0, 0.0), math.Vec3.ZERO, 1, source) else { assert false; return }
+        assert h.entity == named(w, "Target") && h.fraction > 0.0 && h.fraction < 0.75
+    }
+} }
+
+test "native sprites preserve draw order and collide in XY without meshes" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "World" rules.flat=true rules.ground=false
+        spawn "Ledge" sprite collider transform.scale=(8, 1, 0.1) transform.position=(0, 2, -50)
+        spawn "Disk" sprite.disk=true sprite.color=#ffa425 body.bounce=0 transform.position=(0, 5, 72)
+        """)
+    let p = Physics.new()
+    let id = named(w, "Disk")
+    assert w.mask(id) & MESH == 0 && w.mask(id) & SPRITE != 0
+    for _i in 0..240 { p.step(mut w, STEP) }
+    let .Some(ball) = p.collider_shape(id) else { assert false; return }
+    assert ball.shape.kind == .Ball && ball.p.z == 0.0
+    assert close_to(spot(w, "Disk").y, 3.0, 0.01) && spot(w, "Disk").z == 72.0
+    put(mut w, "set \"Disk\" sprite.disk=false")
+    p.step(mut w, STEP)
+    let .Some(box) = p.collider_shape(id) else { assert false; return }
+    assert box.shape.kind == .Box
+    let text = save(w)
+    assert save(world_of(text)) == text
+} }
+
+test "atlas animation wraps within the remaining cells and rejects invalid grids" {
+    let a = Atlas { columns: 4, rows: 2, frame: 5, frames: 20, fps: 4.0 }
+    assert a.cell(0.0) == .Some(5)
+    assert a.cell(0.5) == .Some(7)
+    assert a.cell(0.75) == .Some(5)
+    assert a.cell(-1.0) == .Some(5)
+    a.frame = 8
+    assert a.cell(0.0) == .None
+    a.columns = 65536
+    assert a.cell(0.0) == .None
+    a.rows = 0
+    assert a.cell(1.0) == .None
+}
+
+test "tile indices preserve gaps, invalid cells and row boundaries" {
+    let tiles = Tilemap { cells: "0,., 13 /,x,4294967296,7//4" }.tiles()
+    assert tiles.len() == 4
+    assert tiles[0].frame == 0 && tiles[1].frame == 13 && tiles[1].x == 2
+    assert tiles[2].frame == 7 && tiles[2].x == 3 && tiles[2].y == 1
+    assert tiles[3].x == 0 && tiles[3].y == 3
+}
+
+test "sprite assets round trip through reflected scene data" {
+    let w = world_of("""
+        spawn "Ground" tilemap.cells="0,./1,0" atlas.file="art/a b.png" atlas.columns=2
+        spawn "Label" text2d.value="Moon water|Lake" text2d.spacing=1.25
+    """)
+    let s = save(w)
+    assert s.contains("art/a b.png") && s.contains("Moon water|Lake")
+    assert save(world_of(s)) == s
+    assert resolve(w, [], "with:sprite").len() == 2
+    assert resolve(w, [], "with:transform").len() == 2
+    assert resolve(w, [], "with:mesh").len() == 0
+}
+
+test "packed atlas preserves indices, extents and animation bounds" {
+    let a = Atlas { rects: "0,2,5,7/2,3,0,1/3,4,9,5/16383,0,2,1/bad", frames: 3, fps: 2.0 }
+    let l = a.layout()
+    assert l.size == 5 && l.valid(0) && !l.valid(1) && l.valid(2)
+    assert !l.valid(3) && !l.valid(4) && !l.valid(5)
+    assert a.cell(0.5) == .None && a.cell(1.0) == .Some(2) && a.cell(1.5) == .Some(0)
+    let w = world_of("""
+        spawn "Art" atlas.rects="0,2,5,7/3,4,9,5" atlas.frames=2
+        spawn "Sign" text2d.value="灯りの湖 | مرحبا | é"
+    """)
+    let s = save(w)
+    assert s.contains("灯りの湖 | مرحبا | é") && s.contains("0,2,5,7/3,4,9,5") && save(world_of(s)) == s
+}
+
+test "tile boxes merge rectangles without crossing gaps and invalid frames" {
+    let l = Atlas { rects: "0,0,2,3/bad/2,0,2,3" }.layout()
+    let boxes = Tilemap { cells: "0,2,.,0/2,0,1,0/0,8,.,0//0" }.boxes(l)
+    assert boxes.len() == 4
+    assert boxes[0].w == 2 && boxes[0].h == 2
+    assert boxes[1].x == 3 && boxes[1].w == 1 && boxes[1].h == 3
+    assert boxes[2].y == 2 && boxes[3].y == 4
+}
+
+test "automatic tilemap collider tracks edits, empty maps and rotation" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "World" rules.flat=true rules.ground=false
+        spawn "Map" tilemap.cells="0,.,0" collider transform.scale=(2,1,1) transform.rotation=(0,0,90)
+        spawn "Decor" tilemap.cells="0,0,0" transform.position=(0,2,0)
+    """)
+    let p = Physics.new()
+    let at = math.Vec3.new(-3.0, 2.0, 0.0)
+    p.step(mut w, STEP)
+    assert p.cast(w, at, math.Vec3.X, 0.0, 6.0, ecs.NONE) is .None
+    assert p.cast(w, math.Vec3.new(-3.0,4.0,0.0), math.Vec3.X, 0.0, 6.0, ecs.NONE) is .Some(hit) && hit.entity == named(w,"Map")
+    put(mut w, "set \"Map\" tilemap.cells=0,0,0")
+    p.step(mut w, STEP)
+    assert p.cast(w, at, math.Vec3.X, 0.0, 6.0, ecs.NONE) is .Some(h) && close_to(h.distance, 2.5, 0.001)
+    put(mut w, "set \"Map\" tilemap.cells=.")
+    p.step(mut w, STEP)
+    assert p.cast(w, at, math.Vec3.X, 0.0, 6.0, ecs.NONE) is .None
+} }
+
+test "dynamic disk rests on merged terrain then falls through a new gap" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn "World" rules.flat=true rules.ground=false
+        spawn "Map" tilemap.cells="0,0,0" collider transform.position=(-2,0,0) transform.scale=(2,1,1)
+        spawn "Drop" sprite.disk=true body.bounce=0 transform.position=(0,3,3)
+    """)
+    let p = Physics.new()
+    for _i in 0..300 { p.step(mut w, STEP) }
+    assert p.grounded(w, named(w,"Drop")) && close_to(spot(w,"Drop").y, 1.0, 0.02)
+    put(mut w, "set \"Map\" tilemap.cells=0,.,0")
+    for _i in 0..120 { p.step(mut w, STEP) }
+    assert spot(w,"Drop").y < 0.0
+} }
+
+test "sensor maps follow their parent and react to layout changes" { provide { std.tasks.PoolTasks } {
+    let w = scene_of("""
+        spawn #0 "World" rules.flat=true rules.ground=false rules.gravity=0
+        spawn #1 "Frame" body.mass=0 transform.position=(5,1,0)
+        spawn #2 "Gate" parent.entity=#1 tilemap.cells="0,.,1" atlas.columns=2 collider.sensor=true
+        spawn #3 "Visitor" sprite.disk=true body transform.position=(7,1,9)
+    """)
+    let p = Physics.new()
+    p.step(mut w, STEP)
+    let gate = named(w, "Gate")
+    assert p.touches.len() == 1 && p.touches[0].sensor && p.touches[0].began
+    assert p.touches[0].a == gate || p.touches[0].b == gate
+    put(mut w, "set \"Gate\" atlas.columns=1")
+    p.step(mut w, STEP)
+    assert p.touches.len() == 1 && !p.touches[0].began
+    put(mut w, "set \"Gate\" atlas.rects=0,0,4,3/6,1,2,5")
+    p.step(mut w, STEP)
+    assert p.touches.len() == 1 && p.touches[0].began
+} }
+
+test "scene strings preserve tagged quotes, whitespace and literal escapes" {
+    let label="  名 \"hello\"\r\nC:\\new 100%22  "
+    let q=ecs.quote(label)
+    let w=world_of("spawn $q text2d.value=$q")
+    let again=world_of(save(w))
+    let e=resolve(again,[],q)[0]
+    assert entity_name(again,e)==label
+    assert save(again).contains("text2d.value=$q")
+    assert ecs.unquote("\"C:\\new%0A\"")=="C:\\new%0A"
+    let h=ecs.History.new()
+    assert override_field(mut w,mut h,"#0 text2d.value=$q").ok
+    assert !override_field(mut w,mut h,"#0 material.roughness=3").ok
+}
+
+test "a failed batch undoes structural edits without dropping redo" {
+    let w=world_of("spawn #0 \"Old\" mesh")
+    let h=ecs.History.new()
+    assert batch(mut w,mut h,[],["spawn \"Next\"","set #0 transform.scale=2"]).ok
+    assert h.done.len()==1 && h.undo(mut w)
+    let before=save(w)
+    assert !batch(mut w,mut h,[],["delete #0","spawn \"Temp\"","set #99 body.bad=1","spawn \"Last\""]).ok
+    assert save(w)==before && h.done.len()==0 && !h.is_open
+    assert h.redo(mut w) && w.len()==2
+}
+
+test "reparent preserves world pose under rotated nonuniform scale and rejects cycles" {
+    for flat in ["true","false"] {
+        let w=world_of("spawn #0 \"P\" rules.flat=$flat transform.scale=(2,3,1) transform.rotation=(0,0,90)\nspawn #1 \"C\" collider transform.position=(3,4,0) transform.scale=(3,6,1)\nspawn #2 \"Z\" transform.scale=(1,0,1)")
+        let h=ecs.History.new()
+        let before=save(w)
+        assert batch(mut w,mut h,[],["reparent #1 #0"]).ok
+        let .Some(t)=world_transform(w,named(w,"C")) else { assert false; return }
+        assert math.Vec3.distance(t.position,math.Vec3.new(3.0,4.0,0.0))<0.001
+        assert math.Vec3.distance(t.scale,math.Vec3.new(3.0,6.0,1.0))<0.001
+        assert std.f32.abs(t.rotation.w)>0.999
+        let after=save(w)
+        assert !batch(mut w,mut h,[],["reparent #0 #1"]).ok
+        assert !batch(mut w,mut h,[],["reparent #1 #2"]).ok
+        assert save(w)==after && h.undo(mut w) && save(w)==before
+        assert h.redo(mut w) && batch(mut w,mut h,[],["reparent #1 none"]).ok
+        assert parent_of(w,named(w,"C"))==ecs.NONE
+    }
+}
+
+test "branch duplication remaps internal joints and retains external links" {
+    let w=world_of("spawn #0 \"A\" body joint.to=#1\nspawn #1 \"B\" body parent.entity=#0 joint.to=#2\nspawn #2 \"C\" body")
+    let before=save(w)
+    let h=ecs.History.new()
+    h.begin("Copy",.User)
+    let ids=duplicate(mut w,mut h,[named(w,"A")],true)
+    h.commit()
+    assert ids.len()==2 && parent_of(w,ids[1])==ids[0]
+    assert save(w).contains("joint.to=#${ids[1].ix}")
+    assert save(w).split("joint.to=#2").len()==3
+    assert world_transform(w,ids[1]) is .Some(x) && x.position.x==1.0
+    assert h.undo(mut w) && save(w)==before
+}
+
+test "diagnostics identify dangling links, cycles and frame IDs" {
+    let w=world_of("spawn #0 \"A\" parent.entity=#1\nspawn #1 \"B\" parent.entity=#0\nspawn #2 \"C\" joint.to=#99 atlas.frame=5")
+    let issues=validate(w)
+    assert issues.len()==4
+}
+
+test "visibility inherits and respects the child's own flags" {
+    let w=world_of("spawn #0 \"P\" hidden\nspawn #1 \"C\" collider parent.entity=#0\nspawn #2 \"D\" hidden parent.entity=#1")
+    propagate(mut w)
+    let .Some(c)=w.find(named(w,"C")) else { assert false; return }
+    assert !visible(w.tables[c.table.to_u64()],c.row.to_u64(),[])
+    put(mut w,"drop #0 hidden")
+    propagate(mut w)
+    let .Some(d)=w.find(named(w,"D")) else { assert false; return }
+    assert visible(w.tables[c.table.to_u64()],c.row.to_u64(),[])
+    assert !visible(w.tables[d.table.to_u64()],d.row.to_u64(),[])
+    assert w.mask(named(w,"C"))&COLLIDER!=0
+}
+
+test "edge lifetime and overlapping jump bindings" {
+    let i=Input.none()
+    let a=Actions {}
+    i.set(KEY_SPACE,true)
+    i.set(KEY_SPACE,false)
+    assert a.jump.hit(i) && !a.jump.down(i) && i.up_edge(KEY_SPACE)
+    i.settle()
+    assert !a.jump.hit(i) && !i.up_edge(KEY_SPACE)
+    i.set(PAD_A,true)
+    i.settle()
+    i.set(PAD_A,true)
+    assert !a.jump.hit(i)
+    i.set(KEY_SPACE,true)
+    i.set(PAD_A,false)
+    assert a.jump.down(i)
+    i.clear()
+    assert !a.jump.down(i) && !a.jump.hit(i)
+    i.set(255,true)
+    assert !i.down(128) && !i.up_edge(255) && !i.hit(255)
+}
+
+test "fixed timers count all periods and keep the remainder" {
+    let t=Timer { period:4,repeating:true }
+    assert t.advance(3)==0 && t.advance(10)==3 && t.elapsed==1
+    t.paused=true
+    assert t.advance(7)==0 && t.elapsed==1
+    t.restart()
+    t.repeating=false
+    assert t.advance(4)==1 && t.finished() && t.advance(9)==0
+    t.restart()
+    assert t.advance(1)==0 && !t.finished()
+}
+
+test "motion utilities preserve endpoints and spring cadence" {
+    assert smooth_step(-1.0)==0.0 && smooth_step(0.5)==0.5 && smooth_step(2.0)==1.0
+    let s=Spring { value:0.0 }
+    let t=s
+    let _=s.advance(1.0,8.0,0.5)
+    for _i in 0..60 { let _=t.advance(1.0,8.0,STEP) }
+    assert close_to(s.value,t.value,0.00001) && close_to(s.velocity,t.velocity,0.00001)
+    assert s.value>0.0 && s.value<1.0
+}
+
+test "capture overrides reject lossy integers and truncated strings" {
+    let w=world_of("spawn #0 \"Actor\" atlas")
+    let before=save(w)
+    let h=ecs.History.new()
+    for field in ["atlas.columns=0","atlas.columns=2.5","atlas.rows=-1","atlas.frame=4294967296","name.text=@\"bad"] {
+        assert !override_field(mut w,mut h,"#0 $field").ok
+    }
+    assert save(w)==before
+    assert override_field(mut w,mut h,"#0 atlas.columns=4").ok
+}
+
+test "hidden colliders stay in physics and disappear from debug drawing" { provide { std.tasks.PoolTasks } {
+    for flat in ["true","false"] {
+        let w=world_of("spawn #0 \"Parent\" hidden rules.flat=$flat rules.ground=false\nspawn #1 \"Box\" collider parent.entity=#0")
+        let p=Physics.new()
+        let e=named(w,"Box")
+        propagate(mut w)
+        p.step(mut w,STEP)
+        assert p.wires(w,[e]).len()==0
+        assert p.cast(w,math.Vec3.new(-3.0,0.0,0.0),math.Vec3.X,0.0,6.0,ecs.NONE) is .Some(hit) && hit.entity==e
+        put(mut w,"drop #0 hidden")
+        propagate(mut w)
+        assert p.wires(w,[e]).len()>0
+        assert p.visible_wires(w,[e],[named(w,"Parent")]).len()==0
+    }
+} }
+
+test "commands defer structural edits and ignore stale handles" {
+    let w = ecs.World.new<Table>()
+    let e = w.spawn(NAME)
+    let q = Commands.new()
+    q.insert(e, BODY)
+    assert w.mask(e) == NAME
+    q.apply(mut w)
+    assert w.mask(e) == (NAME | BODY)
+    q.remove(e, BODY)
+    q.despawn(e)
+    q.spawn(TRANSFORM)
+    q.insert(e, BODY)
+    assert w.alive(e)
+    q.apply(mut w)
+    let .Some(other) = w.at(e.ix) else { assert false; return }
+    assert other != e && w.mask(other) == TRANSFORM
+    q.apply(mut w)
+    assert w.len() == 1
+}

@@ -1,0 +1,403 @@
+/// Scene v2. Each record has a stable address. Parsing, scope resolution and
+/// validation finish in a scratch world before the caller sees any changes.
+namespace engine
+
+struct Spec {
+    id: str, label: str, fields: Vec<str> = [], origin: str,
+    layer: str = "",
+    inherited: Vec<str> = [],
+    trace: Vec<ecs.SourceToken> = [],
+    omitted: bool = false,
+}
+
+struct Draft {
+    rows: Vec<Spec> = [],
+    index: Map<str, u64> = Map.new<str, u64>(),
+    assets: Vec<str> = [],
+    stack: Vec<str> = [],
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len == 0 || id.starts_with("/") || id.ends_with("/") || id.contains("//") { return false }
+    for i in 0..id.len {
+        let c = id.byte(i)
+        if c != '_' && c != '-' && c != '/' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn key_of(word: str) -> str { word[0..word.find("=") ?? word.len].clone() }
+
+priv fn scoped(word: str, prefix: str) -> str {
+    let n = word.find("=") ?? word.len
+    if n+1 < word.len && word.byte(n+1) == '@' && !word[n+1..word.len].starts_with("@\"") {
+        return word[0..n+2].clone().concat(prefix).concat(word[n+2..word.len].clone())
+    }
+    word.clone()
+}
+
+/// Later layers replace one field at a time. -component drops a whole
+/// component, ~component.field restores that field's reflected default.
+priv fn overlay(mut row: Spec, words: Vec<str>, start: u64, prefix: str, file: str, line: u64, w: ecs.World<Table>) -> str {
+    // Capture the boundary once per document. All patches in the same
+    // scope inherit from the same template or completed child instance.
+    if row.layer!=file {
+        row.layer=file.clone()
+        row.inherited=row.fields.clone()
+    }
+    let seen: Vec<str> = []
+    for i in start..words.len() {
+        let word = scoped(words[i], prefix)
+        row.trace.push(ecs.SourceToken { file:file.clone(),line,record:words[0].clone(),target:words[1].clone(),token:words[i].clone() })
+        let drop = word.starts_with("-")
+        let inherit = word.starts_with("^")
+        let reset = word.starts_with("~") || inherit
+        let key = if drop || reset { word[1..word.len].clone() } else { key_of(word) }
+        if seen.contains(key) { return "duplicate key $key" }
+        seen.push(key.clone())
+        let dot = key.find(".") ?? key.len
+        let comp = key[0..dot].clone()
+        let .Some(bit) = w.lookup(comp) else { return "unknown component '$comp'" }
+        if dot < key.len {
+            if drop || (!reset && !word.contains("=")) { return "invalid field $word" }
+            let name = key[dot+1..key.len].clone()
+            let found = false
+            for f in w.fields(bit) {
+                if f.name != name { continue }
+                found = true
+                if reset { break }
+                let raw = word[key.len+1..word.len].clone()
+                if f.kind == .Link && raw != "none" && !raw.starts_with("@") { return "$key requires @id or none" }
+                if f.kind == .Text && raw.contains("\"") && ecs.quote(ecs.unquote(raw)) != raw { return "invalid quoted value for $key" }
+                if f.kind == .Int && !(f.name=="shape" && shape_named(raw) is .Some(_)) {
+                    let n = try { std.text.parse_u64(raw)? } catch { _ => return "expected integer for $key" }
+                    if n > 0xffff_ffff || n.to_f32() < f.min || (f.max != 1000000.0 && n.to_f32() > f.max) { return "$key outside range" }
+                }
+                break
+            }
+            if !found { return "unknown field '$key'" }
+        } else if reset || word.contains("=") { return "expected component.field=value in '$word'" }
+        let fields: Vec<str> = []
+        for old in row.fields {
+            if key_of(old) == key || drop && old.starts_with("$comp.") { continue }
+            fields.push(old.clone())
+        }
+        if reset && !fields.contains(comp) { fields.push(comp.clone()) }
+        if inherit {
+            for parent in row.inherited {
+                if key_of(parent)==key { fields.push(parent.clone()) }
+            }
+        }
+        if !drop && !reset { fields.push(word.clone()) }
+        row.fields = move fields
+    }
+    ""
+}
+
+priv fn collect_doc(mut draft: Draft, w: ecs.World<Table>, text: str, prefix: str, file: str) -> str {
+    let templates = Map.new<str, Spec>()
+    let mounts = Set.new<str>()
+    let header = false
+    let line = 0u64
+    for raw in text.split("\n") {
+        line += 1
+        let s = raw.trim()
+        if s == "" || s.starts_with("//") { continue }
+        let at = "$file:$line"
+        let words = tokens(s)
+        if !header {
+            if words.len() != 3 || words[0] != "scene" || words[1] != "2" || !valid_id(words[2]) { return "$at expected scene 2 <id>" }
+            header = true
+            continue
+        }
+        if words.len() < 2 || !valid_id(words[1]) { return "$at invalid record id" }
+        let id = prefix.concat(words[1])
+        let op = words[0]
+        if op == "mount" {
+            if mounts.contains(id) { return "$at duplicate scope $id" }
+            mounts.insert(id.clone())
+            if words.len() != 3 { return "$at expected mount <scope> <asset>" }
+            let asset = ecs.unquote(words[2])
+            if draft.stack.len() >= 32 || draft.stack.contains(asset) { return "$at cyclic or deep asset $asset" }
+            let .Some(child) = w.library.get_view(asset) else { return "$at missing scene asset $asset" }
+            if !draft.assets.contains(asset) { draft.assets.push(asset.clone()) }
+            draft.stack.push(asset.clone())
+            let error = collect_doc(mut draft, w, child, "$id/", asset)
+            draft.stack.truncate(draft.stack.len()-1)
+            if error != "" { return "$at $error" }
+            continue
+        }
+        if op == "patch" || op == "omit" {
+            let .Some(k) = draft.index.get_view(id) else { return "$at unknown target @$id" }
+            let index = k
+            if draft.rows[index].omitted { return "$at removed target @$id" }
+            if op == "omit" {
+                if words.len() != 2 { return "$at unexpected omit arguments" }
+                draft.rows[index].omitted = true
+                continue
+            }
+            if words.len() < 3 { return "$at empty patch" }
+            let error = overlay(mut draft.rows[index], words, 2, prefix, file, line, w)
+            if error != "" { return "$at @$id $error" }
+            draft.rows[index].origin = at.clone()
+            continue
+        }
+        if op != "entity" && op != "template" { return "$at unknown record '$op'" }
+        let row = Spec { id:id.clone(), label:ecs.quote(words[1]), origin:at.clone() }
+        let start = 2u64
+        if op == "entity" && start < words.len() && (words[start].starts_with("\"") || words[start].starts_with("@\"")) {
+            if ecs.quote(ecs.unquote(words[start])) != words[start] { return "$at unterminated label" }
+            row.label = words[start].clone()
+            start += 1
+        }
+        if start < words.len() && words[start].starts_with(":") {
+            let base = words[start][1..words[start].len].clone()
+            let .Some(parent) = templates.get_view(base) else { return "$at unknown template $base" }
+            row.fields = parent.fields.clone()
+            row.trace = parent.trace.clone()
+            row.trace.push(ecs.SourceToken { file:file.clone(),line,record:op.clone(),target:words[1].clone(),token:words[start].clone() })
+            start += 1
+        }
+        if op == "entity" {
+            row.trace.push(ecs.SourceToken { file:file.clone(),line,record:op.clone(),target:words[1].clone(),token:"name.text=${row.label}" })
+        }
+        let error = overlay(mut row, words, start, prefix, file, line, w)
+        if error != "" { return "$at @$id $error" }
+        if op == "template" {
+            if templates.contains(words[1]) { return "$at duplicate template $id" }
+            templates.insert(words[1].clone(), move row)
+        } else {
+            if draft.index.contains(id) { return "$at duplicate id @$id" }
+            draft.index.insert(id.clone(), draft.rows.len())
+            draft.rows.push(move row)
+        }
+    }
+    if header { "" } else { "$file missing scene header" }
+}
+
+fn load_document(mut w: ecs.World<Table>, text: str) -> Reply {
+    let draft = Draft {}
+    let error = collect_doc(mut draft, w, text, "", "scene")
+    if error != "" { return bad(error) }
+    let fresh = w.empty_like()
+    let slots = Map.new<str, u64>()
+    for row in draft.rows {
+        if !row.omitted { slots.insert(row.id.clone(), slots.len()) }
+        else { fresh.document.reserved.insert(row.id.clone()) }
+    }
+    let blank = blanks()
+    for row in draft.rows {
+        if row.omitted { continue }
+        let words = ["entity", row.label.clone()].to_vec()
+        for f in row.fields {
+            let eq = f.find("=") ?? f.len
+            if eq+1 < f.len && f.byte(eq+1) == '@' && !f[eq+1..f.len].starts_with("@\"") {
+                let target = f[eq+2..f.len].clone()
+                let .Some(ix) = slots.get_view(target) else { return bad("${row.origin} @${row.id} unresolved @$target") }
+                words.push("${key_of(f)}=#$ix")
+            } else { words.push(f.clone()) }
+        }
+        let h = ecs.History.new()
+        let r = run_spawn(mut fresh, mut h, words)
+        if !r.ok { return bad("${row.origin} @${row.id} ${r.text}") }
+        let e = r.touched[0]
+        fresh.document.index.insert(row.id.clone(), e.ix)
+        fresh.document.rows.push(ecs.Origin { trace:row.trace.clone(), id: row.id.clone(), entity:e, mask:fresh.members(e), baseline:"", origin:row.origin.clone() })
+    }
+    for i in 0..fresh.document.rows.len() {
+        let e = fresh.document.rows[i].entity
+        if fresh.mask(e) & PARENT != 0 && ancestor(fresh,e,e) { return bad("parent cycle at @${fresh.scene_id(e)}") }
+        let base = record(fresh, blank, e)
+        fresh.document.rows[i].baseline = base
+    }
+    fresh.document.assets = std.mem.replace(mut draft.assets, [])
+    fresh.document.source = text.clone()
+    w = move fresh
+    Reply { ok:true, text:"loaded ${w.len()} entities", touched:[] }
+}
+
+/// Translate only entity-valued fields. Color literals and quoted text stay data.
+fn stable_word(w: ecs.World<Table>, word: str) -> str {
+    let eq = word.find("=") ?? word.len
+    if eq+1 >= word.len || word.byte(eq+1) != '#' { return word.clone() }
+    let .Some(ix) = parse_slot(word[eq+1..word.len].clone()) else { return word.clone() }
+    let .Some(e) = w.at(ix) else { return word.clone() }
+    "${key_of(word)}=@${w.scene_id(e)}"
+}
+
+pub fn record(w: ecs.World<Table>, blank: Vec<Table>, e: ecs.Entity) -> str {
+    let words = tokens(describe(w, blank, e))
+    let out = std.text.Builder.new()
+    out.push_str("entity ${w.scene_id(e)} ${words[2]}")
+    for i in 3..words.len() { out.push_str(" ${stable_word(w,words[i])}") }
+    out.finish()
+}
+
+priv fn ordered(w: ecs.World<Table>) -> Vec<ecs.Entity> {
+    let ids: Vec<ecs.Entity> = []
+    for t in w.tables { for e in t.head.ids.all() { ids.push(e) } }
+    ids.sort_by_key({ e => e.ix })
+    ids
+}
+
+pub fn expand_scene(w: ecs.World<Table>) -> str {
+    let blank = blanks()
+    let out = std.text.Builder.new()
+    out.push_line("scene 2 expanded")
+    for e in ordered(w) { out.push_line(record(w, blank, e)) }
+    out.finish()
+}
+
+priv fn includes_key(words: Vec<str>, key: str) -> bool {
+    for i in 3..words.len() { if key_of(words[i]) == key { return true } }
+    false
+}
+
+/// Preserve templates, mounts, comments, explicit defaults and original floats.
+/// Edits are a deterministic overlay relative to the authored baseline.
+fn save_document(w: ecs.World<Table>) -> str {
+    merge_edits(w.document.source,document_delta(w,w.document))
+}
+
+/// Last explicit declaration in the editable document. Inherited declarations
+/// belong to their defining source and must never become local by accident.
+pub fn directive(row:ecs.Origin,key:str) -> str {
+    let comp=key[0..key.find(".") ?? key.len].clone()
+    let token=""
+    for step in row.trace {
+        if step.file!="scene" || step.record=="template" { continue }
+        if step.token=="-$comp" { token="" }
+        if patch_key(step.token)==key { token=step.token.clone() }
+    }
+    token
+}
+
+/// Compare against any resolved base by persistent ID, including after a save.
+pub fn document_delta(w: ecs.World<Table>, base: ecs.Document) -> str {
+    let blank = blanks()
+    let changes = std.text.Builder.new()
+    for old in base.rows {
+        if old.baseline=="" { continue }
+        let .Some(e)=w.named(old.id) else { changes.push_line("omit ${old.id}"); continue }
+        let current = record(w, blank, e)
+        let bound: Vec<str>=[]
+        for b in w.document.bindings {
+            if b.e==e && b.token!="" && w.has(e,b.bit) && directive(old,patch_key(b.token))!=b.token {
+                bound.push(b.token.clone())
+            }
+        }
+        if current == old.baseline && bound.len()==0 { continue }
+        let before = tokens(old.baseline)
+        let after = tokens(current)
+        let mask = w.members(e)
+        let patch = "patch ${old.id}"
+        if before[2] != after[2] { patch = "$patch name.text=${after[2]}" }
+        for bit in 1..w.component_count() {
+            if old.mask.has(bit) && !mask.has(bit) && ecs.flag(bit) != GLOBAL {
+                patch = "$patch -${w.key(bit)}"
+            }
+        }
+        for i in 3..before.len() {
+            let key = key_of(before[i])
+            let dot = key.find(".") ?? key.len
+            if dot == key.len { continue }
+            if includes_key(after,key) { continue }
+            let .Some(bit) = w.lookup(key[0..dot].clone()) else { continue }
+            if mask.has(bit) { patch = "$patch ~$key" }
+        }
+        for i in 3..after.len() {
+            let word = after[i]
+            if before.contains(word) { continue }
+            if w.lookup(word) is .Some(bit) && old.mask.has(bit) { continue }
+            patch = "$patch $word"
+        }
+        if bound.len()>0 {
+            let parts=tokens(patch)
+            patch="patch ${old.id}"
+            for i in 2..parts.len() {
+                let replaced=false
+                for token in bound { if patch_key(token)==patch_key(parts[i]) { replaced=true } }
+                if !replaced { patch="$patch ${parts[i]}" }
+            }
+            for token in bound { patch="$patch $token" }
+        }
+        if patch != "patch ${old.id}" { changes.push_line(patch) }
+    }
+    for e in ordered(w) {
+        if base.index.get_view(w.scene_id(e)) is .Some(slot) && base.rows[slot.to_u64()].baseline!="" { continue }
+        changes.push_line(record(w, blank, e))
+    }
+    changes.finish()
+}
+
+priv fn patch_key(token: str) -> str {
+    if token.starts_with("~") || token.starts_with("^") { return token[1..token.len].clone() }
+    if !token.contains("=") { return "" }
+    key_of(token)
+}
+
+/// Revise only an existing local patch whose latest field assignments are
+/// unambiguous. A structural change or a new field stays in a separate layer.
+priv fn rewrite_patch(raw: str, edits: Vec<str>) -> Option<str> {
+    let old = tokens(raw.trim().clone())
+    let replacements = Map.new<str,str>()
+    for i in 2..edits.len() {
+        let key = patch_key(edits[i])
+        if key=="" || replacements.contains(key) { return .None }
+        replacements.insert(key,edits[i].clone())
+    }
+    let hits = 0u64
+    let at = 0u64
+    let out = std.text.Builder.new()
+    for i in 0..old.len() {
+        let word = old[i]
+        let start = at
+        while at<raw.len && (raw.byte(at)==' ' || raw.byte(at)=='\t') { at+=1 }
+        out.push_str(raw[start..at].clone())
+        if !raw[at..raw.len].starts_with(word) { return .None }
+        at+=word.len
+        let key = patch_key(word)
+        if i>=2 && key=="" { return .None }
+        if replacements.get_view(key) is .Some(next) { out.push_str(next); hits+=1 }
+        else { out.push_str(word) }
+    }
+    if hits!=edits.len()-2 { return .None }
+    out.push_str(raw[at..raw.len].clone())
+    .Some(out.finish())
+}
+
+pub fn merge_edits(source: str, edits: str) -> str {
+    if edits=="" { return source.clone() }
+    let lines = source.split("\n")
+    let last = Map.new<str,u64>()
+    for i in 0..lines.len() {
+        let s = lines[i].trim()
+        if !s.starts_with("patch") { continue }
+        let words = tokens(s)
+        if words.len()>2 && words[0]=="patch" { last.insert(words[1].clone(),i) }
+    }
+    let seen = Set.new<str>()
+    let tail = std.text.Builder.new()
+    for raw in edits.split("\n") {
+        let words=tokens(raw.trim().clone())
+        if words.len()>2 && words[0]=="patch" && !seen.contains(words[1]) {
+            seen.insert(words[1].clone())
+            if last.get_view(words[1]) is .Some(line) {
+                if rewrite_patch(lines[line],words) is .Some(updated) {
+                    lines[line]=updated.clone()
+                    continue
+                }
+            }
+        }
+        if raw.trim()!="" { tail.push_line(raw) }
+    }
+    let body = std.text.Builder.new()
+    for i in 0..lines.len() {
+        if i>0 { body.push_str("\n") }
+        body.push_str(lines[i])
+    }
+    let extra=tail.finish()
+    if extra!="" && !source.ends_with("\n") { body.push_str("\n") }
+    body.push_str(extra)
+    body.finish()
+}

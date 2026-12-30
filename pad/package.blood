@@ -1,0 +1,18 @@
+/// `pad`: game controllers through Apple's GameController framework.
+Package {
+    name: "pad"
+    src: "."
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "engine" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "GCController", "controllers", "count", "objectAtIndex:", "extendedGamepad",
+            "leftThumbstick", "rightThumbstick", "xAxis", "yAxis", "value",
+            "buttonA", "buttonB", "buttonX", "buttonY", "buttonMenu", "isPressed",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+        ]
+        macos: Link { frameworks: ["GameController", "Foundation"] }
+    }
+}

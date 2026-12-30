@@ -1,0 +1,91 @@
+/// Built-in scenes use the same records and stable references as external assets.
+namespace engine
+
+/// Showcase: a material grid, hero shapes, drifting lights and a physics pit.
+pub fn showcase() -> str {
+    let o = std.text.Builder.new()
+    o.push_line("scene 2 showcase")
+    o.push_line("entity sun \"Sun\" sun transform.rotation=(-38, 52, 0) sun.intensity=5.5")
+    o.push_line("entity sky \"Sky\" env")
+    o.push_line("entity camera \"Camera\" camera transform.position=(0, 5, 14) transform.rotation=(-14, 0, 0)")
+    o.push_line("entity floor \"Floor\" mesh.shape=plane transform.scale=(400, 1, 400) material.color=(0.09, 0.095, 0.11) material.roughness=0.42")
+    // Roughness runs left to right, metal front to back.
+    for z in 0..3 {
+        for x in 0..7 {
+            let r = 0.04 + x.to_f32() / 6.0 * 0.9
+            let tint = if z == 0 { "#ffc356" } else if z == 1 { "#e5322d" } else { "#2f6bff" }
+            let metal = if z == 0 { "1" } else if z == 1 { "0" } else { "0.6" }
+            o.push_line("entity probe_${z * 7 + x + 1} \"Probe ${z * 7 + x + 1}\" mesh.shape=sphere transform.position=(${f2(x.to_f32() * 1.35 - 4.05)}, 0.55, ${f2(z.to_f32() * -1.45 + 1.0)}) transform.scale=1.1 material.color=$tint material.metallic=$metal material.roughness=${f2(r)}")
+        }
+    }
+    o.push_line("entity halo \"Halo\" mesh.shape=torus transform.position=(0, 3.4, -5.6) transform.rotation=(90, 0, 0) transform.scale=4.2 material.color=#f0f2f5 material.metallic=1 material.roughness=0.08 spin.axis=(0.3, 0, 1) spin.speed=24")
+    o.push_line("entity core \"Core\" mesh.shape=sphere transform.position=(0, 3.4, -5.6) transform.scale=1.5 material.color=#ff6a1a material.emissive=5")
+    o.push_line("entity core_light \"Core light\" light.color=#ff8a3a light.intensity=60 light.range=14 transform.position=(0, 3.4, -4.4)")
+    for i in 0..8 {
+        // A crescent behind the stage keeps the view from the front open.
+        let a = 3.35 + i.to_f32() / 7.0 * 2.72
+        let x = std.f32.cos(a) * 11.0
+        let z = std.f32.sin(a) * 9.0 - 1.5
+        o.push_line("entity pillar_${i + 1} \"Pillar ${i + 1}\" mesh.shape=cylinder transform.position=(${f2(x)}, 2, ${f2(z)}) transform.scale=(0.9, 4, 0.9) material.color=(0.55, 0.53, 0.5) material.roughness=0.75")
+        o.push_line("entity cap_${i + 1} \"Cap ${i + 1}\" mesh.shape=cube transform.position=(${f2(x)}, 4.15, ${f2(z)}) transform.scale=(1.3, 0.3, 1.3) material.color=(0.62, 0.6, 0.56) material.roughness=0.6")
+    }
+    let hues: [str; 6] = ["#ff2fd0", "#2fd6f5", "#8b4dff", "#3ac45a", "#ff8a1f", "#2f6bff"]
+    for i in 0..6 {
+        let hue = hues[i]
+        o.push_line("entity firefly_${i + 1} \"Firefly ${i + 1}\" mesh.shape=sphere transform.scale=0.18 material.color=$hue material.emissive=5 light.color=$hue light.intensity=14 light.range=6 orbit.center=(0, ${f2(0.9 + i.to_f32() * 0.35)}, -1) orbit.radius=${f2(5.4 + i.to_f32() * 0.45)} orbit.speed=${18 + i * 5} orbit.phase=${i * 60}")
+    }
+    for i in 0..90 {
+        let hue = hues[i % 6]
+        o.push_line("entity ball_${i + 1} \"Ball ${i + 1}\" mesh.shape=sphere body body.bounce=0.55 transform.scale=${f2(0.4 + noise(i) * 0.5)} transform.position=(${f2(7.0 + noise(i + 900) * 4.0)}, ${f2(1.0 + noise(i + 300) * 9.0)}, ${f2(4.0 + noise(i + 600) * 4.0)}) material.color=$hue material.roughness=0.3")
+    }
+    o.push_line("entity carousel \"Carousel\" transform.position=(-9, 1.2, 5) spin.speed=40")
+    for i in 0..5 {
+        let a = i.to_f32() / 5.0 * 6.2831853
+        let shape = SHAPES[if i == 2 { 5 } else { i }]
+        let shape2 = if shape == "plane" { "cone".clone() } else { shape.clone() }
+        o.push_line("entity rider_${i + 1} \"Rider ${i + 1}\" mesh.shape=$shape2 parent.entity=@carousel transform.position=(${f2(std.f32.cos(a) * 2.0)}, 0, ${f2(std.f32.sin(a) * 2.0)}) transform.scale=0.9 spin.axis=(1, 1, 0) spin.speed=70${rainbow(i)} material.metallic=0.4")
+    }
+    o.finish()
+}
+
+/// A channel that spends most of its cycle near zero, which keeps mixed colours saturated.
+priv fn vivid(a: f32) -> f32 {
+    let k = 0.5 + 0.5 * std.f32.sin(a)
+    0.03 + 0.72 * k * k * k
+}
+
+/// `n` spinning, coloured instances on a rolling field: the renderer stress test.
+pub fn stress(mut w: ecs.World<Table>, n: u64) {
+    let sun = w.spawn(NAME | TRANSFORM | SUN)
+    let _ = ecs.World.set(mut w, sun, 0, 0, .Text { v: "Sun" })
+    let _ = ecs.World.set(mut w, sun, 1, 1, .Vec3 { v: math.Vec3.new(-38.0, 40.0, 0.0) })
+    let sky = w.spawn(NAME | TRANSFORM | ENV)
+    let _ = ecs.World.set(mut w, sky, 0, 0, .Text { v: "Sky" })
+    // Thin fog, so that a field a hundred metres deep keeps its colour.
+    let env = bit_of(ENV)
+    for i in 0..ecs.Table.comp_fields<Table>(env).len() { if ecs.Table.comp_fields<Table>(env)[i].name == "fog" { let _ = ecs.World.set(mut w, sky, env, i, .Float { v: 0.0012 }) } }
+    let side = std.f32.ceil(std.f32.sqrt(n.to_f32())).to_u64()
+    let first = w.spawn(DRAWN | SPIN)
+    let .Some(l) = w.find(first) else { return }
+    for _i in 1..n { let _ = w.spawn(DRAWN | SPIN) }
+    let t = l.table.to_u64()
+    let names = w.tables[t].name.edit()
+    let transforms = w.tables[t].transform.edit()
+    let meshes = w.tables[t].mesh.edit()
+    let spins = w.tables[t].spin.edit()
+    let materials = w.tables[t].material.edit()
+    for i in 0..n {
+        let x = (i % side).to_f32() - side.to_f32() * 0.5
+        let z = (i / side).to_f32() - side.to_f32() * 0.5
+        let y = std.f32.sin(x * 0.06) * 4.0 + std.f32.cos(z * 0.05) * 4.0 + 1.0
+        names[i].text = "Cell $i"
+        transforms[i] = Transform { position: math.Vec3.new(x * 1.5, y, z * 1.5), scale: math.Vec3.splat(0.55 + noise(i) * 0.6), rotation: math.Quat.IDENTITY }
+        meshes[i].shape = [0u32, 1, 3, 4, 5][(noise(i + 5000000) * 4.99).to_u64()]
+        spins[i] = Spin { axis: math.Vec3.new(noise(i + 1) - 0.5, 1.0, noise(i + 2) - 0.5), speed: 30.0 + noise(i + 3) * 120.0 }
+        materials[i] = Material {
+            color: math.Vec3.new(vivid(x * 0.05), vivid(z * 0.045 + 2.0), vivid((x + z) * 0.03 + 1.2)),
+            metallic: if noise(i + 9) > 0.7 { 1.0 } else { 0.0 }, roughness: 0.15 + noise(i + 11) * 0.7, emissive: 0.0,
+        }
+    }
+    w.tick += 1
+}

@@ -1,0 +1,184 @@
+/// The editor's visual language. Blue marks what the user holds, amber what the agent does and
+/// green what the simulation runs. Panels are islands on a flat, darker ground.
+namespace bodot
+
+pub const TOP: f32 = 52.0
+pub const STATUS: f32 = 26.0
+pub const TABS: f32 = 34.0
+/// Space between islands; the dividers live in it.
+pub const GAP: f32 = 7.0
+/// Clears the window's traffic lights.
+pub const LIGHTS: f32 = 90.0
+
+pub fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+/// A light colour laid thinly over a dark one. The toolkit blends in linear light, where a given
+/// opacity looks much stronger than it does in design tools; this restores the expected strength.
+pub fn veil(hex: u32, a: f32) -> ui.Color { rgb(hex, std.f32.pow(a, 1.6)) }
+
+pub const GROUND: u32 = 0x0A0B0E
+pub const INK: u32 = 0xE9EBF0
+pub const DIM: u32 = 0xA3A9B6
+pub const FAINT: u32 = 0x7B8290
+pub const BLUE: u32 = 0x62A8FF
+pub const AMBER: u32 = 0xFFB65C
+pub const GREEN: u32 = 0x5FDD9D
+pub const RED: u32 = 0xFF6B72
+pub const VIOLET: u32 = 0xB08CFF
+pub const PINK: u32 = 0xFF8AC2
+pub const TEAL: u32 = 0x58D6D0
+pub const YELLOW: u32 = 0xFFD66B
+/// Axis colours.
+pub const AXIS: [u32; 3] = [0xFF5F6B, 0x7ED957, 0x4F9BFF]
+
+/// Style handles, rebuilt every frame: they are plain table entries, not allocations.
+@derive(Copy)
+pub struct Look {
+    pub root: ui.StyleId, pub island: ui.StyleId, pub sunk: ui.StyleId,
+    pub ink: ui.StyleId, pub bold: ui.StyleId, pub dim: ui.StyleId, pub faint: ui.StyleId, pub title: ui.StyleId, pub caps: ui.StyleId, pub off: ui.StyleId, pub small: ui.StyleId, pub big: ui.StyleId,
+    pub mono: ui.StyleId, pub mono_dim: ui.StyleId, pub mono_right: ui.StyleId, pub mono_bad: ui.StyleId, pub mono_you: ui.StyleId, pub key: ui.StyleId, pub keycap: ui.StyleId,
+    pub button: ui.StyleId, pub button_on: ui.StyleId, pub group: ui.StyleId, pub menu_head: ui.StyleId, pub menu_open: ui.StyleId,
+    pub row: ui.StyleId, pub row_on: ui.StyleId, pub guide: ui.StyleId,
+    pub tab: ui.StyleId, pub tab_on: ui.StyleId, pub cell: ui.StyleId, pub cell_edit: ui.StyleId, pub fill: ui.StyleId, pub fill_edge: ui.StyleId,
+    pub float: ui.StyleId, pub bar: ui.StyleId, pub agent_bar: ui.StyleId, pub sheet: ui.StyleId, pub scrim: ui.StyleId, pub catcher: ui.StyleId,
+    pub primary: ui.StyleId, pub accent: ui.StyleId, pub danger: ui.StyleId, pub chip: ui.StyleId, pub pill: ui.StyleId,
+    pub line: ui.StyleId, pub card: ui.StyleId, pub tile: ui.StyleId, pub clear: ui.StyleId,
+    pub field: ui.StyleId, pub field_hint: ui.StyleId, pub bare: ui.StyleId, pub bare_hint: ui.StyleId, pub large: ui.StyleId, pub large_hint: ui.StyleId, pub name: ui.StyleId,
+}
+
+priv fn face(size: f32, f: u8, hex: u32) -> ui.Style { ui.Style { font: ui.Font.sized(size, f), color: .Some(rgb(hex, 1.0)) } }
+
+pub fn look(mut v: ui.View<Msg>) -> Look {
+    let hair = veil(0xFFFFFF, 0.065)
+    let ease: ui.Transition = .Curve(motion.SWIFT.enter)
+    let island = ui.Style { gradient: .Some(ui.Gradient { from: rgb(0x181A20, 1.0), to: rgb(0x13151A, 1.0), vertical: true, rim_alpha: 0.0 }), border: .Some(hair), border_w: 1.0, radius: 11.0, clip_children: true }
+    // Panels over the picture: blurred glass with a bright rim.
+    let float = ui.Style { bg: .Some(rgb(0x14161C, 0.72)), border: .Some(veil(0xFFFFFF, 0.11)), border_w: 1.0, radius: 10.0, overlay: true, blocks_input: false, frost: 1.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.32 }
+    let sheet = ui.Style { bg: .Some(rgb(0x1B1E25, 0.97)), border: .Some(veil(0xFFFFFF, 0.13)), border_w: 1.0, radius: 12.0, overlay: true, frost: 1.0, shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.5, fade_enter: true, enter_dy: -5.0, transition: ease }
+    let button = ui.Style { radius: 7.0, hover_bg: .Some(veil(0xFFFFFF, 0.075)), pressed_bg: .Some(veil(0xFFFFFF, 0.13)), color: .Some(rgb(DIM, 1.0)), hover_color: .Some(rgb(INK, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+    let field = ui.Style { bg: .Some(rgb(0x0C0D11, 1.0)), border: .Some(hair), hover_border: .Some(veil(0xFFFFFF, 0.14)), border_w: 1.0, radius: 7.0, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(INK, 1.0)), caret_ink: .Some(rgb(BLUE, 1.0)), pad: ui.Insets.xy(9.0, 0.0) }
+    let bare = ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(INK, 1.0)), caret_ink: .Some(rgb(AMBER, 1.0)) }
+    let solid = ui.Style { radius: 7.0, font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }
+    Look {
+        root: v.style(ui.Style { bg: .Some(rgb(GROUND, 1.0)) }),
+        island: v.style(island),
+        sunk: v.style(ui.Style { bg: .Some(rgb(0x0C0D11, 1.0)), radius: 8.0, border: .Some(hair), border_w: 1.0, clip_children: true }),
+        ink: v.style(face(12.0, ui.FACE_REGULAR, INK)),
+        bold: v.style(face(12.0, ui.FACE_SEMIBOLD, INK)),
+        dim: v.style(face(12.0, ui.FACE_REGULAR, DIM)),
+        faint: v.style(face(11.0, ui.FACE_REGULAR, FAINT)),
+        small: v.style(face(10.5, ui.FACE_REGULAR, DIM)),
+        off: v.style(face(12.0, ui.FACE_REGULAR, 0x565C68)),
+        title: v.style(face(13.0, ui.FACE_SEMIBOLD, INK)),
+        big: v.style(face(20.0, ui.FACE_SEMIBOLD, INK)),
+        caps: v.style(face(11.0, ui.FACE_MEDIUM, FAINT)),
+        mono: v.style(face(11.0, ui.FACE_MONO, INK)),
+        mono_dim: v.style(face(11.0, ui.FACE_MONO, FAINT)),
+        mono_bad: v.style(face(11.0, ui.FACE_MONO, RED)),
+        mono_you: v.style(face(11.0, ui.FACE_MONO, BLUE)),
+        mono_right: v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right), color: .Some(rgb(INK, 1.0)) }),
+        key: v.style(face(11.0, ui.FACE_MEDIUM, FAINT)),
+        keycap: v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.08)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(rgb(DIM, 1.0)) }),
+        button: v.style(button),
+        button_on: v.style(ui.Style { bg: .Some(veil(BLUE, 0.2)), hover_bg: .Some(veil(BLUE, 0.27)), color: .Some(rgb(BLUE, 1.0)), hover_color: .Some(rgb(BLUE, 1.0)), ..button }),
+        menu_head: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), ..button }),
+        menu_open: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), bg: .Some(veil(0xFFFFFF, 0.1)), color: .Some(rgb(INK, 1.0)), ..button }),
+        group: v.style(ui.Style { bg: .Some(rgb(0x16181D, 1.0)), border: .Some(hair), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(3.0) }),
+        row: v.style(ui.Style { radius: 6.0, hover_bg: .Some(veil(0xFFFFFF, 0.05)), pressed_bg: .Some(veil(0xFFFFFF, 0.08)) }),
+        row_on: v.style(ui.Style { radius: 6.0, bg: .Some(veil(BLUE, 0.19)), hover_bg: .Some(veil(BLUE, 0.24)) }),
+        guide: v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.08)) }),
+        tab: v.style(ui.Style { radius: 8.0, hover_bg: .Some(veil(0xFFFFFF, 0.05)) }),
+        tab_on: v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0x1D2027, 1.0)), border: .Some(hair), border_w: 1.0 }),
+        cell: v.style(ui.Style { bg: .Some(rgb(0x0C0D11, 1.0)), border: .Some(hair), hover_border: .Some(veil(0xFFFFFF, 0.24)), border_w: 1.0, radius: 6.0, clip_children: true }),
+        cell_edit: v.style(ui.Style { bg: .Some(rgb(0x0C0D11, 1.0)), border: .Some(rgb(BLUE, 1.0)), border_w: 1.0, radius: 6.0, font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(rgb(INK, 1.0)), caret_ink: .Some(rgb(BLUE, 1.0)), pad: ui.Insets.xy(6.0, 0.0) }),
+        fill: v.style(ui.Style { gradient: .Some(ui.Gradient { from: veil(BLUE, 0.16), to: veil(BLUE, 0.4), vertical: false, rim_alpha: 0.0 }) }),
+        fill_edge: v.style(ui.Style { bg: .Some(veil(BLUE, 0.95)) }),
+        float: v.style(ui.Style { pad: ui.Insets.all(3.0), ..float }),
+        bar: v.style(ui.Style { radius: 14.0, ..float }),
+        agent_bar: v.style(ui.Style { ..ui.Style { radius: 14.0, ..float }.with_border(1.0, rgb(AMBER, 0.55)) }),
+        sheet: v.style(sheet),
+        scrim: v.style(ui.Style { bg: .Some(rgb(0x05060A, 0.5)), overlay: true, fade_enter: true }),
+        catcher: v.style(ui.Style { bg: .Some(rgb(0x000000, 0.004)), overlay: true }),
+        primary: v.style(ui.Style { bg: .Some(rgb(AMBER, 1.0)), hover_bg: .Some(rgb(0xFFC985, 1.0)), color: .Some(rgb(0x1E1405, 1.0)), hover_color: .Some(rgb(0x1E1405, 1.0)), ..solid }),
+        accent: v.style(ui.Style { bg: .Some(rgb(BLUE, 1.0)), hover_bg: .Some(rgb(0x86BCFF, 1.0)), color: .Some(rgb(0x06152A, 1.0)), hover_color: .Some(rgb(0x06152A, 1.0)), ..solid }),
+        danger: v.style(ui.Style { bg: .Some(veil(RED, 0.16)), hover_bg: .Some(veil(RED, 0.28)), color: .Some(rgb(RED, 1.0)), hover_color: .Some(rgb(RED, 1.0)), ..solid }),
+        chip: v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.075)), hover_bg: .Some(veil(0xFFFFFF, 0.13)), radius: 7.0, color: .Some(rgb(INK, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }),
+        pill: v.style(ui.Style { corners: .Capsule, ..float }),
+        line: v.style(ui.Style { bg: .Some(hair) }),
+        card: v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.026)), border: .Some(veil(0xFFFFFF, 0.04)), border_w: 1.0, radius: 9.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 3.0, bottom: 3.0 } }),
+        tile: v.style(ui.Style { bg: .Some(veil(0xFFFFFF, 0.035)), hover_bg: .Some(veil(0xFFFFFF, 0.085)), border: .Some(veil(0xFFFFFF, 0.05)), hover_border: .Some(veil(BLUE, 0.55)), border_w: 1.0, radius: 10.0 }),
+        clear: v.style(ui.Style {}),
+        field: v.style(field),
+        field_hint: v.style(ui.Style { color: .Some(rgb(FAINT, 1.0)), ..field }),
+        bare: v.style(bare),
+        bare_hint: v.style(ui.Style { color: .Some(rgb(DIM, 1.0)), ..bare }),
+        large: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), ..bare }),
+        large_hint: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(rgb(FAINT, 1.0)), ..bare }),
+        name: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(7.0, 0.0), ..field }),
+    }
+}
+
+pub fn px(pt: f32) -> ui.Sizing { .Fixed { pt } }
+pub fn sides(left: f32, right: f32) -> ui.Insets { ui.Insets { left, right, top: 0.0, bottom: 0.0 } }
+
+pub fn rule(mut v: ui.View<Msg>, key: str, l: Look) { v.rect(key, ui.Box { h: px(1.0), style: l.line }) }
+
+pub fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, hex: u32) {
+    v.system_symbol(key, symbol, size + 5.0, size, 5u8, .Color { color: rgb(hex, 1.0) })
+}
+
+/// Text that takes only the room it needs.
+pub fn word(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) { v.text_box(key, text, .Hug, .Hug, style) }
+
+pub fn keycap(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    v.row(key, ui.Box { w: .Hug, h: px(17.0), align: .Center, style: l.keycap }) { mut v => word(mut v, "t", text, l.keycap) }
+}
+
+/// A label with its shortcut, shown once the pointer has rested on a control. It is drawn at window
+/// level so that no panel clips it.
+pub fn hint_box(a: App, mut v: ui.View<Msg>, l: Look) {
+    let .Some(h) = a.hint else { return }
+    if a.clock - h.since < 0.45 || a.menu is .Some(_) || a.palette { return }
+    let tip = v.style(ui.Style { bg: .Some(rgb(0x262A33, 1.0)), border: .Some(veil(0xFFFFFF, 0.14)), border_w: 1.0, radius: 7.0, overlay: true, blocks_input: false, fade_enter: true, pad: ui.Insets.xy(9.0, 5.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4 })
+    let wide = h.text.len.to_f32() * 6.6 + (if h.keys.len > 0 { h.keys.len.to_f32() * 6.6 + 8.0 } else { 0.0 }) + 22.0
+    v.col("hint", ui.Box { w: .Hug, pad: ui.Insets { left: std.f32.max(std.f32.min(h.x, a.win.x - wide - 6.0), 6.0), right: 0.0, top: h.y, bottom: 0.0 } }) { mut v =>
+        v.row("b", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: tip }) { mut v =>
+            word(mut v, "t", h.text, l.ink)
+            if h.keys.len > 0 { word(mut v, "k", h.keys, l.key) }
+        }
+    }
+}
+
+/// Square symbol button with a hover label.
+pub fn tap(mut v: ui.View<Msg>, l: Look, key: str, symbol: str, on: bool, hex: u32, label: str, keys: str, move msg: Msg) {
+    v.row(key, ui.Box { w: px(30.0), h: px(26.0), align: .Center, justify: .Center, style: if on { l.button_on } else { l.button } }) { mut v => icon(mut v, "i", symbol, 13.0, if on { BLUE } else { hex }) }
+    v.on_click(move msg)
+    v.on_input { move ev => match ev.kind {
+        .Move => .Send(.Hint(label.clone(), keys.clone(), ev.rect.x, ev.rect.y + ev.rect.h + 7.0)),
+        .Leave => .Send(.Unhint),
+        _ => .Pass,
+    } }
+}
+
+/// Small bare symbol button for rows and headers.
+pub fn mini(mut v: ui.View<Msg>, l: Look, key: str, symbol: str, hex: u32, move msg: Msg) {
+    v.row(key, ui.Box { w: px(20.0), h: px(20.0), align: .Center, justify: .Center, style: l.button }) { mut v => icon(mut v, "i", symbol, 9.5, hex) }
+    v.on_click(move msg)
+}
+
+pub fn text_button(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: px(28.0), align: .Center, justify: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => word(mut v, "t", label, style) }
+    v.on_click(move msg)
+}
+
+/// Underlined tab in a dock header.
+pub fn dock_tab(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Hug, h: px(34.0) }) { mut v =>
+        v.row("c", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => word(mut v, "t", label, if on { l.bold } else { l.dim }) }
+        if on {
+            let bar = v.style(ui.Style { bg: .Some(rgb(BLUE, 1.0)), corners: .Capsule })
+            v.col("u", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => v.rect("b", ui.Box { h: px(2.0), style: bar }) }
+        }
+    }
+    v.on_click(move msg)
+}

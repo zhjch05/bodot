@@ -1,0 +1,48 @@
+/// Compile a dense schema directly from a gameplay function. The signature
+/// is visible to the engine package before the executable is compiled.
+namespace ecs
+
+@deriver(ecs.derive_queries, outputs: ["struct {T}.Storage"], uses: [ecs.Col])
+pub trait Queries {}
+
+pub fn derive_queries(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let col = std.meta.declared_use(s, "ecs.Col")?
+    let b = std.meta.builder(s)
+    let storage: Vec<std.meta.StructField> = []
+    let seen: Vec<u64> = []
+    let types: Vec<std.meta.Ty> = []
+    match info.shape {
+        .Fn { sig, .. } => for p in sig.params {
+            if p.convention is .Move { fail std.meta.Refused { field: p.name.clone(), reason: "borrow component parameters" } }
+            types.push(p.ty)
+        },
+        .Struct { fields, .. } => for f in fields {
+            let .Fn { ty: signature } = s.types[f.ty.id] else {
+                fail std.meta.Refused { field: f.name.clone(), reason: "expected a system callback" }
+            }
+            for param in signature.params {
+                match param {
+                    .View { ty } => types.push(ty),
+                    .Mut { ty } => types.push(ty),
+                    .Move { .. } => fail std.meta.Refused { field: f.name.clone(), reason: "borrow component parameters" },
+                }
+            }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "derive Queries on a gameplay function or callbacks" },
+    }
+    for item in types {
+        let .Named { def, .. } = s.types[item.id] else {
+            fail std.meta.Refused { field: "", reason: "expected a named component" }
+        }
+        if seen.contains(def.id) { continue }
+        seen.push(def.id)
+        let name = std.text.ascii_lower_str(std.meta.def_info(s, def).name)
+        for other in storage {
+            if name == other.name { fail std.meta.Refused { field: name.clone(), reason: "duplicate scene key" } }
+        }
+        let ty = std.meta.push_ty(mut b, .Named { def: col, args: [item] })
+        storage.push(std.meta.StructField { name, ty })
+    }
+    std.meta.items(b, [.Struct { name: "${info.name}.Storage", fields: storage }])
+}

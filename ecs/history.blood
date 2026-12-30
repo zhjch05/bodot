@@ -1,0 +1,193 @@
+/// Undoable edits. A person dragging a slider and an agent rebuilding a scene go through the same
+/// transactions, so everything either of them does can be previewed, attributed and reverted.
+namespace ecs
+
+@derive(Copy, Eq)
+pub enum Author { User, Agent }
+
+/// One field value captured with its address.
+pub struct Cell { pub bit: u64, pub field: u64, pub value: Value }
+
+/// A reversible change. Each variant holds enough to run in both directions.
+pub enum Op {
+    Bind { e:Entity, bit:u64, field:u64, from:str, to:str },
+    Spawn { e: Entity, mask: Membership, cells: Vec<Cell> },
+    Despawn { e: Entity, mask: Membership, cells: Vec<Cell> },
+    Set { e: Entity, bit: u64, field: u64, from: Value, to: Value },
+    Mask { e: Entity, from: Membership, to: Membership, cells: Vec<Cell> },
+}
+
+pub struct Tx { pub revision: u64 = 0, pub label: str, pub author: Author, pub ops: Vec<Op> }
+
+pub struct History {
+    pub serial: u64 = 0,
+    pub done: Vec<Tx>,
+    pub undone: Vec<Tx>,
+    /// The transaction being built; `is_open` says whether one was begun.
+    pub open: Tx,
+    pub is_open: bool,
+}
+
+priv fn no_tx() -> Tx { Tx { label: "Edit", author: .User, ops: [] } }
+
+pub fn History.new() -> History { History { done: [], undone: [], open: no_tx(), is_open: false } }
+
+/// Reads every field of the components in `mask`.
+pub fn capture<T: Table + std.Storable>(w: World<T>, e: Entity, mask: u64) -> Vec<Cell> {
+    capture_members(w,e,Membership { low:mask })
+}
+
+pub fn capture_members<T: Table + std.Storable>(w: World<T>, e: Entity, mask: Membership) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for bit in 0..w.component_count() {
+        if !mask.has(bit) { continue }
+        for field in 0..w.fields(bit).len() {
+            if World.get(w, e, bit, field) is .Some(value) { out.push(Cell { bit, field, value }) }
+        }
+    }
+    out
+}
+
+priv fn restore<T: Table + std.Storable>(mut w: World<T>, e: Entity, cells: Vec<Cell>) {
+    for c in cells { let _ = World.set(mut w, e, c.bit, c.field, c.value) }
+}
+
+priv fn redo_op<T: Table + std.Storable>(mut w: World<T>, op: Op) {
+    match op {
+        .Bind { e,bit,field,to,.. } => w.document.bind(e,bit,field,to)
+        .Spawn { e, mask, cells } => { let _ = w.revive_members(e, mask); restore(mut w, e, cells) }
+        .Despawn { e, .. } => { let _ = w.despawn(e) }
+        .Set { e, bit, field, to, .. } => { let _ = World.set(mut w, e, bit, field, to) }
+        .Mask { e, to, .. } => { let _ = w.remask_members(e, to) }
+    }
+}
+
+priv fn undo_op<T: Table + std.Storable>(mut w: World<T>, op: Op) {
+    match op {
+        .Bind { e,bit,field,from,.. } => w.document.bind(e,bit,field,from)
+        .Spawn { e, .. } => { let _ = w.despawn(e) }
+        .Despawn { e, mask, cells } => { let _ = w.revive_members(e, mask); restore(mut w, e, cells) }
+        .Set { e, bit, field, from, .. } => { let _ = World.set(mut w, e, bit, field, from) }
+        .Mask { e, from, cells, .. } => { let _ = w.remask_members(e, from); restore(mut w, e, cells) }
+    }
+}
+
+/// Opens a transaction; edits until `commit` or `rollback` belong to it. An open one is committed.
+pub fn History.begin(mut h: History, label: str, author: Author) {
+    h.commit()
+    h.open = Tx { label: label.clone(), author, ops: [] }
+    h.is_open = true
+}
+
+priv fn log(mut h: History, move op: Op) {
+    h.is_open = true
+    h.open.ops.push(move op)
+}
+
+pub fn History.commit(mut h: History) {
+    let tx = std.mem.replace(mut h.open, no_tx())
+    h.is_open = false
+    if tx.ops.len() > 0 {
+        h.serial += 1
+        tx.revision = h.serial
+        h.done.push(move tx)
+        h.undone.clear()
+    }
+}
+
+/// Reverts the open transaction: how an agent's preview is rejected.
+pub fn History.rollback<T: Table + std.Storable>(mut h: History, mut w: World<T>) {
+    let tx = std.mem.replace(mut h.open, no_tx())
+    h.is_open = false
+    let n = tx.ops.len()
+    for i in 0..n { undo_op(mut w, tx.ops[n - 1 - i]) }
+}
+
+pub fn History.undo<T: Table + std.Storable>(mut h: History, mut w: World<T>) -> bool {
+    h.commit()
+    if h.done.len() == 0 { return false }
+    let n = h.done.len() - 1
+    if take_row(mut h.done, n) is .Some(tx) {
+        let k = tx.ops.len()
+        for i in 0..k { undo_op(mut w, tx.ops[k - 1 - i]) }
+        h.undone.push(move tx)
+    }
+    true
+}
+
+pub fn History.redo<T: Table + std.Storable>(mut h: History, mut w: World<T>) -> bool {
+    if h.undone.len() == 0 { return false }
+    let n = h.undone.len() - 1
+    if take_row(mut h.undone, n) is .Some(tx) {
+        for op in tx.ops { redo_op(mut w, op) }
+        h.done.push(move tx)
+    }
+    true
+}
+
+pub fn History.spawn<T: Table + std.Storable>(mut h: History, mut w: World<T>, mask: u64) -> Entity {
+    let members=Membership { low:mask }
+    h.spawn_members(mut w,members)
+}
+
+pub fn History.spawn_members<T: Table + std.Storable>(mut h: History, mut w: World<T>, mask: Membership) -> Entity {
+    let e = w.spawn_members(mask)
+    log(mut h, .Spawn { e, mask:mask.clone(), cells: capture_members(w, e, mask) })
+    e
+}
+
+pub fn History.despawn<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity) -> bool {
+    if !w.alive(e) { return false }
+    let mask = w.members(e)
+    log(mut h, .Despawn { e, mask:mask.clone(), cells: capture_members(w, e, mask) })
+    w.despawn(e)
+}
+
+/// Writes a field. Consecutive writes to one field merge, so a drag is a single undo step.
+pub fn History.set<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity, bit: u64, field: u64, v: Value) -> bool {
+    let .Some(from) = World.get(w, e, bit, field) else { return false }
+    if !World.set(mut w, e, bit, field, v) { return false }
+    if w.document.bindings.len()>0 { h.bind(mut w.document,e,bit,field,"") }
+    let to = World.get(w, e, bit, field) ?? v.clone()
+    let n = h.open.ops.len()
+    if n > 0 && h.open.ops[n - 1] is .Set { e: pe, bit: pb, field: pf, from: first, .. } && pe == e && pb == bit && pf == field {
+        let merged: Op = .Set { e, bit, field, from: first.clone(), to: move to }
+        h.open.ops[n - 1] = merged
+        return true
+    }
+    log(mut h, .Set { e, bit, field, from: move from, to: move to })
+    true
+}
+
+pub fn History.remask<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity, to: u64) -> bool {
+    let members=w.members(e)
+    members.low=to
+    h.remask_members(mut w,e, members)
+}
+
+pub fn History.remask_members<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity, to: Membership) -> bool {
+    if !w.alive(e) { return false }
+    let from = w.members(e)
+    if from.same(to) { return true }
+    log(mut h, .Mask { e, from:from.clone(), to:to.clone(), cells: capture_members(w, e, from.minus(to)) })
+    w.remask_members(e, to)
+}
+
+/// `spawn` at a chosen slot, for files and agents that refer to entities by number.
+pub fn History.spawn_at<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity, mask: u64) -> bool {
+    let members=Membership { low:mask }
+    h.spawn_at_members(mut w,e, members)
+}
+
+pub fn History.spawn_at_members<T: Table + std.Storable>(mut h: History, mut w: World<T>, e: Entity, mask: Membership) -> bool {
+    if !w.revive_members(e, mask) { return false }
+    log(mut h, .Spawn { e, mask:mask.clone(), cells: capture_members(w, e, mask) })
+    true
+}
+
+pub fn History.bind(mut h:History,mut doc:Document,e:Entity,bit:u64,field:u64,token:str) {
+    let from=doc.binding(e,bit,field)
+    if from==token { return }
+    doc.bind(e,bit,field,token)
+    log(mut h,.Bind { e,bit,field,from,to:token.clone() })
+}

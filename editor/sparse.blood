@@ -1,0 +1,73 @@
+/// Runtime components are identified by reflected path, independently of
+/// the built-in and editor-visible columns in engine.Table.
+namespace bodot
+
+fn hazard(a: System, b: System) -> str {
+    for x in a.access {
+        for y in b.access {
+            if (x.write || y.write) && x.path == y.path { return x.path.clone() }
+        }
+    }
+    ""
+}
+
+pub fn sparse_access<C: ecs.Reflect + std.Default>(mut q: Query, write: bool) {
+    if q.action == .Inspect {
+        q.schema.push(ecs.describe_type<C>())
+        q.access.push(ecs.Access { path: ecs.Reflect.type_path<C>(), write })
+        q.last_read = 0
+    }
+}
+
+/// Separate ownership lets a system borrow dense slices while writing
+/// sparse fields directly, without allocating per-table temporary columns.
+pub struct RowPools { priv pools: Vec<ecs.Sparse> }
+
+pub fn take_pools(mut q: Query) -> RowPools { RowPools { pools: std.mem.replace(mut q.pools, []) } }
+pub fn put_pools(mut q: Query, mut data: RowPools) { std.mem.swap(mut q.pools, mut data.pools) }
+
+pub fn matches_row(data: RowPools, q: Query, row: u64) -> bool {
+    data.pools.len() == 0 || accepts(data.pools, entity_at(q, row))
+}
+
+fn accepts(pools: Vec<ecs.Sparse>, e: ecs.Entity) -> bool {
+    for item in pools { if !item.matches(e) { return false } }
+    true
+}
+
+pub fn sparse_optional<C: ecs.Reflect + std.Default + std.Storable>(data: RowPools, q: Query, row: u64, slot: u64) -> Option<C> {
+    data.pools[slot].read<C>(entity_at(q, row))
+}
+
+pub fn sparse_load<C: ecs.Reflect + std.Default + std.Storable>(data: RowPools, q: Query, row: u64, slot: u64) -> C {
+    let .Some(value) = sparse_optional<C>(data, q, row, slot) else { assert false; return std.Default.default<C>() }
+    move value
+}
+
+pub fn sparse_store<C: ecs.Reflect>(mut data: RowPools, q: Query, row: u64, slot: u64, value: C) {
+    data.pools[slot].write(entity_at(q, row), value)
+}
+
+pub fn sparse_group<C: ecs.Reflect + std.Default + std.Storable>(mut q: Query, slot: u64) -> Rows<C> {
+    let rows = Rows<C> {}
+    for i in 0..q.tables.len() {
+        let ids: Vec<ecs.Entity> = []
+        let data = ecs.Col.new<C>()
+        for e in q.tables[i].head.ids.all() {
+            if q.pools[slot].read<C>(e) is .Some(value) {
+                ids.push(e)
+                data.append(move value)
+            }
+        }
+        rows.count += ids.len()
+        rows.blocks.push(Block<C> { table: i, ids, data })
+    }
+    rows
+}
+
+pub fn sparse_release<C: ecs.Reflect>(mut q: Query, mut rows: Rows<C>, slot: u64) {
+    if !q.pools[slot].access.write { return }
+    for block in rows.blocks {
+        for i in 0..block.ids.len() { q.pools[slot].write(block.ids[i], block.data.all()[i]) }
+    }
+}

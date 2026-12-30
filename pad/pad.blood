@@ -1,0 +1,53 @@
+/// Reads the first connected controller into `engine.Input`.
+namespace pad
+
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+
+pub extern service Hid {
+    fn pool_push() -> Option<Obj> = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Obj) = "objc_autoreleasePoolPop"
+    @objc_class("GCController") fn controller_class() -> Obj
+    @objc("controllers") fn controllers(c: Obj) -> Option<Obj>
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn item(a: Obj, i: u64) -> Obj
+    @objc("extendedGamepad") fn gamepad(c: Obj) -> Option<Obj>
+    @objc("leftThumbstick") fn left(p: Obj) -> Obj
+    @objc("rightThumbstick") fn right(p: Obj) -> Obj
+    @objc("xAxis") fn x_axis(s: Obj) -> Obj
+    @objc("yAxis") fn y_axis(s: Obj) -> Obj
+    @objc("value") fn value(a: Obj) -> f32
+    @objc("buttonA") fn a(p: Obj) -> Obj
+    @objc("buttonB") fn b(p: Obj) -> Obj
+    @objc("buttonX") fn x(p: Obj) -> Obj
+    @objc("buttonY") fn y(p: Obj) -> Obj
+    @objc("buttonMenu") fn menu(p: Obj) -> Obj
+    @objc("isPressed") fn pressed(b: Obj) -> bool
+}
+
+priv fn stick(s: Obj) -> math.Vec2 needs { Hid, std.Unsafe } {
+    let v = math.Vec2.new(Hid.value(Hid.x_axis(s)), Hid.value(Hid.y_axis(s)))
+    // Sticks rarely rest at exactly zero.
+    if v.x * v.x + v.y * v.y < 0.02 { math.Vec2.ZERO } else { v }
+}
+
+/// Updates sticks and buttons. Returns whether a controller is connected.
+pub fn poll(mut i: engine.Input) -> bool needs { Hid, std.Unsafe } {
+    let pool = Hid.pool_push()
+    let found = false
+    if Hid.controllers(Hid.controller_class()) is .Some(all) {
+        for k in 0..Hid.count(all) {
+            if found { break }
+            let .Some(p) = Hid.gamepad(Hid.item(all, k)) else { continue }
+            found = true
+            i.left = stick(Hid.left(p))
+            i.right = stick(Hid.right(p))
+            i.set(engine.PAD_A, Hid.pressed(Hid.a(p)))
+            i.set(engine.PAD_B, Hid.pressed(Hid.b(p)))
+            i.set(engine.PAD_X, Hid.pressed(Hid.x(p)))
+            i.set(engine.PAD_Y, Hid.pressed(Hid.y(p)))
+            i.set(engine.PAD_MENU, Hid.pressed(Hid.menu(p)))
+        }
+    }
+    if pool is .Some(p) { Hid.pool_pop(p) }
+    found
+}

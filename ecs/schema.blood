@@ -1,0 +1,147 @@
+/// Stable within a world and its history. Files persist names, never bit indices.
+namespace ecs
+
+pub struct Description {
+    pub path: str,
+    pub key: str,
+    pub fields: Vec<Field>,
+    pub defaults: Vec<Value>,
+}
+
+pub fn describe_type<C: Reflect + std.Default>() -> Description {
+    let fields = Reflect.fields<C>()
+    let defaults = read_all(std.Default.default<C>())
+    for i in 0..fields.len() {
+        if fields[i].base is .None { fields[i].base = .Some(defaults[i].clone()) }
+    }
+    Description { path: Reflect.type_path<C>(), key: std.text.ascii_lower_str(Reflect.type_name<C>()), fields, defaults }
+}
+
+pub fn World.register<T: Table + std.Storable>(mut w: World<T>, d: Description) -> str {
+    for old in w.schema { if old.path == d.path { return "" } }
+    if w.lookup(d.key) is .Some(_) { return "duplicate scene key '${d.key}' for ${d.path}" }
+    let slot=w.component_count()
+    for f in d.fields { if f.kind==.Pick { w.picks.put(slot,true) } }
+    w.schema.push(d.clone())
+    ""
+}
+
+pub fn World.empty_like<T: Table + std.Storable>(w: World<T>) -> World<T> {
+    let fresh = World.new<T>()
+    fresh.schema = w.schema.clone()
+    fresh.library = w.library.clone()
+    fresh.picks = w.picks.clone()
+    fresh
+}
+
+pub fn World.component_count<T: Table + std.Storable>(w: World<T>) -> u64 { Table.comp_count<T>() + w.schema.len() }
+
+pub fn World.lookup<T: Table + std.Storable>(w: World<T>, key: str) -> Option<u64> {
+    for i in 0..w.schema.len() { if w.schema[i].key == key { return .Some(Table.comp_count<T>() + i) } }
+    bit_named<T>(key)
+}
+
+pub fn World.key<T: Table + std.Storable>(w: World<T>, bit: u64) -> str {
+    if bit < Table.comp_count<T>() { Table.comp_name<T>(bit) } else { w.schema[bit - Table.comp_count<T>()].key.clone() }
+}
+
+pub fn World.fields<T: Table + std.Storable>(w: World<T>, bit: u64) -> Vec<Field> {
+    if bit < Table.comp_count<T>() { Table.comp_fields<T>(bit) } else { w.schema[bit - Table.comp_count<T>()].fields.clone() }
+}
+
+fn pool_index<T: Table + std.Storable>(w: World<T>, path: str) -> u64 {
+    w.pool_slots.get(path) ?? w.pools.len()
+}
+
+/// Pools are append-only. Checkout replaces the contents in place.
+fn ensure_pool<T: Table + std.Storable>(mut w: World<T>, path: str) -> u64 {
+    if w.pool_slots.get_view(path) is .Some(slot) { return slot }
+    let slot = w.pools.len()
+    w.pools.push(Pool { name: path.clone(), rows: Map.new<u32, Vec<Value>>() })
+    w.pool_slots.insert(path.clone(), slot)
+    slot
+}
+
+fn runtime_members<T: Table + std.Storable>(w: World<T>, e: Entity, mut bits: Membership) {
+    for i in 0..w.schema.len() {
+        let k = pool_index(w, w.schema[i].path)
+        if k < w.pools.len() && w.pools[k].rows.get_view(e.ix) is .Some(_) { bits.put(Table.comp_count<T>()+i,true) }
+    }
+}
+
+/// Keep sparse membership per entity. Dense tables need no migration when a
+/// runtime component changes. Despawn and history restore share this storage.
+fn split_mask<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: Membership) -> Membership {
+    let dense = mask.clone()
+    for i in 0..w.schema.len() {
+        let bit=Table.comp_count<T>()+i
+        let k = pool_index(w, w.schema[i].path)
+        let present = k < w.pools.len() && w.pools[k].rows.get_view(e.ix) is .Some(_)
+        let wanted = mask.has(bit)
+        dense.put(bit,false)
+        if present == wanted { continue }
+        if wanted {
+            if k == w.pools.len() { let path = w.schema[i].path.clone(); let _ = ensure_pool(mut w, path) }
+            w.pools[k].rows.insert(e.ix, w.schema[i].defaults.clone())
+        } else { let _ = w.pools[k].rows.remove(e.ix) }
+        w.pools[k].stamp = later(w.pools[k].stamp)
+        w.pools[k].membership = w.pools[k].stamp
+        w.tick += 1
+    }
+    dense
+}
+
+fn runtime_get<T: Table + std.Storable>(w: World<T>, e: Entity, index: u64, field: u64) -> Option<Value> {
+    if index >= w.schema.len() { return .None }
+    let k = pool_index(w, w.schema[index].path)
+    if k >= w.pools.len() { return .None }
+    let .Some(row) = w.pools[k].rows.get_view(e.ix) else { return .None }
+    if field >= row.len() || row[field] is .Absent { return .None }
+    // An enum value captured by history must include the current settings,
+    // including edits made after the variant itself was selected.
+    if row[field] is .Pick { name, .. } {
+        let parts: Vec<Value> = []
+        for i in field+1..row.len() {
+            if w.schema[index].fields[i].when == name { parts.push(row[i].clone()) }
+        }
+        return .Some(.Pick { name: name.clone(), parts })
+    }
+    .Some(row[field].clone())
+}
+
+fn runtime_set<T: Table + std.Storable>(mut w: World<T>, e: Entity, index: u64, field: u64, v: Value) -> bool {
+    let .Some(old) = runtime_get(w, e, index, field) else { return false }
+    let k = pool_index(w, w.schema[index].path)
+    let .Some(values) = w.pools[k].rows.get_view(e.ix) else { return false }
+    let row: Vec<Value> = []
+    for value in values { row.push(value.clone()) }
+    let next = v.clone()
+    match old {
+        .Float { .. } => { if v is .Int { v: n } { next = .Float { v: n.to_f32() } } else if !(v is .Float { .. }) { return false } }
+        .Int { .. } => { if v is .Float { v: n } { next = .Int { v: n.to_u32() } } else if !(v is .Int { .. }) { return false } }
+        .Bool { .. } => if !(v is .Bool { .. }) { return false },
+        .Text { .. } => if !(v is .Text { .. }) { return false },
+        .Link { .. } => if !(v is .Link { .. }) { return false },
+        .Vec3 { .. } => if !(v is .Vec3 { .. }) { return false },
+        .Absent => return false,
+        .Pick { .. } => {
+            let .Pick { name, parts } = v else { return false }
+            if !w.schema[index].fields[field].choices.contains(name) { return false }
+            let n = 0u64
+            for i in field+1..row.len() {
+                let f = w.schema[index].fields[i]
+                if f.when == "" { continue }
+                row[i] = .Absent
+                if f.when == name {
+                    row[i] = if n < parts.len() { parts[n].clone() } else { f.base.clone() ?? Value.Absent }
+                    n += 1
+                }
+            }
+        }
+    }
+    row[field] = move next
+    w.pools[k].rows.insert(e.ix, move row)
+    w.pools[k].stamp = later(w.pools[k].stamp)
+    w.tick += 1
+    true
+}

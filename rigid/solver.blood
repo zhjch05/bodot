@@ -1,0 +1,531 @@
+/// The velocity solver: soft contacts over small substeps, as in Box2D v3, four contacts at a time.
+///
+/// Each substep pushes bodies apart with a soft force, moves them, then solves again without that
+/// force so that none of the push is left over as speed. Friction only runs in the second pass.
+///
+/// Constraints are coloured so that no two of one colour share a body. Workers walk a list of
+/// stages together, claiming pieces of each; whoever is running does the work, so nobody waits for
+/// a worker that has not started. Body velocities sit in relaxed atomics, which cost the same as
+/// plain memory here and keep the sharing safe.
+namespace rigid
+
+// ---- wide vectors
+
+@derive(Copy)
+struct W { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+@inline fn all(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+const NIL: W = W { x: std.simd.f32x4.splat(0.0), y: std.simd.f32x4.splat(0.0), z: std.simd.f32x4.splat(0.0) }
+@inline priv fn product(a: W, b: W) -> W { W { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline priv fn wsub(a: W, b: W) -> W { W { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline priv fn fma(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.fma(a, b, c) }
+/// `a + b * s`
+@inline priv fn wmad(a: W, b: W, s: simd<f32, 4>) -> W { W { x: fma(b.x, s, a.x), y: fma(b.y, s, a.y), z: fma(b.z, s, a.z) } }
+@inline fn wdot(a: W, b: W) -> simd<f32, 4> { fma(a.x, b.x, fma(a.y, b.y, a.z * b.z)) }
+@inline fn vmax(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.max(a, b) }
+@inline fn vmin(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.min(a, b) }
+
+/// Four vectors, one a lane.
+@inline fn lanes(v: [math.Vec3; 4]) -> W {
+    W { x: std.simd.f32x4.from_array([v[0].x, v[1].x, v[2].x, v[3].x]), y: std.simd.f32x4.from_array([v[0].y, v[1].y, v[2].y, v[3].y]), z: std.simd.f32x4.from_array([v[0].z, v[1].z, v[2].z, v[3].z]) }
+}
+
+/// The same vector in every lane.
+@inline fn every(v: math.Vec3) -> W { W { x: all(v.x), y: all(v.y), z: all(v.z) } }
+@inline fn least(v: simd<f32, 4>) -> f32 { let a = std.simd.f32x4.to_array(v); fmin(fmin(a[0], a[1]), fmin(a[2], a[3])) }
+/// How far the points `ps` reach against and along `n`.
+@inline fn lowest(ps: Vec<W>, n: math.Vec3) -> f32 {
+    let w = every(n)
+    let b = all(1.0e30)
+    for p in ps { b = vmin(b, wdot(p, w)) }
+    least(b)
+}
+@inline fn highest(ps: Vec<W>, n: math.Vec3) -> f32 { -lowest(ps, neg(n)) }
+
+// ---- shared body state: six floats in three words each
+
+@inline priv fn word(a: f32, b: f32) -> u64 { a.to_bits().to_u64() | b.to_bits().to_u64() << 32 }
+@inline priv fn lo_of(w: u64) -> f32 { f32.from_bits((w & 0xffffffff).to_u32()) }
+@inline priv fn hi_of(w: u64) -> f32 { f32.from_bits((w >> 32).to_u32()) }
+
+@inline fn put(a: [std.sync.Atomic<u64>], i: u64, v: math.Vec3, w: math.Vec3) {
+    a[i * 3].store(word(v.x, v.y), .Relaxed)
+    a[i * 3 + 1].store(word(v.z, w.x), .Relaxed)
+    a[i * 3 + 2].store(word(w.y, w.z), .Relaxed)
+}
+@inline fn take(a: [std.sync.Atomic<u64>], i: u64) -> (math.Vec3, math.Vec3) {
+    let (p, q, r) = (a[i * 3].load(.Relaxed), a[i * 3 + 1].load(.Relaxed), a[i * 3 + 2].load(.Relaxed))
+    (v3(lo_of(p), hi_of(p), lo_of(q)), v3(hi_of(q), lo_of(r), hi_of(r)))
+}
+
+@inline priv fn gather(a: [std.sync.Atomic<u64>], i: [u32; 4]) -> (W, W) {
+    let (i0, i1, i2, i3) = (i[0].to_u64() * 3, i[1].to_u64() * 3, i[2].to_u64() * 3, i[3].to_u64() * 3)
+    let (a0, a1, a2, a3) = (a[i0].load(.Relaxed), a[i1].load(.Relaxed), a[i2].load(.Relaxed), a[i3].load(.Relaxed))
+    let (b0, b1, b2, b3) = (a[i0 + 1].load(.Relaxed), a[i1 + 1].load(.Relaxed), a[i2 + 1].load(.Relaxed), a[i3 + 1].load(.Relaxed))
+    let (c0, c1, c2, c3) = (a[i0 + 2].load(.Relaxed), a[i1 + 2].load(.Relaxed), a[i2 + 2].load(.Relaxed), a[i3 + 2].load(.Relaxed))
+    (W {
+        x: std.simd.f32x4.from_array([lo_of(a0), lo_of(a1), lo_of(a2), lo_of(a3)]),
+        y: std.simd.f32x4.from_array([hi_of(a0), hi_of(a1), hi_of(a2), hi_of(a3)]),
+        z: std.simd.f32x4.from_array([lo_of(b0), lo_of(b1), lo_of(b2), lo_of(b3)]),
+    }, W {
+        x: std.simd.f32x4.from_array([hi_of(b0), hi_of(b1), hi_of(b2), hi_of(b3)]),
+        y: std.simd.f32x4.from_array([lo_of(c0), lo_of(c1), lo_of(c2), lo_of(c3)]),
+        z: std.simd.f32x4.from_array([hi_of(c0), hi_of(c1), hi_of(c2), hi_of(c3)]),
+    })
+}
+
+/// Writes back the lanes whose bit is set in `mask`. Bodies nothing can move are skipped, so
+/// workers never fight over the ground.
+@inline priv fn scatter(a: [std.sync.Atomic<u64>], i: [u32; 4], mask: u32, v: W, w: W) {
+    let (vx, vy, vz) = (std.simd.f32x4.to_array(v.x), std.simd.f32x4.to_array(v.y), std.simd.f32x4.to_array(v.z))
+    let (wx, wy, wz) = (std.simd.f32x4.to_array(w.x), std.simd.f32x4.to_array(w.y), std.simd.f32x4.to_array(w.z))
+    for k in 0..4 {
+        if mask >> k.to_u32() & 1 == 0 { continue }
+        let at = i[k].to_u64() * 3
+        a[at].store(word(vx[k], vy[k]), .Relaxed)
+        a[at + 1].store(word(vz[k], wx[k]), .Relaxed)
+        a[at + 2].store(word(wy[k], wz[k]), .Relaxed)
+    }
+}
+
+// ---- constraints
+
+/// How a constraint gives: the rate it corrects at, and how much of the old impulse it forgets.
+@derive(Copy)
+struct Soft { bias: f32 = 0.0, mass: f32 = 1.0, fade: f32 = 0.0 }
+
+fn soft(hertz: f32, damping: f32, h: f32) -> Soft {
+    if hertz <= 0.0 { return Soft {} }
+    let w = 6.2831853 * hertz
+    let a = 2.0 * damping + h * w
+    let b = h * w * a
+    let c = 1.0 / (1.0 + b)
+    Soft { bias: w / a, mass: b * c, fade: c }
+}
+
+/// One contact point of four pairs: turning arms, their effect on spin, gap and impulse.
+@derive(Copy)
+struct Pin {
+    ra: W = NIL, rb: W = NIL, ia: W = NIL, ib: W = NIL,
+    gap: simd<f32, 4> = std.simd.f32x4.splat(0.0),
+    mass: simd<f32, 4> = std.simd.f32x4.splat(0.0),
+    j: simd<f32, 4> = std.simd.f32x4.splat(0.0),
+    /// The hardest push so far, and the closing speed the bodies arrived with.
+    peak: simd<f32, 4> = std.simd.f32x4.splat(0.0),
+    speed: simd<f32, 4> = std.simd.f32x4.splat(0.0),
+}
+
+/// A direction friction works along.
+@derive(Copy)
+struct Rub { d: W = NIL, ra: W = NIL, rb: W = NIL, ia: W = NIL, ib: W = NIL, j: simd<f32, 4> = std.simd.f32x4.splat(0.0) }
+
+/// Four contact patches, no two sharing a body that can move.
+struct Block {
+    a: [u32; 4], b: [u32; 4],
+    write_a: u32, write_b: u32,
+    count: u64,
+    /// Some corner arrived fast, and some of that comes back.
+    flat: bool, hard: bool, bounces: bool, rolls: bool,
+    n: W, ma: W, mb: W,
+    bias: simd<f32, 4>, mass: simd<f32, 4>, fade: simd<f32, 4>,
+    pins: [Pin; 4],
+    u: Rub, v: Rub,
+    /// Inverse of the 2x2 system the two friction directions form.
+    k11: simd<f32, 4>, k12: simd<f32, 4>, k22: simd<f32, 4>,
+    mu: simd<f32, 4>, e: simd<f32, 4>,
+    /// Friction against turning on the spot, and against rolling.
+    twist: simd<f32, 4>, twist_mass: simd<f32, 4>, twist_ia: W, twist_ib: W, arm: simd<f32, 4>,
+    roll: W, roll_a: W, roll_b: W, roll_mass: simd<f32, 4>, roll_arm: simd<f32, 4>,
+}
+
+@inline(always) priv fn warm(mut b: Block, vel: [std.sync.Atomic<u64>]) {
+    let (va, wa) = gather(vel, b.a)
+    let (vb, wb) = gather(vel, b.b)
+    let sum = all(0.0)
+    for i in 0..b.count {
+        let j = b.pins[i].j
+        sum = sum + j
+        wa = wmad(wa, b.pins[i].ia, all(0.0) - j)
+        wb = wmad(wb, b.pins[i].ib, j)
+    }
+    let p = W { x: b.n.x * sum, y: b.n.y * sum, z: b.n.z * sum }
+    p = wmad(p, b.u.d, b.u.j)
+    wa = wmad(wa, b.u.ia, all(0.0) - b.u.j)
+    wb = wmad(wb, b.u.ib, b.u.j)
+    if !b.flat {
+        p = wmad(p, b.v.d, b.v.j)
+        wa = wmad(wa, b.v.ia, all(0.0) - b.v.j)
+        wb = wmad(wb, b.v.ib, b.v.j)
+        wa = wmad(wa, b.twist_ia, all(0.0) - b.twist)
+        wb = wmad(wb, b.twist_ib, b.twist)
+    }
+    // Relax applies the change in rolling impulse. Its cached value must
+    // have been applied first, just like sliding and twisting impulses.
+    if b.rolls {
+        wa = wsub(wa, product(b.roll, b.roll_a))
+        wb = wmad(wb, product(b.roll, b.roll_b), all(1.0))
+    }
+    va = wsub(va, product(p, b.ma))
+    vb = wmad(vb, product(p, b.mb), all(1.0))
+    scatter(vel, b.a, b.write_a, va, wa)
+    scatter(vel, b.b, b.write_b, vb, wb)
+}
+
+@inline(always) priv fn solve(mut b: Block, vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], inv_h: f32, most: f32, push: bool) {
+    let (va, wa) = gather(vel, b.a)
+    let (vb, wb) = gather(vel, b.b)
+    let (pa, ta) = gather(del, b.a)
+    let (pb, tb) = gather(del, b.b)
+    let zero = all(0.0)
+    let one = all(1.0)
+    let away = wdot(b.n, wsub(pb, pa))
+    let total = zero
+    // A hard landing gets several sweeps, there and back. After one, the corners still disagree, and
+    // friction would turn that into a sideways kick.
+    let rounds: u64 = if b.hard && b.count > 1 { 14 } else { 1 }
+    for round in 0..rounds {
+        for step in 0..b.count {
+            let i = if round & 1 == 0 { step } else { b.count - 1 - step }
+            let k = b.pins[i]
+            let gap = k.gap + away + wdot(k.rb, tb) - wdot(k.ra, ta)
+            let open = gap > zero
+            // Apart: allow just enough speed to close the gap. Overlapping: push gently.
+            let ahead = gap * all(inv_h)
+            let vn = wdot(b.n, wsub(vb, va)) + wdot(k.rb, wb) - wdot(k.ra, wa)
+            let d = if push {
+                let bias = std.simd.f32x4.select(open, ahead, vmax(b.bias * gap * b.mass, all(-most)))
+                let ms = std.simd.f32x4.select(open, one, b.mass)
+                let fade = std.simd.f32x4.select(open, zero, b.fade)
+                zero - k.mass * (ms * vn + bias) - fade * k.j
+            } else { zero - k.mass * (vn + std.simd.f32x4.select(open, ahead, zero)) }
+            let j = vmax(k.j + d, zero)
+            d = j - k.j
+            b.pins[i].j = j
+            b.pins[i].peak = vmax(k.peak, j)
+            va = wmad(va, product(b.n, b.ma), zero - d)
+            vb = wmad(vb, product(b.n, b.mb), d)
+            wa = wmad(wa, k.ia, zero - d)
+            wb = wmad(wb, k.ib, d)
+        }
+    }
+    for i in 0..b.count { total = total + b.pins[i].j }
+    if !push {
+        if b.flat {
+            // Rolling resistance acts only about Z. No spin about an XY normal.
+            if b.rolls {
+                let cap = b.roll_arm * total
+                let next = vmax(zero - cap, vmin(cap, b.roll.z - (wb.z - wa.z) * b.roll_mass))
+                let change = next - b.roll.z
+                b.roll.z = next
+                wa.z = wa.z - change * b.roll_a.z
+                wb.z = wb.z + change * b.roll_b.z
+            }
+        } else {
+            // Turning on the spot, held by the patch as a whole.
+            let limit = b.mu * total * b.arm
+            let spin = wdot(b.n, wsub(wb, wa))
+            let tw = vmax(zero - limit, vmin(limit, b.twist - b.twist_mass * spin))
+            let dt = tw - b.twist
+            b.twist = tw
+            wa = wmad(wa, b.twist_ia, zero - dt)
+            wb = wmad(wb, b.twist_ib, dt)
+            if b.rolls {
+                let r = wsub(wb, wa)
+                let along_n = wdot(r, b.n)
+                r = wmad(r, b.n, zero - along_n)
+                let old = b.roll
+                let want = wmad(old, r, zero - b.roll_mass)
+                let l = std.simd.f32x4.sqrt(vmax(wdot(want, want), all(1.0e-20)))
+                let cap = vmin(one, b.roll_arm * total / l)
+                let new = W { x: want.x * cap, y: want.y * cap, z: want.z * cap }
+                b.roll = new
+                let q = wsub(new, old)
+                // Locked axes cannot take rolling impulses.
+                wa = wsub(wa, product(q, b.roll_a))
+                wb = wmad(wb, product(q, b.roll_b), one)
+            }
+        }
+        let dv = wsub(vb, va)
+        let su = wdot(b.u.d, dv) + wdot(b.u.rb, wb) - wdot(b.u.ra, wa)
+        if b.flat {
+            // A single tangent has a scalar Coulomb interval.
+            let cap = b.mu * total
+            let ju = vmax(zero - cap, vmin(cap, b.u.j - b.k11 * su))
+            let du = ju - b.u.j
+            b.u.j = ju
+            va = wmad(va, product(b.u.d, b.ma), zero - du)
+            vb = wmad(vb, product(b.u.d, b.mb), du)
+            wa = wmad(wa, b.u.ia, zero - du)
+            wb = wmad(wb, b.u.ib, du)
+        } else {
+            let sv = wdot(b.v.d, dv) + wdot(b.v.rb, wb) - wdot(b.v.ra, wa)
+            let ju = b.u.j - (b.k11 * su + b.k12 * sv)
+            let jv = b.v.j - (b.k12 * su + b.k22 * sv)
+            let l = std.simd.f32x4.sqrt(vmax(ju * ju + jv * jv, all(1.0e-20)))
+            let cap = vmin(one, b.mu * total / l)
+            ju = ju * cap
+            jv = jv * cap
+            let du = ju - b.u.j
+            let dw = jv - b.v.j
+            b.u.j = ju
+            b.v.j = jv
+            va = wmad(wmad(va, product(b.u.d, b.ma), zero - du), product(b.v.d, b.ma), zero - dw)
+            vb = wmad(wmad(vb, product(b.u.d, b.mb), du), product(b.v.d, b.mb), dw)
+            wa = wmad(wmad(wa, b.u.ia, zero - du), b.v.ia, zero - dw)
+            wb = wmad(wmad(wb, b.u.ib, du), b.v.ib, dw)
+        }
+    }
+    scatter(vel, b.a, b.write_a, va, wa)
+    scatter(vel, b.b, b.write_b, vb, wb)
+}
+
+/// Gives back a share of the speed that hard hits arrived with. It runs once, after everything has
+/// settled, which is what keeps bouncing from adding energy to a pile.
+priv fn bounce(mut b: Block, vel: [std.sync.Atomic<u64>]) {
+    if !b.bounces { return }
+    let (va, wa) = gather(vel, b.a)
+    let (vb, wb) = gather(vel, b.b)
+    let zero = all(0.0)
+    // One corner at a time would leave a flat landing tilted, so the corners take turns, there and
+    // back, until they agree.
+    for round in 0..(if b.count > 1 { 14u64 } else { 1u64 }) {
+        for step in 0..b.count {
+            let i = if round & 1 == 0 { step } else { b.count - 1 - step }
+            let k = b.pins[i]
+            let hit = std.simd.f32x4.select(k.speed < all(-1.0), std.simd.f32x4.select(k.peak > zero, all(1.0), zero), zero)
+            let vn = wdot(b.n, wsub(vb, va)) + wdot(k.rb, wb) - wdot(k.ra, wa)
+            let j = vmax(k.j - k.mass * (vn + b.e * k.speed) * hit, zero)
+            let d = j - k.j
+            b.pins[i].j = j
+            va = wmad(va, product(b.n, b.ma), zero - d)
+            vb = wmad(vb, product(b.n, b.mb), d)
+            wa = wmad(wa, k.ia, zero - d)
+            wb = wmad(wb, k.ib, d)
+        }
+    }
+    scatter(vel, b.a, b.write_a, va, wa)
+    scatter(vel, b.b, b.write_b, vb, wb)
+}
+
+/// At a time of impact, solve the closing velocity before moving any farther.
+/// Work on a copy so speculative points in other lanes keep their warm starts.
+fn resolve_hit(mut b: Block, vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], h: f32) {
+    if !b.hard { return }
+    let hit = b.clone()
+    let zero = all(0.0)
+    hit.twist = zero
+    hit.u.j = zero
+    hit.v.j = zero
+    hit.roll = NIL
+    for i in 0..hit.count {
+        let close = hit.pins[i].gap <= all(0.00005)
+        hit.pins[i].mass = std.simd.f32x4.select(close, hit.pins[i].mass, zero)
+        hit.pins[i].j = zero
+        hit.pins[i].gap = zero
+        b.pins[i].speed = std.simd.f32x4.select(close, zero, b.pins[i].speed)
+    }
+    for _i in 0..4 { solve(mut hit, vel, del, 1.0 / h, 3.0, false) }
+    bounce(mut hit, vel)
+}
+
+// ---- joints, as rows
+
+@derive(Copy, Eq)
+enum RowKind { Hold, Stop, Drive, Spring }
+
+/// One direction a joint acts along: a line, a turn, or both.
+@derive(Copy)
+struct Row {
+    kind: RowKind = .Hold,
+    n: math.Vec3 = math.Vec3.ZERO, ra: math.Vec3 = math.Vec3.ZERO, rb: math.Vec3 = math.Vec3.ZERO,
+    ia: math.Vec3 = math.Vec3.ZERO, ib: math.Vec3 = math.Vec3.ZERO,
+    mass: f32 = 0.0, err: f32 = 0.0, speed: f32 = 0.0, most: f32 = 1.0e30, soft: Soft = Soft {}, j: f32 = 0.0,
+    /// Not 0 when this row and the next two are solved as one, with that matrix. A point held far
+    /// from a light body's centre never settles one axis at a time.
+    trio: u8 = 0,
+}
+
+struct Run { joint: u32, a: u32, b: u32, ma: math.Vec3, mb: math.Vec3, write_a: bool, write_b: bool, n: u64, rows: [Row; 8], trio: [Sym; 2] }
+
+/// The speed three rows along X, Y and Z see from one body's spin.
+@inline priv fn cross_rows(r: Run, i: u64, w: math.Vec3, second: bool) -> math.Vec3 {
+    if second { v3(dot(r.rows[i].rb, w), dot(r.rows[i + 1].rb, w), dot(r.rows[i + 2].rb, w)) } else { v3(dot(r.rows[i].ra, w), dot(r.rows[i + 1].ra, w), dot(r.rows[i + 2].ra, w)) }
+}
+
+priv fn solve_run(mut r: Run, vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], inv_h: f32, mode: u8) {
+    let (va, wa) = take(vel, r.a.to_u64())
+    let (vb, wb) = take(vel, r.b.to_u64())
+    let (pa, ta) = take(del, r.a.to_u64())
+    let (pb, tb) = take(del, r.b.to_u64())
+    let next: u64 = 0
+    while next < r.n {
+        let i = next
+        next += 1
+        let k = r.rows[i]
+        let d = k.j
+        if k.trio != 0 && mode > 0 {
+            next = i + 3
+            let e = math.Vec3.ZERO
+            let old = v3(k.j, r.rows[i + 1].j, r.rows[i + 2].j)
+            let dv = if k.trio == 1 { add(sub(vb, va), sub(cross_rows(r, i, wb, true), cross_rows(r, i, wa, false))) } else { sub(wb, wa) }
+            if mode == 1 {
+                let dp = if k.trio == 1 { add(sub(pb, pa), sub(cross_rows(r, i, tb, true), cross_rows(r, i, ta, false))) } else { sub(tb, ta) }
+                e = mul(add(dp, v3(k.err, r.rows[i + 1].err, r.rows[i + 2].err)), k.soft.bias)
+            }
+            let q = r.trio[k.trio.to_u64() - 1]
+            let new = if mode == 1 { sub(mul(old, 1.0 - k.soft.fade), mul(sym_mul(q, add(dv, e)), k.soft.mass)) } else { sub(old, sym_mul(q, dv)) }
+            let g = sub(new, old)
+            r.rows[i].j = new.x
+            r.rows[i + 1].j = new.y
+            r.rows[i + 2].j = new.z
+            if k.trio == 1 { va = sub(va, math.Vec3.mul(g, r.ma)); vb = add(vb, math.Vec3.mul(g, r.mb)) }
+            wa = sub(wa, add(add(mul(k.ia, g.x), mul(r.rows[i + 1].ia, g.y)), mul(r.rows[i + 2].ia, g.z)))
+            wb = add(wb, add(add(mul(k.ib, g.x), mul(r.rows[i + 1].ib, g.y)), mul(r.rows[i + 2].ib, g.z)))
+            continue
+        }
+        if mode > 0 {
+            let vn = dot(k.n, sub(vb, va)) + dot(k.rb, wb) - dot(k.ra, wa)
+            let c = k.err + dot(k.n, sub(pb, pa)) + dot(k.rb, tb) - dot(k.ra, ta)
+            let push = mode == 1
+            let give = -k.mass * k.soft.mass * (vn + k.soft.bias * c) - k.soft.fade * k.j
+            let j = k.j + (match k.kind {
+                .Hold => if push { give } else { -k.mass * vn }
+                .Stop => if c > 0.0 { -k.mass * (vn + c * inv_h) } else if push { give } else { -k.mass * vn }
+                .Drive => -k.mass * (vn - k.speed)
+                .Spring => give
+            })
+            if k.kind == .Stop { j = fmax(j, 0.0) } else { j = fclamp(j, -k.most, k.most) }
+            d = j - k.j
+            r.rows[i].j = j
+        }
+        va = mad(va, math.Vec3.mul(k.n, r.ma), -d)
+        vb = mad(vb, math.Vec3.mul(k.n, r.mb), d)
+        wa = mad(wa, k.ia, -d)
+        wb = mad(wb, k.ib, d)
+    }
+    if r.write_a { put(vel, r.a.to_u64(), va, wa) }
+    if r.write_b { put(vel, r.b.to_u64(), vb, wb) }
+}
+
+// ---- stages
+
+/// A body the solver moves.
+@derive(Copy)
+struct Mover {
+    id: u32, gravity: math.Vec3, drag: f32, spin_drag: f32, q: math.Quat,
+    /// Inertia in the body's own space when it differs between axes: such bodies wobble.
+    wobble: bool, inertia: Sym, lock: u32,
+}
+
+/// A share of one colour.
+struct Piece { from: u32, to: u32, blocks: Vec<Block>, runs: Vec<Run> }
+
+@derive(Copy, Eq)
+enum Act { Pull, Warm, Push, Move, Relax, Bounce }
+
+/// `count` pieces from `from`, or slices of the movers.
+@derive(Copy)
+struct Stage { act: Act, from: u32, count: u32 }
+
+const HERD: u64 = 256
+
+fn locked(v: math.Vec3, lock: u32) -> math.Vec3 { v3(if lock & 1 != 0 { 0.0 } else { v.x }, if lock & 2 != 0 { 0.0 } else { v.y }, if lock & 4 != 0 { 0.0 } else { v.z }) }
+
+/// One implicit step of the torque a spinning, uneven body puts on itself. Explicit steps gain
+/// energy; this one cannot.
+priv fn wobble(q: math.Quat, m: Sym, w: math.Vec3, h: f32) -> math.Vec3 {
+    let l = unrot(q, w)
+    let g = sym_mul(m, l)
+    let f = mul(cross(l, g), h)
+    // Columns of I + h (skew(w) I - skew(I w)).
+    let c0 = add(v3(m.xx, m.xy, m.xz), mul(sub(cross(l, v3(m.xx, m.xy, m.xz)), cross(g, math.Vec3.X)), h))
+    let c1 = add(v3(m.xy, m.yy, m.yz), mul(sub(cross(l, v3(m.xy, m.yy, m.yz)), cross(g, math.Vec3.Y)), h))
+    let c2 = add(v3(m.xz, m.yz, m.zz), mul(sub(cross(l, v3(m.xz, m.yz, m.zz)), cross(g, math.Vec3.Z)), h))
+    let d = dot(c0, cross(c1, c2))
+    if std.f32.abs(d) < 1.0e-30 { return w }
+    let k = 1.0 / d
+    rot(q, sub(l, v3(dot(f, cross(c1, c2)) * k, dot(c0, cross(f, c2)) * k, dot(c0, cross(c1, f)) * k)))
+}
+
+priv fn pull(ms: [Mover], vel: [std.sync.Atomic<u64>], h: f32) {
+    for m in ms {
+        let (v, w) = take(vel, m.id.to_u64())
+        v = mul(mad(v, m.gravity, h), 1.0 / (1.0 + h * m.drag))
+        if m.wobble { w = wobble(m.q, m.inertia, w, h) }
+        w = mul(w, 1.0 / (1.0 + h * m.spin_drag))
+        if m.lock != 0 { v = locked(v, m.lock); w = locked(w, m.lock >> 3) }
+        put(vel, m.id.to_u64(), v, w)
+    }
+}
+
+priv fn shift(ms: [Mover], vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], h: f32) {
+    for m in ms {
+        let i = m.id.to_u64()
+        let (v, w) = take(vel, i)
+        if m.lock != 0 { v = locked(v, m.lock); w = locked(w, m.lock >> 3); put(vel, i, v, w) }
+        let (p, t) = take(del, i)
+        put(del, i, mad(p, v, h), mad(t, w, h))
+    }
+}
+
+@inline priv fn act(s: Stage, mut p: Piece, vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], h: f32, most: f32) {
+    let inv = 1.0 / h
+    match s.act {
+        .Warm => { for k in 0..p.runs.len() { solve_run(mut p.runs[k], vel, del, inv, 0) }; for k in 0..p.blocks.len() { warm(mut p.blocks[k], vel) } }
+        .Push => { for k in 0..p.runs.len() { solve_run(mut p.runs[k], vel, del, inv, 1) }; for k in 0..p.blocks.len() { solve(mut p.blocks[k], vel, del, inv, most, true) } }
+        .Relax => { for k in 0..p.runs.len() { solve_run(mut p.runs[k], vel, del, inv, 2) }; for k in 0..p.blocks.len() { solve(mut p.blocks[k], vel, del, inv, most, false) } }
+        .Bounce => { for k in 0..p.blocks.len() { bounce(mut p.blocks[k], vel) } }
+        _ => ()
+    }
+}
+
+struct Counters { claim: Vec<std.sync.Atomic<u32>> = [], done: Vec<std.sync.Atomic<u32>> = [] }
+
+/// Runs every stage in order. All pieces of one stage finish before the next begins.
+fn run_stages(mut pieces: Vec<Piece>, stages: [Stage], movers: [Mover], vel: [std.sync.Atomic<u64>], del: [std.sync.Atomic<u64>], h: f32, most: f32, workers: u64, mut counters: Counters) needs { std.tasks.Tasks } {
+    if workers <= 1 {
+        for s in stages {
+            for i in 0..s.count.to_u64() {
+                if s.act == .Pull || s.act == .Move {
+                    let ms = movers[i * HERD..std.num.min((i + 1) * HERD, movers.len())]
+                    if s.act == .Pull { pull(ms, vel, h) } else { shift(ms, vel, del, h) }
+                } else { act(s, mut pieces[s.from.to_u64() + i], vel, del, h, most) }
+            }
+        }
+        return
+    }
+    let held: Vec<std.sync.Mutex<Piece>> = Vec.with_capacity(pieces.len())
+    let loose = std.mem.replace(mut pieces, [])
+    for p in move loose { held.push(std.sync.Mutex.new(p)) }
+    while counters.claim.len() < stages.len() {
+        counters.claim.push(std.sync.Atomic.new(0u32))
+        counters.done.push(std.sync.Atomic.new(0u32))
+    }
+    for k in 0..stages.len() {
+        counters.claim[k].store(0, .Relaxed)
+        counters.done[k].store(0, .Relaxed)
+    }
+    let crew: [u8; 8] = [0; 8]
+    let ps = held.view_of()
+    let cl = counters.claim.view_of()
+    let dn = counters.done.view_of()
+    std.tasks.par_for_chunks_mut(mut crew[0..std.num.min(workers, 8)], 1, { _c, mut _o =>
+        for k in 0..stages.len() {
+            let s = stages[k]
+            let mine: u32 = 0
+            while cl[k].load(.Relaxed) < s.count {
+                let i = cl[k].fetch_add(1, .AcqRel)
+                if i >= s.count { break }
+                if s.act == .Pull || s.act == .Move {
+                    let ms = movers[i.to_u64() * HERD..std.num.min((i.to_u64() + 1) * HERD, movers.len())]
+                    if s.act == .Pull { pull(ms, vel, h) } else { shift(ms, vel, del, h) }
+                } else { ps[(s.from + i).to_u64()].with({ mut p => act(s, mut p, vel, del, h, most) }) }
+                mine += 1
+            }
+            if mine > 0 { let _ = dn[k].fetch_add(mine, .AcqRel) }
+            while dn[k].load(.Acquire) < s.count { }
+        }
+    })
+    let back: Vec<Piece> = Vec.with_capacity(held.len())
+    for m in move held { back.push(std.sync.Mutex.into_inner(move m)) }
+    pieces = back
+}

@@ -1,0 +1,527 @@
+/// The command language: one line, one edit. People type it, agents emit it and scene files are
+/// made of it, so there is a single grammar to learn, validate and undo.
+///
+///     spawn "Lamp" light.color=(1, 0.6, 0.2) transform.position=(0, 3, 0)
+///     set "Lamp*" light.intensity=60 transform.position+=(0, 1, 0)
+///     add #12 spin
+///     delete with:body
+namespace engine
+
+/// What running a line produced. `ok` is false when nothing changed because of an error.
+pub struct Reply {
+    pub ok: bool,
+    pub text: str,
+    /// Entities the line created or matched, for selection and preview highlights.
+    pub touched: Vec<ecs.Entity>,
+}
+
+fn bad(text: str) -> Reply { Reply { ok: false, text: text.clone(), touched: [] } }
+
+/// Splits on spaces outside quotes and parentheses.
+pub fn tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let depth: u64 = 0
+    let quoted = false
+    for i in 0..line.len {
+        let c = line.byte(i)
+        if c == '"' { quoted = !quoted }
+        else if quoted { continue }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if (c == ' ' || c == '\t') && depth == 0 {
+            if i > from { out.push(line[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    if line.len > from { out.push(line[from..line.len].clone()) }
+    out
+}
+
+priv fn unquote(s: str) -> str { ecs.unquote(s) }
+
+fn parse_slot(s: str) -> Option<u32> {
+    if s.len < 2 || !s.starts_with("#") { return .None }
+    try {
+        let n = std.text.parse_u64(s[1..s.len].clone())?
+        if n < 0xffff_ffff { .Some(n.to_u32()) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Every entity `target` names: `#slot`, `"name"`, `"prefix*"`, `sel`, `all`,
+/// `with:component` or `shape:name`.
+pub fn resolve(w: ecs.World<Table>, sel: Vec<ecs.Entity>, target: str) -> Vec<ecs.Entity> {
+    let out: Vec<ecs.Entity> = []
+    if target.starts_with("@") && !target.starts_with("@\"") {
+        if w.named(target[1..target.len].clone()) is .Some(e) { out.push(e) }
+        return out
+    }
+    if target == "sel" {
+        for e in sel { if w.alive(e) { out.push(e) } }
+        return out
+    }
+    if parse_slot(target) is .Some(ix) {
+        if w.at(ix) is .Some(e) { out.push(e) }
+        return out
+    }
+    let need = if target.starts_with("with:") {
+        let .Some(b) = w.lookup(target[5..target.len].clone()) else { return out }
+        b+1
+    } else { 0 }
+    if target.starts_with("shape:") {
+        let want = shape_named(target[6..target.len].clone()) ?? 99
+        for t in w.tables {
+            if !ecs.matches(t, MESH, 0) { continue }
+            for r in 0..t.mesh.len() { if t.mesh.all()[r].shape == want { out.push(t.head.ids.all()[r]) } }
+        }
+        return out
+    }
+    let name = unquote(target)
+    let any = target == "all" || need != 0
+    let prefix = name.ends_with("*")
+    let stem = if prefix { name[0..name.len - 1].clone() } else { name.clone() }
+    for t in w.tables {
+        for r in 0..t.head.ids.len() {
+            if need != 0 && !w.has(t.head.ids.all()[r],need-1) { continue }
+            let hit = any || r < t.name.len() && (if prefix { t.name.all()[r].text.starts_with(stem) } else { t.name.all()[r].text == stem })
+            if hit { out.push(t.head.ids.all()[r]) }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum How { Set, Add, Scale }
+
+/// A parsed `component.field=value`.
+priv struct Assign { priv adjusted:bool = false, priv bit: u64, priv field: u64, priv how: How, priv value: ecs.Value }
+
+priv fn hex_color(s: str) -> Option<ecs.Value> {
+    if s.len != 7 || !s.starts_with("#") { return .None }
+    try {
+        let b = std.text.from_hex(s[1..7].clone())?
+        // Hex colors are sRGB; components hold linear light.
+        .Some(.Vec3 { v: math.Vec3.new(linear(b[0]), linear(b[1]), linear(b[2])) })
+    } catch { _ => .None }
+}
+
+fn linear(c: u8) -> f32 { std.f32.pow(c.to_f32() / 255.0, 2.2) }
+
+/// Parses an assignment, or explains why it is invalid. `mask` helps a bare field name find its
+/// component.
+///
+/// `picks` says which variant each enum field has at this point.
+priv fn parse_assign(w: ecs.World<Table>, tok: str, mask: ecs.Membership, picks: Vec<Picked>) -> Result<Assign, str> {
+    let eq = tok.find("=") ?? tok.len
+    if eq == 0 || eq + 1 >= tok.len { return .Err("expected component.field=value, got '$tok'") }
+    let how: How = if tok.byte(eq - 1) == '+' { .Add } else if tok.byte(eq - 1) == '*' { .Scale } else { .Set }
+    let key = tok[0..if how == .Set { eq } else { eq - 1 }].clone()
+    let text = tok[eq + 1..tok.len].clone()
+    let dot = key.find(".") ?? key.len
+    let found: Option<(u64, u64)> = .None
+    if dot < key.len {
+        let comp = key[0..dot].clone()
+        let name = key[dot + 1..key.len].clone()
+        let .Some(bit) = w.lookup(comp) else { return .Err("no component '$comp'") }
+        let .Some(f) = field_named(w, bit, name, picks) else {
+            for x in w.fields(bit) { if x.name == name && x.when != "" { return .Err("a ${now(w, bit, picks)} $comp has no '$name'; set $comp.${pick_field(w, bit)} first") } }
+            return .Err("component '$comp' has no field '$name'")
+        }
+        found = .Some((bit, f))
+    } else {
+        for bit in 0..w.component_count() {
+            if found is .Some(_) || !mask.empty() && !mask.has(bit) { continue }
+            if field_named(w, bit, key, picks) is .Some(f) { found = .Some((bit, f)) }
+        }
+    }
+    let .Some((bit, field)) = found else { return .Err("no field '$key' on this entity") }
+    let info = w.fields(bit)[field].clone()
+    let value = if info.name == "shape" && info.kind == .Int && shape_named(text) is .Some(n) { Option<ecs.Value>.Some(.Int { v: n }) }
+        else if info.kind == .Pick { if info.choices.contains(text) { Option<ecs.Value>.Some(.Pick { name: text.clone(), parts: [] }) } else { return .Err("'$text' is not one of ${listed(info.choices, ", ")}") } }
+        else if info.kind == .Link && text.starts_with("@") && w.named(text[1..text.len].clone()) is .Some(ref) { Option<ecs.Value>.Some(.Link { e: ref }) }
+        else if info.kind == .Link && parse_slot(text) is .Some(n) { Option<ecs.Value>.Some(.Link { e: w.handle(n) }) }
+        else if info.kind == .Color && hex_color(text) is .Some(c) { Option<ecs.Value>.Some(c) }
+        else { ecs.parse(info.kind, text) }
+    let .Some(v) = value else { return .Err("'$text' is not a value for $key") }
+    let bounded=clamp(v,info)
+    let adjusted=match v {
+        .Float { v:x } => !std.f32.is_finite(x) || x<info.min || x>info.max
+        .Int { v:x } => bounded is .Int { v:y } && x!=y
+        .Vec3 { v:x } => bounded is .Vec3 { v:y } && x!=y
+        _ => false
+    }
+    .Ok(Assign { bit, field, how, value:bounded,adjusted })
+}
+
+/// The field of a component called `name`, among those the active variant has.
+priv fn field_named(w: ecs.World<Table>, bit: u64, name: str, picks: Vec<Picked>) -> Option<u64> {
+    let fs = w.fields(bit)
+    for i in 0..fs.len() { if fs[i].name == name && (fs[i].when == "" || fs[i].when == now(w, bit, picks)) { return .Some(i) } }
+    // Links were called `slot` in older scenes.
+    if name == "slot" { for i in 0..fs.len() { if fs[i].kind == .Link { return .Some(i) } } }
+    .None
+}
+
+/// Which variant the enum of a component has.
+priv struct Picked { priv bit: u64, priv name: str }
+
+/// The enum field of a component, or "".
+priv fn pick_field(w: ecs.World<Table>, bit: u64) -> str { for f in w.fields(bit) { if f.kind == .Pick { return f.name.clone() } }; "" }
+
+priv fn now(w: ecs.World<Table>, bit: u64, picks: Vec<Picked>) -> str {
+    // The last word on it counts.
+    for i in 0..picks.len() { let p = picks[picks.len() - 1 - i]; if p.bit == bit { return p.name.clone() } }
+    for f in w.fields(bit) { if f.kind == .Pick { if f.base is .Some(.Pick { name, .. }) { return name.clone() }; return f.choices[0].clone() } }
+    ""
+}
+
+/// The variants an entity has now. Empty for most entities.
+priv fn picks_of(w: ecs.World<Table>, e: ecs.Entity) -> Vec<Picked> {
+    let out: Vec<Picked> = []
+    let m = w.members(e)
+    for bit in 0..w.component_count() {
+        if !m.has(bit) || ecs.flag(bit) & PICKS == 0 && !w.picks.has(bit) { continue }
+        let fs = w.fields(bit)
+        for i in 0..fs.len() { if fs[i].kind == .Pick && ecs.World.get(w, e, bit, i) is .Some(.Pick { name, .. }) { out.push(Picked { bit, name: name.clone() }) } }
+    }
+    out
+}
+
+/// Components with an enum in them.
+priv const PICKS: u64 = COLLIDER | JOINT
+
+/// Parses every assignment among `ts`. Enums go first, so the order on the line does not matter.
+priv fn parse_all(w: ecs.World<Table>, ts: Vec<str>, mask: ecs.Membership, move picks: Vec<Picked>) -> Result<Vec<Assign>, str> {
+    let out: Vec<Assign> = []
+    let rest: Vec<str> = []
+    for t in ts {
+        let kind = false
+        for bit in 0..w.component_count() {
+            if ecs.flag(bit) & PICKS == 0 && !w.picks.has(bit) || !t.starts_with(w.key(bit)) { continue }
+            if !t.starts_with("${w.key(bit)}.${pick_field(w, bit)}=") { continue }
+            kind = true
+            match parse_assign(w, t, mask, picks) {
+                .Ok(a) => {
+                    if a.value is .Pick { name, .. } { picks.push(Picked { bit, name: name.clone() }) }
+                    out.push(move a)
+                }
+                .Err(why) => return .Err(why.clone()),
+            }
+        }
+        if !kind { rest.push(t.clone()) }
+    }
+    for t in rest {
+        match parse_assign(w, t, mask, picks) { .Ok(a) => out.push(move a), .Err(why) => return .Err(why.clone()) }
+    }
+    .Ok(out)
+}
+
+priv fn listed(xs: Vec<str>, by: str) -> str { let s = ""; for i in 0..xs.len() { s = if i == 0 { xs[i].clone() } else { "$s$by${xs[i]}" } }; s }
+
+/// Keeps a value inside its declared range, so no author can push the renderer out of bounds.
+pub fn clamp(v: ecs.Value, f: ecs.Field) -> ecs.Value {
+    match v {
+        .Float { v: x } => .Float { v: std.f32.max(f.min, std.f32.min(f.max, if std.f32.is_finite(x) { x } else { 0.0 })) },
+        .Int { v: x } => { let n = choices(f).len(); .Int { v: if n == 0 || x.to_u64() < n { x } else { 0 } } },
+        .Vec3 { v: x } => if !math.Vec3.is_finite(x) { .Vec3 { v: math.Vec3.ZERO } }
+            else if f.kind == .Color { .Vec3 { v: math.Vec3.clamp(x, math.Vec3.ZERO, math.Vec3.ONE) } }
+            else { .Vec3 { v: x } },
+        _ => v.clone(),
+    }
+}
+
+priv fn combine(old: ecs.Value, how: How, x: ecs.Value) -> ecs.Value {
+    if how == .Set { return x.clone() }
+    match old {
+        .Float { v: a } => if x is .Float { v: b } { .Float { v: if how == .Add { a + b } else { a * b } } } else { old.clone() },
+        .Vec3 { v: a } => if x is .Vec3 { v: b } { .Vec3 { v: if how == .Add { math.Vec3.add(a, b) } else { math.Vec3.mul(a, b) } } } else { old.clone() },
+        _ => x.clone(),
+    }
+}
+
+priv fn assign(mut w: ecs.World<Table>, mut h: ecs.History, e: ecs.Entity, a: Assign) {
+    if !w.has(e,a.bit) {
+        let m=w.members(e)
+        m.put(a.bit,true)
+        m.low=closure_of(m.low)
+        let _=h.remask_members(mut w,e,m)
+    }
+    if ecs.World.get(w, e, a.bit, a.field) is .Some(old) {
+        let _ = ecs.History.set(mut h, mut w, e, a.bit, a.field, combine(old, a.how, a.value))
+    }
+}
+
+/// Component bits a set of tokens mentions, with what they depend on.
+fn closure_of(m: u64) -> u64 {
+    let out = m | NAME
+    // A material alone needs a shape to sit on; a model already is one.
+    if out & MESH != 0 || out & MATERIAL != 0 && out & MODEL == 0 { out = out | DRAWN }
+    if out & TILEMAP != 0 { out = out | ATLAS }
+    if out & (ATLAS | TEXT2D) != 0 { out = out | SPRITE }
+    if out & JOINT != 0 && out & PARENT == 0 { out = out | BODY }
+    if out & ~(NAME | ENV | RULES) != 0 { out = out | TRANSFORM }
+    if out & PARENT != 0 { out = out | GLOBAL | TRANSFORM }
+    out
+}
+
+/// Runs one line as part of the open transaction.
+pub fn run(mut w: ecs.World<Table>, mut h: ecs.History, sel: Vec<ecs.Entity>, line: str) -> Reply {
+    let ts = tokens(line.trim())
+    if ts.len() == 0 || ts[0].starts_with("//") { return Reply { ok: true, text: "", touched: [] } }
+    let verb = ts[0].clone()
+    if verb == "spawn" { return run_spawn(mut w, mut h, ts) }
+    if ts.len() < 2 { return bad("'$verb' needs a target; try: set \"Name\" field=value") }
+    let hits = resolve(w, sel, ts[1])
+    if hits.len() == 0 { return bad("nothing matches ${ts[1]}") }
+    let n = hits.len()
+    if verb == "reparent" {
+        if hits.len() != 1 || ts.len() != 3 { return bad("reparent CHILD PARENT|none") }
+        let to = ecs.NONE
+        if ts[2] != "none" { let targets = resolve(w,sel,ts[2]); if targets.len() != 1 { return bad("expected one parent") }; to = targets[0] }
+        return reparent(mut w,mut h,hits[0],to)
+    }
+    if verb == "select" { return Reply { ok: true, text: "selected $n", touched: hits } }
+    if verb == "delete" {
+        for e in hits { let _ = h.despawn(mut w, e) }
+        return Reply { ok: true, text: "deleted $n", touched: [] }
+    }
+    if verb == "set" {
+        // Validate the whole line before touching anything: an edit applies fully or not at all.
+        if ts.len() < 3 { return bad("set needs at least one field=value") }
+        let words: Vec<str> = []
+        for i in 2..ts.len() { words.push(ts[i].clone()) }
+        // What a setting means depends on the variant it belongs to, so entities are grouped by that.
+        let seen: Map<str, u64> = Map.new<str, u64>()
+        let plans: Vec<Vec<Assign>> = []
+        let which: Vec<u64> = []
+        for e in hits {
+            let has = if w.mask(e) & PICKS == 0 && w.picks.empty() { [] } else { picks_of(w, e) }
+            let key = ""
+            for x in has { key = "$key ${x.bit}${x.name}" }
+            if seen.get_view(key.clone()) is .Some(k) { which.push(k); continue }
+            match parse_all(w, words, w.members(hits[0]), move has) {
+                .Ok(p) => { seen.insert(key, plans.len()); which.push(plans.len()); plans.push(move p) }
+                .Err(why) => return bad(why),
+            }
+        }
+        for i in 0..hits.len() { for a in plans[which[i]] { assign(mut w, mut h, hits[i], a) } }
+        return Reply { ok: true, text: "changed $n", touched: hits }
+    }
+    if verb == "add" || verb == "drop" {
+        let m = ecs.Membership {}
+        for i in 2..ts.len() {
+            let .Some(b) = w.lookup(ts[i]) else { return bad("no component '${ts[i]}'") }
+            m.put(b,true)
+        }
+        if m.empty() { return bad("$verb needs a component name") }
+        if verb == "drop" { m.low &= ~(NAME | TRANSFORM) }
+        for e in hits {
+            let next=if verb=="add" { w.members(e).plus(m) } else { w.members(e).minus(m) }
+            if verb=="add" { next.low=closure_of(next.low) }
+            let _=h.remask_members(mut w,e,next)
+        }
+        return Reply { ok: true, text: "$verb on $n", touched: hits }
+    }
+    bad("unknown command '$verb'; try spawn, set, add, drop, delete or select")
+}
+
+fn run_spawn(mut w: ecs.World<Table>, mut h: ecs.History, ts: Vec<str>) -> Reply {
+    let mask = ecs.Membership { low:NAME | TRANSFORM }
+    let name = "Entity"
+    let slot: Option<u32> = .None
+    let words: Vec<str> = []
+    for i in 1..ts.len() {
+        let t = ts[i]
+        if t.starts_with("\"") || t.starts_with("@\"") { name = unquote(t) }
+        else if parse_slot(t) is .Some(s) { slot = .Some(s) }
+        else if t.contains("=") { words.push(t.clone()) }
+        else if w.lookup(t) is .Some(b) { mask.put(b,true) }
+        else { return bad("unexpected '$t'") }
+    }
+    let edits: Vec<Assign> = match parse_all(w, words, ecs.Membership {}, []) { .Ok(x) => x.clone(), .Err(why) => return bad(why) }
+    for a in edits {
+        if ts[0]=="entity" && (a.adjusted || a.how != .Set) {
+            return bad("expected an in-range value for ${w.key(a.bit)}.${w.fields(a.bit)[a.field].name}")
+        }
+        mask.put(a.bit,true)
+    }
+    mask.low = closure_of(mask.low)
+    let e = if slot is .Some(ix) {
+        let want = w.handle(ix)
+        if !h.spawn_at_members(mut w, want, mask) { return bad("#$ix is taken") }
+        want
+    } else { h.spawn_members(mut w, mask) }
+    let _ = ecs.History.set(mut h, mut w, e, 0, 0, .Text { v: name.clone() })
+    for a in edits { assign(mut w, mut h, e, a) }
+    Reply { ok: true, text: "spawned '$name' #${e.ix}", touched: [e] }
+}
+
+/// One entity as the `spawn` line that recreates it. Fields at their default are left out.
+pub fn describe(w: ecs.World<Table>, blank: Vec<Table>, e: ecs.Entity) -> str {
+    let mask = w.members(e)
+    mask.low &= ~GLOBAL
+    let out = "spawn #${e.ix} ${ecs.quote(entity_name(w, e))}"
+    for bit in 1..w.component_count() {
+        if !mask.has(bit) { continue }
+        let comp = w.key(bit)
+        let fs = w.fields(bit)
+        let wrote = false
+        for f in 0..fs.len() {
+            let .Some(v) = ecs.World.get(w, e, bit, f) else { continue }
+            let text = show_field(fs[f], v)
+            if text == show_field(fs[f], original(blank, bit, f, fs[f])) { continue }
+            // A dead link must not come to life in the next session.
+            if v is .Link { e: to } && !w.alive(to) { continue }
+            out = out.concat(" $comp.${fs[f].name}=$text")
+            wrote = true
+        }
+        if !wrote && ecs.flag(bit) != TRANSFORM { out = out.concat(" $comp") }
+    }
+    out
+}
+
+pub fn show_field(f: ecs.Field, v: ecs.Value) -> str {
+    if v is .Int { v: n } {
+        let all = choices(f)
+        if n.to_u64() < all.len() { return all[n.to_u64()].clone() }
+    }
+    // Quaternions round-trip through degrees; a thousandth of a degree keeps files stable.
+    if f.kind == .Angles && v is .Vec3 { v: d } {
+        return ecs.show(.Vec3 { v: math.Vec3.new(milli(d.x), milli(d.y), milli(d.z)) })
+    }
+    ecs.show(v)
+}
+
+priv fn milli(x: f32) -> f32 { std.f32.floor(x * 1000.0 + 0.5) / 1000.0 }
+
+/// What a field is before anyone changes it.
+pub fn original(blank: Vec<Table>, bit: u64, at: u64, f: ecs.Field) -> ecs.Value { if f.base is .Some(v) { v.clone() } else { ecs.Table.get(blank[0], bit, 0, at) } }
+
+/// A table holding one row of defaults, for `describe`.
+pub fn blanks() -> Vec<Table> {
+    let t = ecs.Table.make<Table>(~0)
+    ecs.Table.push_row(mut t, ecs.NONE)
+    [move t]
+}
+
+/// The whole world as a scene file.
+pub fn save(w: ecs.World<Table>) -> str {
+    if w.document.source != "" { return save_document(w) }
+    snapshot(w)
+}
+
+/// A flattened, slot-addressed snapshot for compatibility and replay checks.
+pub fn snapshot(w: ecs.World<Table>) -> str {
+    let blank = blanks()
+    let ids: Vec<ecs.Entity> = []
+    for t in w.tables { for e in t.head.ids.all() { ids.push(e) } }
+    ids.sort_by_key({ e => e.ix })
+    let out = std.text.Builder.new()
+    out.push_str("// bodot scene v1\n")
+    for e in ids { out.push_line(describe(w, blank, e)) }
+    out.finish()
+}
+
+/// Replaces `w` with the scene in `text`. On error the old world stays and the bad line is named.
+pub fn load(mut w: ecs.World<Table>, text: str) -> Reply {
+    for line in text.split("\n") {
+        let s = line.trim()
+        if s == "" || s.starts_with("//") { continue }
+        if s.starts_with("scene ") { return load_document(mut w, text) }
+        break
+    }
+    let fresh = w.empty_like()
+    let h = ecs.History.new()
+    let line_no: u64 = 0
+    for line in text.split("\n") {
+        line_no += 1
+        let r = run(mut fresh, mut h, [], line)
+        if !r.ok { return bad("line $line_no: ${r.text}") }
+    }
+    let n = fresh.len()
+    w = fresh
+    Reply { ok: true, text: "loaded $n entities", touched: [] }
+}
+
+/// The component schema as text: what an outside agent reads before writing commands.
+pub fn schema() -> str { world_schema(ecs.World.new<Table>()) }
+
+pub fn world_schema(w: ecs.World<Table>) -> str {
+    let out = std.text.Builder.new()
+    for bit in 0..w.component_count() {
+        if ecs.flag(bit) == GLOBAL { continue }
+        out.push_str(w.key(bit))
+        out.push_str(":")
+        for f in w.fields(bit) {
+            // Settings of a variant are listed with it, below.
+            if f.when != "" { continue }
+            field_text(mut out, f)
+        }
+        out.push_str("\n")
+        let fs = w.fields(bit)
+        for i in 0..fs.len() {
+            if fs[i].when == "" { continue }
+            if i == 0 || fs[i - 1].when != fs[i].when { out.push_str("  with ${w.key(bit)}.${pick_field(w, bit)}=${fs[i].when}:") }
+            field_text(mut out, fs[i])
+            if i + 1 == fs.len() || fs[i + 1].when != fs[i].when { out.push_str("\n") }
+        }
+    }
+    out.finish()
+}
+
+priv fn field_text(mut out: std.text.Builder, f: ecs.Field) {
+    let kind = match f.kind {
+        .Float => "float", .Int => "int", .Bool => "bool", .Text => "text",
+        .Vec3 => "vec3", .Color => "color(linear 0..1 or #rrggbb)", .Angles => "euler degrees", .Link => "#id or none", .Pick => "",
+    }
+    let range = if f.max < 1000000.0 && f.kind == .Float { "[${f.min}..${f.max}]" } else { "" }
+    let all = choices(f)
+    out.push_str(" ${f.name}=")
+    if all.len() == 0 { out.push_str("$kind$range") }
+    for i in 0..all.len() { if i > 0 { out.push_str("|") }; out.push_str(all[i]) }
+}
+
+/// Owns one transaction. Call only at an edit boundary.
+pub fn batch(mut w: ecs.World<Table>, mut h: ecs.History, sel: Vec<ecs.Entity>, lines: Vec<str>) -> Reply {
+    if h.is_open { return bad("finish the current edit first") }
+    h.begin("Atomic batch", .Agent)
+    let touched: Vec<ecs.Entity> = []
+    for i in 0..lines.len() {
+        let r = run(mut w, mut h, sel, lines[i])
+        if !r.ok { h.rollback(mut w); return bad("line ${i+1}: ${r.text}") }
+        for e in r.touched { touched.push(e) }
+    }
+    h.commit()
+    Reply { ok: true, text: "applied ${lines.len()} commands", touched }
+}
+
+/// A temporary capture override has exactly one assignment. Reject values
+/// outside inspector bounds instead of silently changing the requested shot.
+pub fn override_field(mut w:ecs.World<Table>,mut h:ecs.History, text:str) -> Reply {
+    let words=tokens(text)
+    if words.len()!=2 { return bad("expected target and one assignment") }
+    let hits=resolve(w,[],words[0])
+    if hits.len()==0 { return bad("no matching entity") }
+    let plan:Vec<Assign> = []
+    for e in hits {
+        match parse_assign(w,words[1],w.members(e),picks_of(w,e)) {
+            .Err(why) => return bad(why)
+            .Ok(a) => {
+                if a.how!=.Set || a.adjusted { return bad("expected an in-range assignment") }
+                let info=w.fields(a.bit)[a.field]
+                let eq=words[1].find("=") ?? words[1].len
+                let raw=words[1][eq+1..words[1].len].clone()
+                if a.value is .Int { v:n } && !(info.name=="shape" && shape_named(raw) is .Some(_)) {
+                    let number=try { std.text.parse_u64(raw)? } catch { _ => return bad("expected a whole number") }
+                    if number!=n.to_u64() || number.to_f32()<info.min || number.to_f32()>info.max { return bad("integer outside field range") }
+                }
+                if info.kind==.Text && raw.contains("\"") && ecs.quote(ecs.unquote(raw))!=raw {
+                    return bad("invalid quoted text")
+                }
+                plan.push(move a)
+            }
+        }
+    }
+    for i in 0..hits.len() { assign(mut w,mut h,hits[i],plan[i]) }
+    Reply { ok:true,text:"override",touched:hits }
+}

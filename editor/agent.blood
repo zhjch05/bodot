@@ -1,0 +1,102 @@
+/// The in-editor agent. Whoever wrote the plan (the offline planner, a model, a script), it arrives
+/// as command lines, runs a few lines per frame inside one open transaction so the scene visibly
+/// builds, then waits for a verdict.
+namespace bodot
+
+@derive(Copy, Eq) pub enum AgentState { Idle, Thinking, Building, Review,
+    /// It has something to say but nothing to change.
+    Note,
+}
+
+pub struct Agent {
+    pub state: AgentState,
+    pub prompt: str,
+    pub request: str,
+    pub summary: str,
+    pub lines: Vec<str>,
+    pub queue: Vec<str>,
+    pub done: u64,
+    pub failed: u64,
+    pub made: Vec<ecs.Entity>,
+    /// Ask an outside model instead of the offline planner. Off until the user turns it on, because
+    /// it sends the scene's text to that model.
+    pub remote: bool,
+}
+
+pub struct Built { pub made: Vec<ecs.Entity>, pub errors: Vec<str> }
+
+pub fn Agent.new() -> Agent {
+    Agent { state: .Idle, prompt: "", request: "", summary: "", lines: [], queue: [], done: 0, failed: 0, made: [], remote: false }
+}
+
+/// Begins previewing a plan.
+pub fn Agent.start(mut g: Agent, mut h: ecs.History, move p: engine.Plan) {
+    g.summary = p.summary
+    g.done = 0
+    g.failed = 0
+    g.made.clear()
+    g.queue = p.lines.clone()
+    g.lines = p.lines
+    if g.queue.len() == 0 { g.state = .Note; return }
+    h.begin(g.summary, .Agent)
+    g.state = .Building
+}
+
+/// Runs the next few lines: quick for big plans, slow enough to watch for small ones.
+pub fn Agent.build(mut g: Agent, mut h: ecs.History, mut w: ecs.World<engine.Table>, sel: Vec<ecs.Entity>) -> Built {
+    let out = Built { made: [], errors: [] }
+    let n = std.num.max(g.lines.len() / 40, 1)
+    for _i in 0..n {
+        if g.done >= g.lines.len() { break }
+        let r = engine.run(mut w, mut h, sel, g.lines[g.done])
+        if r.ok { for e in r.touched { out.made.push(e) } } else { g.failed += 1; out.errors.push(r.text) }
+        g.done += 1
+    }
+    if g.done >= g.lines.len() { g.queue.clear(); g.state = .Review }
+    out
+}
+
+pub fn Agent.reject(mut g: Agent, mut h: ecs.History, mut w: ecs.World<engine.Table>) {
+    h.rollback(mut w)
+    g.queue.clear()
+    g.state = .Idle
+    g.summary = ""
+}
+
+/// Keeps only the lines of a model's reply that are commands. Models like to add prose and fences.
+pub fn commands_in(reply: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in reply.split("\n") {
+        let line = raw.trim()
+        for verb in ["spawn ", "set ", "add ", "drop ", "delete ", "reparent "] {
+            if line.starts_with(verb) { out.push(line.clone()); break }
+        }
+    }
+    out
+}
+
+/// Everything a model needs to answer with command lines.
+pub fn brief(w: ecs.World<engine.Table>, sel: Vec<ecs.Entity>, models: Vec<str>, request: str) -> str {
+    let scene = if w.document.source == "" { engine.save(w) } else { engine.expand_scene(w) }
+    // Large scenes are summarised by their first lines; ids and names there show the conventions.
+    let shown = if scene.len > 24000 { scene[0..scene.floor_char_boundary(24000)].clone().concat("\n// ... truncated\n") } else { scene }
+    let picked = ""
+    for e in sel { if picked.len < 400 { picked = picked.concat(" #${e.ix}") } }
+    """
+    You edit a 3D scene in the Bodot engine. Reply ONLY with command lines, one per line, no prose.
+    Y is up, units are metres, the ground is y=0, rotation is in degrees.
+    Commands:
+    spawn "Name" component.field=value ...   (naming a component without a field adds it with defaults)
+    set TARGET component.field=value ...     (+= and *= also work)
+    add TARGET component ...   drop TARGET component ...   delete TARGET
+    TARGET is @stable_id (including @scope/id), #id, "Name", "Prefix*", with:component, shape:sphere or all.
+    Vectors are written (x, y, z).
+    Components:
+    ${engine.world_schema(w)}
+    Model files for model.file (a model needs no mesh; adding material repaints it): ${if models.len() > 0 { join(models, ", ") } else { "none" }}
+    Selected:$picked
+    Scene:
+    $shown
+    Request: $request
+    """
+}

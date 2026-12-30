@@ -1,0 +1,571 @@
+/// Contact points between two shapes.
+///
+/// Boxes and other polyhedra are tested along every direction that could separate them, then the
+/// touching faces are cut against each other. Everything round goes through nearest points.
+namespace rigid
+
+/// A shape somewhere in the world.
+@derive(Copy)
+pub struct Placed { pub shape: Shape, pub p: math.Vec3, pub q: math.Quat }
+
+@derive(Copy)
+struct Spot { p: math.Vec3 = math.Vec3.ZERO, gap: f32 = 0.0 }
+
+/// Up to four points sharing a normal, which runs from the first shape to the second.
+struct Patch { n: math.Vec3 = math.Vec3.Y, spots: Vec<Spot> = [] }
+
+/// Buffers reused from one pair to the next.
+struct Scratch {
+    a: Vec<math.Vec3> = [],
+    b: Vec<math.Vec3> = [],
+    ref: Vec<math.Vec3> = [],
+    inc: Vec<math.Vec3> = [],
+    tri: Poly = Poly {},
+    /// Corners of the second polyhedron as the first sees them.
+    wide: Vec<W> = [],
+    /// A direction the last pair turned out to be apart along.
+    apart: math.Vec3 = math.Vec3.ZERO,
+    old: Vec<Held> = [],
+    /// The result. `n` patches are in use.
+    out: Vec<Patch> = [],
+    n: u64 = 0,
+}
+
+/// Starts a new patch and returns its place.
+fn open(mut s: Scratch, n: math.Vec3) -> u64 {
+    if s.n == s.out.len() { s.out.push(Patch {}) }
+    s.out[s.n].n = n
+    s.out[s.n].spots.clear()
+    s.n += 1
+    s.n - 1
+}
+
+/// Records one point, halfway across the gap.
+priv fn one(mut s: Scratch, n: math.Vec3, on_a: math.Vec3, gap: f32) {
+    let k = open(mut s, n)
+    s.out[k].spots.push(Spot { p: mad(on_a, n, gap * 0.5), gap })
+}
+
+/// Keeps the four points that hold a face up best: the deepest, the one farthest from it, and the
+/// widest to either side of the line between them.
+priv fn thin(mut v: Vec<Spot>, n: math.Vec3) {
+    if v.len() <= 4 { return }
+    let a: u64 = 0
+    for i in 1..v.len() { if v[i].gap < v[a].gap - 0.0001 { a = i } }
+    let b = a
+    let far: f32 = -1.0
+    for i in 0..v.len() { let d = sub(v[i].p, v[a].p); if dot(d, d) > far { far = dot(d, d); b = i } }
+    let side = cross(n, sub(v[b].p, v[a].p))
+    let c = a
+    let d = a
+    let (lo, hi) = (0.0f32, 0.0f32)
+    for i in 0..v.len() {
+        let x = dot(side, sub(v[i].p, v[a].p))
+        if x > hi { hi = x; c = i }
+        if x < lo { lo = x; d = i }
+    }
+    let keep: Vec<Spot> = [v[a], v[b]]
+    if c != a { keep.push(v[c]) }
+    if d != a { keep.push(v[d]) }
+    v = keep
+}
+
+/// Cuts the polygon `inc` to the inside of the prism over `ref`, whose normal is `n`, and stores
+/// what lies within `margin` of its plane. `flip` when `ref` belongs to the second shape.
+priv fn cut(mut s: Scratch, n: math.Vec3, margin: f32, flip: bool) {
+    let m = s.ref.len()
+    let o = s.ref[0]
+    for i in 0..m {
+        let a = s.ref[i]
+        let side = cross(n, sub(s.ref[if i + 1 == m { 0 } else { i + 1 }], a))
+        // `side` points inward.
+        s.b.clear()
+        let c = s.inc.len()
+        if c == 0 { return }
+        let p = s.inc[c - 1]
+        let dp = dot(side, sub(p, a))
+        for j in 0..c {
+            let q = s.inc[j]
+            let dq = dot(side, sub(q, a))
+            if (dp >= 0.0) != (dq >= 0.0) { s.b.push(mad(p, sub(q, p), dp / (dp - dq))) }
+            if dq >= 0.0 { s.b.push(q) }
+            p = q
+            dp = dq
+        }
+        std.mem.swap(mut s.inc, mut s.b)
+    }
+    let k = open(mut s, if flip { neg(n) } else { n })
+    for q in s.inc {
+        let gap = dot(n, sub(q, o))
+        if gap <= margin { s.out[k].spots.push(Spot { p: mad(q, n, -0.5 * gap), gap }) }
+    }
+    thin(mut s.out[k].spots, n)
+    if s.out[k].spots.len() == 0 { s.n -= 1 }
+}
+
+/// The nearest points of two segments.
+fn between(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let u = sub(b, a)
+    let v = sub(d, c)
+    let r = sub(a, c)
+    let (uu, vv, uv, ur, vr) = (dot(u, u), dot(v, v), dot(u, v), dot(u, r), dot(v, r))
+    if uu < 1.0e-12 { return (a, mad(c, v, if vv < 1.0e-12 { 0.0 } else { fclamp(vr / vv, 0.0, 1.0) })) }
+    let den = uu * vv - uv * uv
+    let s = if den > 1.0e-9 * uu * vv { fclamp((uv * vr - ur * vv) / den, 0.0, 1.0) } else { 0.5 }
+    let t = if vv < 1.0e-12 { 0.0 } else { (uv * s + vr) / vv }
+    if t < 0.0 { t = 0.0; s = fclamp(-ur / uu, 0.0, 1.0) } else if t > 1.0 { t = 1.0; s = fclamp((uv - ur) / uu, 0.0, 1.0) }
+    (mad(a, u, s), mad(c, v, t))
+}
+
+// ---- boxes
+
+priv fn axis(q: math.Quat, i: u64) -> math.Vec3 { rot(q, if i == 0 { math.Vec3.X } else if i == 1 { math.Vec3.Y } else { math.Vec3.Z }) }
+@inline priv fn comp(v: math.Vec3, i: u64) -> f32 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+/// Pushes the corners of the box face that looks most along `n`.
+priv fn face_of(mut out: Vec<math.Vec3>, p: math.Vec3, x: [math.Vec3; 3], h: math.Vec3, n: math.Vec3) {
+    out.clear()
+    let k: u64 = 0
+    let best: f32 = 0.0
+    for i in 0..3 { let d = dot(x[i], n); if std.f32.abs(d) > std.f32.abs(best) { best = d; k = i } }
+    let s: f32 = if best < 0.0 { -1.0 } else { 1.0 }
+    let c = mad(p, x[k], comp(h, k) * s)
+    let i = (k + 1) % 3
+    let j = (k + 2) % 3
+    let u = mul(x[i], comp(h, i))
+    let v = mul(x[j], comp(h, j) * s)
+    out.push(sub(sub(c, u), v))
+    out.push(sub(add(c, u), v))
+    out.push(add(add(c, u), v))
+    out.push(add(sub(c, u), v))
+}
+
+priv fn box_box(mut s: Scratch, a: Placed, b: Placed, margin: f32) {
+    let xa = [axis(a.q, 0), axis(a.q, 1), axis(a.q, 2)]
+    let xb = [axis(b.q, 0), axis(b.q, 1), axis(b.q, 2)]
+    let d = sub(b.p, a.p)
+    let ha = a.shape.half
+    let hb = b.shape.half
+    let r: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    let g: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..3 { for j in 0..3 { r[i][j] = dot(xa[i], xb[j]); g[i][j] = std.f32.abs(r[i][j]) + 1.0e-6 } }
+    let gap: f32 = -1.0e30
+    let n = math.Vec3.Y
+    let from_a = true
+    let t: [f32; 3] = [dot(d, xa[0]), dot(d, xa[1]), dot(d, xa[2])]
+    let faces: u64 = 3
+    for i in 0..faces {
+        let e = std.f32.abs(t[i]) - (comp(ha, i) + hb.x * g[i][0] + hb.y * g[i][1] + hb.z * g[i][2])
+        if e > margin { s.apart = if t[i] < 0.0 { neg(xa[i]) } else { xa[i] }; return }
+        if e > gap { gap = e; n = if t[i] < 0.0 { neg(xa[i]) } else { xa[i] } }
+    }
+    for j in 0..faces {
+        let u = dot(d, xb[j])
+        let e = std.f32.abs(u) - (comp(hb, j) + ha.x * g[0][j] + ha.y * g[1][j] + ha.z * g[2][j])
+        if e > margin { s.apart = if u < 0.0 { neg(xb[j]) } else { xb[j] }; return }
+        // A clear win is needed to change sides, so a resting stack does not flicker.
+        if e > gap + 0.002 { gap = e; from_a = false; n = if u < 0.0 { neg(xb[j]) } else { xb[j] } }
+    }
+    let edge: f32 = -1.0e30
+    let en = math.Vec3.Y
+    let (ei, ej) = (0u64, 0u64)
+    for i in 0..3 { for j in 0..3 {
+        let l2 = 1.0 - r[i][j] * r[i][j]
+        // Near-parallel edges say nothing the faces have not.
+        if l2 < 0.001 { continue }
+        let (i1, i2, j1, j2) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3)
+        let u = t[i2] * r[i1][j] - t[i1] * r[i2][j]
+        let ra = comp(ha, i1) * g[i2][j] + comp(ha, i2) * g[i1][j]
+        let rb = comp(hb, j1) * g[i][j2] + comp(hb, j2) * g[i][j1]
+        let e = (std.f32.abs(u) - ra - rb) / std.f32.sqrt(l2)
+        if e > margin { return }
+        if e > edge { edge = e; ei = i; ej = j; en = mul(cross(xa[i], xb[j]), (if u < 0.0 { -1.0 } else { 1.0 }) / std.f32.sqrt(l2)) }
+    } }
+    if edge > gap + 0.004 {
+        // The edge of each box that lies farthest toward the other.
+        let pa = a.p
+        let pb = b.p
+        for i in 0..3 {
+            if i != ei { pa = mad(pa, xa[i], comp(ha, i) * (if dot(xa[i], en) < 0.0 { -1.0 } else { 1.0 })) }
+            if i != ej { pb = mad(pb, xb[i], comp(hb, i) * (if dot(xb[i], en) > 0.0 { -1.0 } else { 1.0 })) }
+        }
+        let ua = mul(xa[ei], comp(ha, ei))
+        let ub = mul(xb[ej], comp(hb, ej))
+        let (p, _q) = between(sub(pa, ua), add(pa, ua), sub(pb, ub), add(pb, ub))
+        one(mut s, en, p, edge)
+        return
+    }
+    if from_a { face_of(mut s.ref, a.p, xa, ha, n); face_of(mut s.inc, b.p, xb, hb, neg(n)) }
+    else { face_of(mut s.ref, b.p, xb, hb, neg(n)); face_of(mut s.inc, a.p, xa, ha, n) }
+    cut(mut s, if from_a { n } else { neg(n) }, margin, !from_a)
+}
+
+// ---- polyhedra
+
+/// The face of `h` that looks most along `n` (in its own space), as world points.
+priv fn poly_face(mut out: Vec<math.Vec3>, h: Poly, p: math.Vec3, q: math.Quat, n: math.Vec3) {
+    out.clear()
+    let k: u64 = 0
+    let best: f32 = -2.0
+    for f in 0..h.normals.len() { let d = dot(h.normals[f], n); if d > best { best = d; k = f } }
+    for i in h.from[k].to_u64()..h.from[k + 1].to_u64() { out.push(add(p, rot(q, h.verts[h.loops[i].to_u64()]))) }
+}
+
+/// `pa qa` and `pb qb` place the two polyhedra. `only` limits the answer to a known normal, which
+/// is how inner edges of a mesh are kept quiet.
+priv fn poly_poly(mut s: Scratch, a: Poly, pa: math.Vec3, qa: math.Quat, b: Poly, pb: math.Vec3, qb: math.Quat, margin: f32, only: Option<math.Vec3>) {
+    // Work in the space of `a`.
+    let q = math.Quat.mul(conj(qa), qb)
+    let p = unrot(qa, sub(pb, pa))
+    let (cx, cy, cz) = (every(rot(q, math.Vec3.X)), every(rot(q, math.Vec3.Y)), every(rot(q, math.Vec3.Z)))
+    let o = every(p)
+    s.wide.clear()
+    for v in b.wide { s.wide.push(W { x: o.x + cx.x * v.x + cy.x * v.y + cz.x * v.z, y: o.y + cx.y * v.x + cy.y * v.y + cz.y * v.z, z: o.z + cx.z * v.x + cy.z * v.y + cz.z * v.z }) }
+    let gap: f32 = -1.0e30
+    let n = math.Vec3.Y
+    let from_a = true
+    for f in 0..a.normals.len() {
+        let u = a.normals[f]
+        let e = lowest(s.wide, u) - a.dist[f]
+        if e > margin { s.apart = rot(qa, u); return }
+        if e > gap { gap = e; n = u }
+    }
+    for f in 0..b.normals.len() {
+        let u = b.normals[f]
+        let v = rot(q, u)
+        let w = neg(v)
+        let e = dot(w, p) - highest(a.wide, w) - b.dist[f]
+        if e > margin { s.apart = rot(qa, w); return }
+        if e > gap + 0.002 { gap = e; n = w; from_a = false }
+    }
+    if only is .Some(u) {
+        // Trust the face: measure along it and leave the rest out.
+        let v = unrot(qa, u)
+        if lowest(s.wide, v) - highest(a.wide, v) > margin { return }
+        n = v
+        from_a = true
+    } else {
+        // When a corner really lies on the face, no edge can tell the two apart any better. That
+        // holds for nearly everything at rest.
+        if gap > -0.02 {
+            let first = s.n
+            clip(mut s, a, pa, qa, b, pb, qb, n, from_a, margin)
+            if s.n > first {
+                let deep: f32 = 1.0e30
+                for x in s.out[first].spots { deep = fmin(deep, x.gap) }
+                if deep < gap + 0.0005 { return }
+                s.n = first
+            }
+        }
+        let edge: f32 = -1.0e30
+        let en = math.Vec3.Y
+        let (ea, eb) = (math.Vec3.ZERO, math.Vec3.ZERO)
+        let (fa, fb) = (math.Vec3.ZERO, math.Vec3.ZERO)
+        let mid = a.mid
+        for y in b.edges {
+            let n3 = rot(q, b.normals[y.f.to_u64()])
+            let n4 = rot(q, b.normals[y.g.to_u64()])
+            let c = add(p, rot(q, b.verts[y.a.to_u64()]))
+            let v = sub(add(p, rot(q, b.verts[y.b.to_u64()])), c)
+            let (w3, w4, wv) = (every(n3), every(n4), every(v))
+            for g in 0..a.wedges.len() {
+                // Only edges whose arcs cross on the sphere of directions can be the nearest pair.
+                let x4 = a.wedges[g]
+                let miss = std.simd.f32x4.to_array(vmax(wdot(w3, x4.u) * wdot(w4, x4.u), wdot(x4.n, wv) * wdot(x4.m, wv)))
+                for l in 0..4 {
+                if miss[l] > 0.0 || g * 4 + l >= a.edges.len() { continue }
+                let x = a.edges[g * 4 + l]
+                let o = a.verts[x.a.to_u64()]
+                let u = sub(a.verts[x.b.to_u64()], o)
+                let w = cross(u, v)
+                let l = dot(w, w)
+                if l < 0.001 * dot(u, u) * dot(v, v) { continue }
+                w = mul(w, 1.0 / std.f32.sqrt(l))
+                if dot(w, sub(o, mid)) < 0.0 { w = neg(w) }
+                let e = dot(w, sub(c, o))
+                if e <= edge { continue }
+                // Both edges must really be extreme along `w`.
+                let real = lowest(s.wide, w) - highest(a.wide, w)
+                if real > margin { s.apart = rot(qa, w); return }
+                if real > edge && real > e - 0.001 { edge = real; en = w; ea = o; eb = add(o, u); fa = c; fb = add(c, v) }
+                }
+            }
+        }
+        if edge > gap + 0.004 {
+            let (x, _y) = between(ea, eb, fa, fb)
+            one(mut s, rot(qa, en), add(pa, rot(qa, x)), edge)
+            return
+        }
+    }
+    clip(mut s, a, pa, qa, b, pb, qb, n, from_a, margin)
+}
+
+/// Cuts the two faces that meet along `n`, given in the space of `a`.
+priv fn clip(mut s: Scratch, a: Poly, pa: math.Vec3, qa: math.Quat, b: Poly, pb: math.Vec3, qb: math.Quat, n: math.Vec3, from_a: bool, margin: f32) {
+    let w = rot(qa, n)
+    if from_a { poly_face(mut s.ref, a, pa, qa, n); poly_face(mut s.inc, b, pb, qb, unrot(qb, neg(w))) }
+    else { poly_face(mut s.ref, b, pb, qb, unrot(qb, neg(w))); poly_face(mut s.inc, a, pa, qa, n) }
+    cut(mut s, if from_a { w } else { neg(w) }, margin, !from_a)
+}
+
+// ---- round things
+
+priv fn ball_any(mut s: Scratch, solids: Vec<Solid>, a: Placed, b: Placed, margin: f32) {
+    let e = near(solids, b.shape, unrot(b.q, sub(a.p, b.p)))
+    let gap = e.d - a.shape.half.x
+    if gap > margin { return }
+    let n = neg(rot(b.q, e.n))
+    one(mut s, n, mad(a.p, n, a.shape.half.x), gap)
+}
+
+/// A capsule against a convex shape: its two ends and the point between them that comes nearest.
+/// When the shaft lies along a face the ends carry it; when it crosses an edge the middle does.
+priv fn capsule_any(mut s: Scratch, solids: Vec<Solid>, a: Placed, b: Placed, margin: f32) {
+    let r = a.shape.half.x
+    let arm = unrot(b.q, rot(a.q, v3(0.0, a.shape.half.y, 0.0)))
+    let c = unrot(b.q, sub(a.p, b.p))
+    // The distance to a convex shape along a line is convex, so narrowing in on it is safe.
+    let (lo, hi) = (-1.0f32, 1.0f32)
+    let best = near(solids, b.shape, c)
+    let at: f32 = 0.0
+    for _i in 0..12 {
+        let (x, y) = (lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618)
+        let ex = near(solids, b.shape, mad(c, arm, x))
+        let ey = near(solids, b.shape, mad(c, arm, y))
+        if ex.d < best.d { best = ex; at = x }
+        if ey.d < best.d { best = ey; at = y }
+        if ex.d < ey.d { hi = y } else { lo = x }
+    }
+    let e0 = near(solids, b.shape, sub(c, arm))
+    let e1 = near(solids, b.shape, add(c, arm))
+    if e0.d < best.d + 0.0005 { best = e0; at = -1.0 }
+    if e1.d < best.d + 0.0005 && e1.d < e0.d + 0.0005 { best = e1; at = 1.0 }
+    if best.d - r > margin { return }
+    let n = neg(rot(b.q, best.n))
+    let k = open(mut s, n)
+    s.out[k].spots.push(Spot { p: mad(add(b.p, rot(b.q, mad(c, arm, at))), n, r + 0.5 * (best.d - r)), gap: best.d - r })
+    // An end that shares the normal rests on the same face.
+    for (e, x) in [(e0, -1.0f32), (e1, 1.0f32)] {
+        if std.f32.abs(x - at) * a.shape.half.y < 0.05 * r || e.d - r > margin || dot(e.n, best.n) < 0.98 { continue }
+        s.out[k].spots.push(Spot { p: mad(add(b.p, rot(b.q, mad(c, arm, x))), n, r + 0.5 * (e.d - r)), gap: e.d - r })
+    }
+}
+
+priv fn capsule_capsule(mut s: Scratch, a: Placed, b: Placed, margin: f32) {
+    let ua = rot(a.q, v3(0.0, a.shape.half.y, 0.0))
+    let ub = rot(b.q, v3(0.0, b.shape.half.y, 0.0))
+    let r = a.shape.half.x + b.shape.half.x
+    let (p, q) = between(sub(a.p, ua), add(a.p, ua), sub(b.p, ub), add(b.p, ub))
+    let l = len(sub(q, p))
+    if l - r > margin { return }
+    let n = if l > 1.0e-6 { mul(sub(q, p), 1.0 / l) } else { sides(unit_or(ua, math.Vec3.Y)).0 }
+    let k = open(mut s, n)
+    let side_a = unit_or(ua, math.Vec3.ZERO)
+    if len(cross(side_a, unit_or(ub, math.Vec3.ZERO))) < 0.05 && len(side_a) > 0.5 {
+        // Side by side: both ends of the overlap.
+        let (m0, m1) = (dot(sub(sub(b.p, ub), a.p), side_a), dot(sub(add(b.p, ub), a.p), side_a))
+        let lo = fmax(-a.shape.half.y, fmin(m0, m1))
+        let hi = fmin(a.shape.half.y, fmax(m0, m1))
+        if hi - lo > 0.05 * r {
+            for x in [lo, hi] {
+                let w = mad(a.p, side_a, x)
+                let z = mad(sub(b.p, ub), ub, 2.0 * along(sub(b.p, ub), add(b.p, ub), w))
+                let gap = dot(sub(z, w), n) - r
+                if gap <= margin { s.out[k].spots.push(Spot { p: mad(w, n, a.shape.half.x + 0.5 * gap), gap }) }
+            }
+            if s.out[k].spots.len() > 0 { return }
+        }
+    }
+    s.out[k].spots.push(Spot { p: mad(p, n, a.shape.half.x + 0.5 * (l - r)), gap: l - r })
+}
+
+/// The polyhedron for a shape, and the turn that points a cylinder's corner at `toward`.
+priv fn facing(a: Placed, toward: math.Vec3) -> math.Quat {
+    if a.shape.kind != .Cylinder && a.shape.kind != .Cone { return a.q }
+    let d = unrot(a.q, sub(toward, a.p))
+    let across = std.f32.sqrt(d.x * d.x + d.z * d.z)
+    if across < 0.05 * len(d) || across < 1.0e-6 { return a.q }
+    math.Quat.mul(a.q, math.Quat.from_rotation_y(-std.f32.atan2(d.z, d.x)))
+}
+
+// ---- meshes
+
+priv fn mesh_any(mut s: Scratch, solids: Vec<Solid>, a: Placed, pa: Poly, m: Placed, margin: f32) {
+    let mesh = solids[m.shape.solid.to_u64()]
+    // Work in the mesh's space.
+    let here = Placed { shape: a.shape, p: unrot(m.q, sub(a.p, m.p)), q: math.Quat.mul(conj(m.q), a.q) }
+    let box = grow(bounds_at(solids, here.shape, here.p, here.q), margin)
+    let tris: Vec<u32> = []
+    mesh.tree.each(box, { t => if tris.len() < 256 { tris.push(t) } })
+    tris.sort()
+    let first = s.n
+    for t in tris {
+        let k = t.to_u64()
+        let (v0, v1, v2) = (mesh.verts[mesh.index[k * 3].to_u64()], mesh.verts[mesh.index[k * 3 + 1].to_u64()], mesh.verts[mesh.index[k * 3 + 2].to_u64()])
+        let fn_ = mesh.tri_normal(k)
+        let out = if dot(fn_, sub(here.p, v0)) < 0.0 { neg(fn_) } else { fn_ }
+        let before = s.n
+        if a.shape.kind == .Ball || a.shape.kind == .Capsule {
+            let arm = if a.shape.kind == .Ball { math.Vec3.ZERO } else { rot(here.q, v3(0.0, a.shape.half.y, 0.0)) }
+            let r = a.shape.half.x
+            let spots: u64 = if a.shape.kind == .Ball { 1 } else { 3 }
+            for i in 0..spots {
+                let c = if i == 0 { sub(here.p, arm) } else if i == 1 { add(here.p, arm) } else {
+                    // Where the shaft passes nearest the triangle's middle.
+                    let g = mul(add(add(v0, v1), v2), 0.33333334)
+                    mad(sub(here.p, arm), arm, 2.0 * along(sub(here.p, arm), add(here.p, arm), g))
+                }
+                let (p, on) = near_tri(v0, v1, v2, c)
+                let l = len(sub(c, p))
+                if l - r > margin { continue }
+                let n = if l > 1.0e-6 { mul(sub(c, p), 1.0 / l) } else { out }
+                // An edge that is not a ridge belongs to the faces beside it.
+                if on != 0 && on & mesh.ridge[k] == 0 { if dot(n, out) < 0.999 { n = out; l = dot(sub(c, v0), out); if l - r > margin { continue } } }
+                one(mut s, neg(n), mad(c, n, -r), l - r)
+            }
+        } else {
+            set_tri(mut s.tri, v0, v1, v2)
+            let tri = std.mem.replace(mut s.tri, Poly {})
+            let only = if mesh.ridge[k] == 0 { Option<math.Vec3>.Some(neg(out)) } else { Option<math.Vec3>.None }
+            poly_poly(mut s, pa, here.p, here.q, tri, math.Vec3.ZERO, math.Quat.IDENTITY, margin, only)
+            if mesh.ridge[k] != 0 && s.n > before {
+                // Which edge does the push lean over? If it is not a ridge, the face answers for it.
+                let w = neg(s.out[before].n)
+                if dot(w, out) < 0.999 {
+                    let side: u8 = 0
+                    let best: f32 = -2.0
+                    for (e, a, b) in [(0u8, v0, v1), (1, v1, v2), (2, v2, v0)] { let d = dot(w, unit_or(cross(sub(b, a), fn_), math.Vec3.ZERO)); if d > best { best = d; side = e } }
+                    if mesh.ridge[k] >> side & 1 == 0 {
+                        s.n = before
+                        poly_poly(mut s, pa, here.p, here.q, tri, math.Vec3.ZERO, math.Quat.IDENTITY, margin, .Some(neg(out)))
+                    }
+                }
+            }
+            s.tri = tri
+        }
+        // Triangles that push the same way share a patch.
+        for x in before..s.n {
+            for y in first..before {
+                if dot(s.out[x].n, s.out[y].n) > 0.985 {
+                    let more = std.mem.replace(mut s.out[x].spots, [])
+                    for w in more {
+                        let fresh = true
+                        for v in s.out[y].spots { if len(sub(v.p, w.p)) < 0.004 { fresh = false } }
+                        if fresh { s.out[y].spots.push(w) }
+                    }
+                    break
+                }
+            }
+        }
+        let k2 = before
+        for x in before..s.n { if s.out[x].spots.len() > 0 { if x != k2 { s.out.swap(x, k2) }; k2 += 1 } }
+        s.n = k2
+    }
+    // The deepest patches matter; a handful is plenty.
+    while s.n - first > 4 {
+        let worst = first
+        let gap: f32 = -1.0e30
+        for x in first..s.n { let g: f32 = 1.0e30; for w in s.out[x].spots { g = fmin(g, w.gap) }; if g > gap { gap = g; worst = x } }
+        s.n -= 1
+        let last = s.n
+        s.out.swap(worst, last)
+    }
+    for x in first..s.n {
+        let n = s.out[x].n
+        thin(mut s.out[x].spots, n)
+        s.out[x].n = rot(m.q, n)
+        for w in 0..s.out[x].spots.len() { s.out[x].spots[w].p = add(m.p, rot(m.q, s.out[x].spots[w].p)) }
+    }
+}
+
+// ---- the ground
+
+/// Any shape against the half space below `y = 0`. The normal runs down, from shape to ground.
+fn on_ground(mut s: Scratch, solids: Vec<Solid>, a: Placed, margin: f32, flat: bool) {
+    s.n = 0
+    if flat { ground2(mut s, solids, a, margin); return }
+    let down = math.Vec3.NEG_Y
+    match a.shape.kind {
+        .Ball => { let gap = a.p.y - a.shape.half.x; if gap <= margin { one(mut s, down, mad(a.p, down, a.shape.half.x), gap) } }
+        .Capsule => {
+            let arm = rot(a.q, v3(0.0, a.shape.half.y, 0.0))
+            let k = open(mut s, down)
+            for c in [add(a.p, arm), sub(a.p, arm)] {
+                let gap = c.y - a.shape.half.x
+                if gap <= margin { s.out[k].spots.push(Spot { p: v3(c.x, 0.5 * gap, c.z), gap }) }
+            }
+            if s.out[k].spots.len() == 0 { s.n -= 1 }
+        }
+        .Box => {
+            let x = [axis(a.q, 0), axis(a.q, 1), axis(a.q, 2)]
+            let h = a.shape.half
+            if a.p.y - (std.f32.abs(x[0].y) * h.x + std.f32.abs(x[1].y) * h.y + std.f32.abs(x[2].y) * h.z) > margin { return }
+            face_of(mut s.inc, a.p, x, h, down)
+            rest(mut s, margin)
+        }
+        .Mesh => ()
+        _ => {
+            let q = facing(a, v3(a.p.x, 0.0, a.p.z))
+            poly_face(mut s.inc, solids[a.shape.solid.to_u64()].hull, a.p, q, unrot(q, down))
+            // A face can point down without holding the lowest corner, on a cone for one.
+            let floor: f32 = 1.0e30
+            let at = math.Vec3.ZERO
+            for v in solids[a.shape.solid.to_u64()].hull.verts { let w = add(a.p, rot(q, v)); if w.y < floor { floor = w.y; at = w } }
+            let held = false
+            for v in s.inc { if v.y < floor + 0.0005 { held = true } }
+            if !held { s.inc.push(at) }
+            rest(mut s, margin)
+        }
+    }
+}
+
+priv fn rest(mut s: Scratch, margin: f32) {
+    let k = open(mut s, math.Vec3.NEG_Y)
+    for v in s.inc { if v.y <= margin { s.out[k].spots.push(Spot { p: v3(v.x, 0.5 * v.y, v.z), gap: v.y }) } }
+    thin(mut s.out[k].spots, math.Vec3.NEG_Y)
+    if s.out[k].spots.len() == 0 { s.n -= 1 }
+}
+
+// ---- dispatch
+
+/// Whether two polyhedra are still more than `margin` apart along a direction that parted them
+/// before. Most near misses end here.
+fn parted(solids: Vec<Solid>, a: Placed, b: Placed, n: math.Vec3, margin: f32) -> bool {
+    dot(n, sub(b.p, a.p)) + lowest(solids[b.shape.solid.to_u64()].hull.wide, unrot(b.q, n)) - highest(solids[a.shape.solid.to_u64()].hull.wide, unrot(a.q, n)) > margin
+}
+
+/// Fills `s.out[0..s.n]` with everywhere `a` and `b` come within `margin` of touching. Boxes that
+/// meet something other than a box need `solid` set to their polyhedron.
+fn collide(mut s: Scratch, solids: Vec<Solid>, a: Placed, b: Placed, margin: f32, flat: bool) {
+    s.n = 0
+    s.apart = math.Vec3.ZERO
+    // Disks and spheres share a radial normal. The planar centres already
+    // have zero depth. Reject distant pairs before normalizing.
+    if a.shape.kind == .Ball && b.shape.kind == .Ball {
+        let d = sub(b.p, a.p)
+        let radii = a.shape.half.x + b.shape.half.x
+        if dot(d, d) > (radii + margin) * (radii + margin) { return }
+        let dist = len(d)
+        let n = if dist > 1.0e-7 { mul(d, 1.0 / dist) } else { math.Vec3.Y }
+        one(mut s, n, mad(a.p, n, a.shape.half.x), dist - radii)
+        return
+    }
+    if flat { collide2(mut s, solids, a, b, margin); return }
+    let (ka, kb) = (a.shape.kind, b.shape.kind)
+    if ka == .Box && kb == .Box { box_box(mut s, a, b, margin); return }
+    if ka == .Mesh && kb == .Mesh { return }
+    if ka == .Mesh { mesh_any(mut s, solids, b, solids[b.shape.solid.to_u64()].hull, a, margin); turn_round(mut s); return }
+    if kb == .Mesh { mesh_any(mut s, solids, a, solids[a.shape.solid.to_u64()].hull, b, margin); return }
+    if ka == .Ball { ball_any(mut s, solids, a, b, margin); return }
+    if kb == .Ball { ball_any(mut s, solids, b, a, margin); turn_round(mut s); return }
+    if ka == .Capsule && kb == .Capsule { capsule_capsule(mut s, a, b, margin); return }
+    if ka == .Capsule { capsule_any(mut s, solids, a, b, margin); return }
+    if kb == .Capsule { capsule_any(mut s, solids, b, a, margin); turn_round(mut s); return }
+    let on_b = near(solids, b.shape, unrot(b.q, sub(a.p, b.p)))
+    let on_a = near(solids, a.shape, unrot(a.q, sub(b.p, a.p)))
+    let qa = facing(a, add(b.p, rot(b.q, on_b.p)))
+    let qb = facing(b, add(a.p, rot(a.q, on_a.p)))
+    poly_poly(mut s, solids[a.shape.solid.to_u64()].hull, a.p, qa, solids[b.shape.solid.to_u64()].hull, b.p, qb, margin, .None)
+}
+
+priv fn turn_round(mut s: Scratch) { for i in 0..s.n { s.out[i].n = neg(s.out[i].n) } }

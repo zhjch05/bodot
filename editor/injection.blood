@@ -1,0 +1,81 @@
+/// Runtime primitives used by IntoSystem. Writable column handles are owned
+/// locally during the loop. Shared views stay borrowed from the query.
+namespace bodot
+
+pub struct Context {
+    pub commands: engine.Commands,
+    pub local: resources.State,
+    pub state: resources.State,
+}
+
+pub fn take_context(mut q: Query) -> Context {
+    Context {
+        commands: std.mem.replace(mut q.commands, engine.Commands.new()),
+        local: std.mem.replace(mut q.local, resources.State.new()),
+        state: std.mem.replace(mut q.state.data, resources.State.new()),
+    }
+}
+
+pub fn put_context(mut q: Query, mut ctx: Context) {
+    q.commands = std.mem.replace(mut ctx.commands, engine.Commands.new())
+    q.local = std.mem.replace(mut ctx.local, resources.State.new())
+    q.state.data = std.mem.replace(mut ctx.state, resources.State.new())
+}
+
+pub fn begin_rows(mut q: Query, commands: bool, state: bool, once: bool, name: str) {
+    if q.action == .Inspect { q.system_name = name.clone() }
+    q.injected = true
+    q.calls += 1
+    q.deferred = commands
+    q.once_only = once
+    q.exclusive = q.grouped || state && q.resource_reads.len() == 0 && q.resource_writes.len() == 0 && !q.has_local
+    q.resource = state
+}
+
+pub fn running(q: Query) -> bool { q.action == .Worker || q.action == .Serial }
+
+pub fn source_table(q: Query) -> view engine.Table {
+    if q.action == .Worker { q.source } else { q.table }
+}
+
+pub fn row_count(q: Query) -> u64 { source_table(q).head.ids.len() }
+pub fn entity_at(q: Query, i: u64) -> ecs.Entity { source_table(q).head.ids.all()[i] }
+
+priv fn declare_access<C: std.Storable, S: Source<C>>(mut q: Query, write: bool) {
+    if q.action == .Inspect {
+        let bit = mask(Source.name<S>())
+        if bit == 0 || ((q.reads | q.writes) & bit) != 0 { q.invalid = true }
+        if write { q.writes = q.writes | bit } else { q.reads = q.reads | bit; q.last_read = bit }
+    } else if q.action == .Probe && !write {
+        let stamp = Source.column<S>(q.source).stamp()
+        probe_stamp(mut q, stamp)
+    } else if write && (q.action == .Extract || q.action == .Restore) {
+        exchange<C, S>(mut q)
+    }
+}
+
+pub fn builtin_access<C: engine.Component + std.Storable>(mut q: Query, write: bool) {
+    declare_access<C, Builtin<C>>(mut q, write)
+}
+pub fn builtin_view<C: engine.Component>(q: Query) -> [C] { engine.Component.column<C>(source_table(q)).all() }
+pub fn builtin_swap<C: engine.Component>(mut q: Query, mut col: ecs.Col<C>) { engine.Component.swap(mut q.table, mut col) }
+
+pub fn resource_access(mut q: Query, path: str, write: bool, local: bool) {
+    if q.action != .Inspect { return }
+    if local { q.has_local = true; return }
+    if resources.overlaps(q.resource_reads, path) || resources.overlaps(q.resource_writes, path) { q.invalid = true; return }
+    if write { q.resource_writes.push(path.clone()) }
+    else { q.resource_reads.push(path.clone()) }
+}
+
+fn probe_stamp(mut q: Query, stamp: u64) {
+    if q.probed == 0 { q.stamp = stamp }
+    else if q.probed > q.cursors.len() { q.cursors.push(stamp); q.dirty = true }
+    else if q.cursors[q.probed - 1] != stamp { q.cursors[q.probed - 1] = stamp; q.dirty = true }
+    q.probed += 1
+}
+
+/// Build qualified paths once during installation, never on a row or probe.
+pub fn field_access<T: resources.Key>(mut q: Query, field: str, write: bool) {
+    if q.action == .Inspect { resource_access(mut q, resources.field_key<T>(field), write, false) }
+}

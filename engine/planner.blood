@@ -1,0 +1,215 @@
+/// A small offline planner: plain English in, command lines out. It is pattern matching, not a
+/// language model. It keeps the agent panel useful with no network, and a real model plugs into the
+/// same seam by returning the same lines.
+namespace engine
+
+pub struct Plan { pub summary: str, pub lines: Vec<str> }
+
+priv struct Words { priv all: Vec<str> }
+
+priv fn has(w: Words, any: Vec<str>) -> bool {
+    for a in w.all { for b in any { if a == b { return true } } }
+    false
+}
+
+priv fn split_words(text: str) -> Words {
+    let low = std.text.lower(text)
+    let out: Vec<str> = []
+    for raw in low.replace(",", " ").replace(".", " ").replace("!", " ").replace("?", " ").replace("-", " ").split(" ") {
+        if raw.len > 0 { out.push(raw.clone()) }
+    }
+    Words { all: out }
+}
+
+priv const COLORS: [(str, str); 15] = [
+    ("red", "#e5322d"), ("orange", "#ff8a1f"), ("yellow", "#ffd02e"), ("green", "#3ac45a"), ("teal", "#17b8a6"),
+    ("cyan", "#2fd6f5"), ("blue", "#2f6bff"), ("purple", "#8b4dff"), ("violet", "#8b4dff"), ("pink", "#ff5fa8"),
+    ("magenta", "#ff2fd0"), ("white", "#f4f4f4"), ("black", "#0b0b0d"), ("grey", "#808080"), ("gray", "#808080"),
+]
+
+/// ` material.*` assignments for the look the words describe; empty when they describe none.
+priv fn look(w: Words) -> str {
+    let out = ""
+    for (name, hex) in COLORS { if has(w, [name.clone()]) { out = " material.color=$hex"; break } }
+    if has(w, ["gold", "golden"]) { out = " material.color=#ffc356 material.metallic=1 material.roughness=0.22" }
+    else if has(w, ["copper", "bronze"]) { out = " material.color=#e08a5a material.metallic=1 material.roughness=0.28" }
+    else if has(w, ["chrome", "mirror", "silver"]) { out = " material.color=#eeeeee material.metallic=1 material.roughness=0.05" }
+    else if has(w, ["metal", "metallic", "steel"]) { out = (if out == "" { " material.color=#b8bcc4" } else { out }).concat(" material.metallic=1 material.roughness=0.25") }
+    if has(w, ["shiny", "glossy", "polished"]) { out = out.concat(" material.roughness=0.08") }
+    if has(w, ["matte", "rough", "chalky"]) { out = out.concat(" material.roughness=0.9 material.metallic=0") }
+    if has(w, ["glowing", "glow", "neon", "emissive", "luminous"]) { out = out.concat(" material.emissive=6") }
+    out
+}
+
+priv fn number_in(w: Words) -> Option<u64> {
+    let names: [str; 13] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+    for a in w.all {
+        if a.byte(0) >= '0' && a.byte(0) <= '9' {
+            let n = try { std.text.parse_u64(a)? } catch { _ => 0 }
+            if n > 0 { return .Some(n) }
+        }
+        for i in 1..13 { if a == names[i] { return .Some(i) } }
+        if a == "dozen" { return .Some(12) }
+        if a == "hundred" { return .Some(100) }
+        if a == "couple" { return .Some(2) }
+        if a == "few" || a == "some" { return .Some(5) }
+    }
+    .None
+}
+
+priv fn shape_in(w: Words) -> Option<str> {
+    let map: [(str, str); 20] = [
+        ("cube", "cube"), ("cubes", "cube"), ("box", "cube"), ("boxes", "cube"), ("block", "cube"), ("blocks", "cube"), ("crate", "cube"), ("crates", "cube"),
+        ("sphere", "sphere"), ("spheres", "sphere"), ("ball", "sphere"), ("balls", "sphere"), ("orb", "sphere"), ("orbs", "sphere"),
+        ("cylinder", "cylinder"), ("cylinders", "cylinder"), ("torus", "torus"), ("rings", "torus"), ("cone", "cone"), ("cones", "cone"),
+    ]
+    for (word, shape) in map { if has(w, [word.clone()]) { return .Some(shape.clone()) } }
+    if has(w, ["donut", "donuts", "toruses", "tori"]) { return .Some("torus") }
+    if has(w, ["pillar", "pillars", "column", "columns"]) { return .Some("cylinder") }
+    .None
+}
+
+/// Two-decimal text for generated coordinates.
+priv fn f2(x: f32) -> str { std.text.fmt_f32_fixed(x, 2) }
+
+priv fn at(x: f32, y: f32, z: f32) -> str { " transform.position=(${f2(x)}, ${f2(y)}, ${f2(z)})" }
+
+/// Deterministic noise in 0..1, so the same request always builds the same scene.
+@overflow(wrap) pub fn noise(seed: u64) -> f32 {
+    let x = (seed + 1) * 0x9e37_79b9_7f4a_7c15
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    ((x ^ x >> 31) >> 40).to_f32() / 16777216.0
+}
+
+/// Position of item `i` of `n` in the arrangement the words ask for. `focus` is its centre.
+priv fn arrange(w: Words, i: u64, n: u64, focus: math.Vec3) -> math.Vec3 {
+    let k = i.to_f32()
+    let c = n.to_f32()
+    let p = if has(w, ["circle", "ring", "circular"]) {
+        let a = k / c * 6.2831853
+        let r = std.f32.max(2.0, c * 0.24)
+        math.Vec3.new(std.f32.cos(a) * r, 0.6, std.f32.sin(a) * r)
+    } else if has(w, ["spiral", "helix"]) {
+        let a = k * 0.6
+        math.Vec3.new(std.f32.cos(a) * 2.6, 0.6 + k * 0.28, std.f32.sin(a) * 2.6)
+    } else if has(w, ["stack", "tower", "stacked"]) {
+        math.Vec3.new(0.0, 0.5 + k, 0.0)
+    } else if has(w, ["wall"]) {
+        let side = std.f32.ceil(std.f32.sqrt(c * 1.6)).to_u64()
+        math.Vec3.new((i % side).to_f32() * 1.04 - side.to_f32() * 0.5, 0.5 + (i / side).to_f32() * 1.04, 0.0)
+    } else if has(w, ["random", "randomly", "scatter", "scattered", "rain", "raining", "drop", "falling", "fall"]) {
+        let high = if has(w, ["rain", "raining", "drop", "falling", "fall", "physics"]) { 6.0 + noise(i * 3 + 1) * 8.0 } else { 0.6 }
+        math.Vec3.new((noise(i * 3) - 0.5) * 10.0, high, (noise(i * 3 + 2) - 0.5) * 10.0)
+    } else if n > 6 || has(w, ["grid"]) {
+        let side = std.f32.ceil(std.f32.sqrt(c)).to_u64()
+        math.Vec3.new(((i % side).to_f32() - (side - 1).to_f32() * 0.5) * 1.6, 0.6, ((i / side).to_f32() - (side - 1).to_f32() * 0.5) * 1.6)
+    } else {
+        math.Vec3.new((k - (c - 1.0) * 0.5) * 1.6, 0.6, 0.0)
+    }
+    math.Vec3.add(p, focus)
+}
+
+/// What a change applies to: the named shape, everything, or the selection.
+priv fn target_of(w: Words, sel: Vec<ecs.Entity>) -> str {
+    if has(w, ["it", "this", "them", "these", "selected", "selection"]) && sel.len() > 0 { return "sel" }
+    if has(w, ["light", "lights", "lamps"]) { return "with:light" }
+    if shape_in(w) is .Some(s) { return "shape:$s" }
+    if has(w, ["everything", "all"]) { return "with:material" }
+    if sel.len() > 0 { "sel" } else { "" }
+}
+
+/// Lighting moods, as edits to whatever holds the sun and sky.
+priv fn mood(w: Words) -> Option<Plan> {
+    if has(w, ["night", "midnight", "moonlight"]) {
+        return .Some(Plan { summary: "Moonlit night: dim cool sun, dark sky, stars, more bloom", lines: [
+            "set with:sun sun.color=#8fb0ff sun.intensity=0.35 transform.rotation=(-38, 40, 0)",
+            "set with:env env.zenith=(0.004, 0.007, 0.02) env.horizon=(0.02, 0.03, 0.06) env.ground=(0.01, 0.01, 0.015) env.ambient=0.9 env.exposure=1.5 env.bloom=0.3 env.stars=1",
+        ] })
+    }
+    if has(w, ["sunset", "dusk", "golden"]) && !has(w, ["sphere", "cube", "ball", "torus"]) {
+        return .Some(Plan { summary: "Sunset: low warm sun, orange horizon, light haze", lines: [
+            "set with:sun sun.color=#ff9a55 sun.intensity=5 transform.rotation=(-9, 58, 0)",
+            "set with:env env.zenith=(0.09, 0.12, 0.32) env.horizon=(0.95, 0.42, 0.18) env.ground=(0.10, 0.07, 0.07) env.ambient=0.8 env.exposure=1 env.fog=0.009 env.bloom=0.2 env.stars=0.15",
+        ] })
+    }
+    if has(w, ["noon", "day", "daylight", "daytime", "morning", "sunny"]) {
+        return .Some(Plan { summary: "Clear day: high neutral sun, blue sky", lines: [
+            "set with:sun sun.color=(1, 0.94, 0.86) sun.intensity=4 transform.rotation=(-48, 35, 0)",
+            "set with:env env.zenith=(0.10, 0.22, 0.50) env.horizon=(0.50, 0.60, 0.74) env.ground=(0.16, 0.15, 0.15) env.ambient=0.8 env.exposure=1 env.fog=0.004 env.bloom=0.12 env.stars=0",
+        ] })
+    }
+    .None
+}
+
+/// Plans `text` against the scene. An empty `lines` means it was not understood, and `summary` says
+/// what is.
+pub fn plan(sel: Vec<ecs.Entity>, focus: math.Vec3, text: str) -> Plan {
+    let w = split_words(text)
+    if mood(w) is .Some(p) { return p }
+    if has(w, ["gravity", "weightless"]) {
+        let g = if has(w, ["no", "zero", "off", "without", "weightless"]) { "0" } else if has(w, ["low", "moon", "lunar", "weak"]) { "1.62" } else if has(w, ["high", "strong", "heavy", "double"]) { "19.6" } else { "9.81" }
+        return Plan { summary: "Gravity of $g m/s²", lines: ["set with:env rules.gravity=$g"] }
+    }
+    let target = target_of(w, sel)
+    if has(w, ["delete", "remove", "clear", "erase"]) && target != "" {
+        return Plan { summary: "Delete $target", lines: ["delete $target"] }
+    }
+    let creating = has(w, ["add", "create", "spawn", "build", "place", "put", "drop", "scatter", "rain", "generate"])
+        || (shape_in(w) is .Some(_) || has(w, ["light"])) && number_in(w) is .Some(_)
+    if creating {
+        let n = std.num.min(number_in(w) ?? (if has(w, ["tower", "wall", "circle", "ring", "grid", "spiral"]) { 12 } else { 1 }), 2000)
+        let lines: Vec<str> = []
+        let style = look(w)
+        if has(w, ["light", "lights", "lamp", "lamps"]) {
+            let tint = if style == "" { " light.color=#ffd7a8" } else { style.replace("material.color", "light.color").replace(" material.emissive=6", "") }
+            for i in 0..n {
+                let p = arrange(w, i, n, focus)
+                lines.push("spawn \"Light ${i + 1}\"$tint light.intensity=30${at(p.x, p.y + 2.0, p.z)}")
+            }
+            return Plan { summary: "Add $n light${if n == 1 { "" } else { "s" }}", lines }
+        }
+        let shape = shape_in(w) ?? "cube"
+        let falls = has(w, ["physics", "rain", "raining", "drop", "falling", "fall", "bouncy", "bouncing"])
+        let piled = has(w, ["stack", "tower", "stacked", "wall"])
+        let extra = if falls || has(w, ["crate", "crates", "knock", "heavy", "solid"]) { " body" } else { "" }
+        if has(w, ["heavy"]) { extra = extra.concat(" body.mass=20") }
+        if has(w, ["slippery", "icy"]) { extra = extra.concat(" body.friction=0.02") }
+        if has(w, ["spinning", "spin", "rotating"]) { extra = extra.concat(" spin") }
+        if has(w, ["bouncy", "bouncing"]) { extra = extra.concat(" body.bounce=0.85") }
+        for i in 0..n {
+            let p = arrange(w, i, n, focus)
+            let paint = if style == "" { rainbow(i) } else { style.clone() }
+            let size = if falls && !piled { " transform.scale=${f2(0.5 + noise(i + 77) * 0.5)}" } else { "" }
+            lines.push("spawn \"${title(shape)} ${i + 1}\" mesh.shape=$shape$paint$extra$size${at(p.x, p.y, p.z)}")
+        }
+        return Plan { summary: "Add $n $shape${if n == 1 { "" } else { "s" }}", lines }
+    }
+    if target != "" {
+        let lines: Vec<str> = []
+        let style = look(w)
+        if style != "" {
+            lines.push(if target == "with:light" { "set $target${style.replace("material.color", "light.color")}" } else { "set $target$style" })
+        }
+        if has(w, ["bigger", "larger", "double", "huge"]) { lines.push("set $target transform.scale*=1.6") }
+        if has(w, ["smaller", "tiny", "half", "shrink"]) { lines.push("set $target transform.scale*=0.6") }
+        if has(w, ["raise", "higher", "up", "lift"]) { lines.push("set $target transform.position+=(0, 1.5, 0)") }
+        if has(w, ["lower", "down"]) { lines.push("set $target transform.position+=(0, -1, 0)") }
+        if has(w, ["stop", "still", "freeze"]) { lines.push("drop $target spin orbit body") }
+        else if has(w, ["spin", "rotate", "rotating", "spinning", "turn"]) && style == "" { lines.push("add $target spin") }
+        else if has(w, ["orbit", "circle"]) { lines.push("add $target orbit") }
+        else if has(w, ["fall", "physics", "drop"]) { lines.push("add $target body") }
+        if has(w, ["brighter"]) { lines.push(if target == "with:light" { "set $target light.intensity*=2" } else { "set $target material.emissive+=3" }) }
+        if has(w, ["dimmer", "darker"]) && target == "with:light" { lines.push("set $target light.intensity*=0.5") }
+        if lines.len() > 0 { return Plan { summary: "Change $target", lines } }
+    }
+    Plan { summary: "I did not understand that. Try \"add 12 gold spheres in a circle\" or \"make it night\".", lines: [] }
+}
+
+priv fn title(s: str) -> str { std.text.upper(s[0..1].clone()).concat(s[1..s.len]) }
+
+/// A pleasing colour for item `i` when the request names none.
+priv fn rainbow(i: u64) -> str {
+    let (_n, hex) = COLORS[(i * 4 + 6) % 11]
+    " material.color=$hex material.roughness=0.35"
+}

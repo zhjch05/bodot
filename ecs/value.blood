@@ -1,0 +1,247 @@
+/// Reflected values: the one representation shared by the inspector, scene files, undo and agents.
+namespace ecs
+
+/// What a field holds, and therefore which editor widget and text syntax it gets.
+@derive(Copy, Eq)
+pub enum Kind { Float, Int, Bool, Text, Vec3, Color, Angles, Link, Pick }
+
+pub enum Value {
+    /// No such field, or not now.
+    Absent,
+    Float { v: f32 },
+    Int { v: u32 },
+    Bool { v: bool },
+    Text { v: str },
+    Vec3 { v: math.Vec3 },
+    /// Another entity, by its full handle, so it never comes to mean whatever reuses the slot.
+    Link { e: Entity },
+    /// A variant of an enum by name, with the settings it carries. Written with no `parts`, a new
+    /// variant starts from its defaults.
+    Pick { name: str, parts: Vec<Value> },
+}
+
+/// One reflected field: its name, widget kind and the range a slider or agent must respect.
+pub struct Field {
+    pub name: str,
+    pub kind: Kind,
+    pub min: f32,
+    pub max: f32,
+    pub doc: str,
+    /// For `Pick`: the variants, in file spelling. The first one is the default.
+    pub choices: Vec<str> = [],
+    /// A setting of one variant: which one, or "" for a field that is always there.
+    pub when: str = "",
+    /// What such a setting starts as.
+    pub base: Option<Value> = .None,
+}
+
+/// A type that can sit in a component field.
+///
+/// Derive it for an enum whose variants hold nothing or one struct with `Reflect` and `Default`:
+///
+///     @derive(Copy, ecs.Prop)
+///     pub enum Form { Auto, Box(Box), Ball(Ball) }
+///
+/// Put such a field last in its component. The settings of the active variant then follow it as
+/// fields of the component, and those of the others do not exist.
+@deriver(ecs.derive_prop, uses: [ecs.Value, ecs.pick_kind, ecs.Reflect, std.Default, ecs.parts_of, ecs.join, ecs.read_all, ecs.filled, ecs.takes, ecs.with_part, ecs.is_pick, ecs.nothing, ecs.count_of])
+pub trait Prop {
+    fn kind() -> Kind
+    fn read(v: Self) -> Value
+    /// Writes `x` into `v`; `false` when the value has the wrong kind.
+    fn write(mut v: Self, x: Value) -> bool
+    fn choices() -> Vec<str>
+    /// Settings of every variant, one after another.
+    fn parts() -> Vec<Field>
+    /// Setting `at` of `parts`, or `Absent` when its variant is not the active one.
+    fn part(v: Self, at: u64) -> Value
+    fn put_part(mut v: Self, at: u64, x: Value) -> bool
+}
+
+impl Prop for f32 {
+    fn kind() -> Kind { .Float }
+    fn read(v: f32) -> Value { .Float { v } }
+    fn write(mut v: f32, x: Value) -> bool {
+        match x {
+            .Float { v: f } => { v = f; true }
+            .Int { v: i } => { v = i.to_f32(); true }
+            _ => false
+        }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: f32, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: f32, _at: u64, _x: Value) -> bool { false }
+}
+
+impl Prop for u32 {
+    fn kind() -> Kind { .Int }
+    fn read(v: u32) -> Value { .Int { v } }
+    fn write(mut v: u32, x: Value) -> bool {
+        match x {
+            .Int { v: i } => { v = i; true }
+            .Float { v: f } => { v = f.to_u32(); true }
+            _ => false
+        }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: u32, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: u32, _at: u64, _x: Value) -> bool { false }
+}
+
+impl Prop for bool {
+    fn kind() -> Kind { .Bool }
+    fn read(v: bool) -> Value { .Bool { v } }
+    fn write(mut v: bool, x: Value) -> bool {
+        if x is .Bool { v: b } { v = b; true } else { false }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: bool, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: bool, _at: u64, _x: Value) -> bool { false }
+}
+
+impl Prop for str {
+    fn kind() -> Kind { .Text }
+    fn read(v: str) -> Value { .Text { v: v.clone() } }
+    fn write(mut v: str, x: Value) -> bool {
+        if x is .Text { v: s } { v = s.clone(); true } else { false }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: str, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: str, _at: u64, _x: Value) -> bool { false }
+}
+
+impl Prop for math.Vec3 {
+    fn kind() -> Kind { .Vec3 }
+    fn read(v: math.Vec3) -> Value { .Vec3 { v } }
+    fn write(mut v: math.Vec3, x: Value) -> bool {
+        match x {
+            .Vec3 { v: a } => { v = a; true }
+            .Float { v: f } => { v = math.Vec3.splat(f); true }
+            _ => false
+        }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: math.Vec3, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: math.Vec3, _at: u64, _x: Value) -> bool { false }
+}
+
+impl Prop for Entity {
+    fn kind() -> Kind { .Link }
+    fn read(v: Entity) -> Value { .Link { e: v } }
+    fn write(mut v: Entity, x: Value) -> bool {
+        if x is .Link { e } { v = e; true } else { false }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: Entity, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: Entity, _at: u64, _x: Value) -> bool { false }
+}
+
+/// Intrinsic XYZ Euler angles in radians; the inverse of `from_euler(.Xyz, ..)`.
+pub fn euler_xyz(q: math.Quat) -> math.Vec3 {
+    let m = math.Mat3.from_quat(q)
+    let sy = std.f32.max(-1.0, std.f32.min(1.0, m.z_axis.x))
+    let y = std.f32.asin(sy)
+    if std.f32.abs(sy) > 0.99999 {
+        // Gimbal lock: X and Z turn about the same axis, so give it all to X.
+        return math.Vec3.new(std.f32.atan2(m.y_axis.z, m.y_axis.y), y, 0.0)
+    }
+    math.Vec3.new(std.f32.atan2(-m.z_axis.y, m.z_axis.z), y, std.f32.atan2(-m.y_axis.x, m.x_axis.x))
+}
+
+/// Rotations are edited, saved and spoken about as XYZ Euler degrees; the ECS stores the quaternion.
+impl Prop for math.Quat {
+    fn kind() -> Kind { .Angles }
+    fn read(v: math.Quat) -> Value {
+        let e = euler_xyz(v)
+        .Vec3 { v: math.Vec3.scale(e, 57.29578) }
+    }
+    fn write(mut v: math.Quat, x: Value) -> bool {
+        if x is .Vec3 { v: d } {
+            let r = math.Vec3.scale(d, 0.017453292)
+            v = math.Quat.from_euler(.Xyz, r.x, r.y, r.z)
+            true
+        } else { false }
+    }
+    fn choices() -> Vec<str> { [] }
+    fn parts() -> Vec<Field> { [] }
+    fn part(_v: math.Quat, _at: u64) -> Value { .Absent }
+    fn put_part(mut _v: math.Quat, _at: u64, _x: Value) -> bool { false }
+}
+
+/// Scene-file spelling of a value; `parse` reads it back.
+pub fn show(x: Value) -> str {
+    match x {
+        .Float { v } => "$v",
+        .Int { v } => "$v",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Text { v } => quote(v),
+        .Vec3 { v } => "(${v.x}, ${v.y}, ${v.z})",
+        .Link { e } => if e == NONE { "none" } else { "#${e.ix}" },
+        .Pick { name, .. } => name.clone(),
+        .Absent => "",
+    }
+}
+
+/// `t` as a whole number that fits, when it is only digits.
+priv fn whole(t: str) -> Option<u32> {
+    if t.len == 0 || t.len > 10 { return .None }
+    let n: u64 = 0
+    for i in 0..t.len {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > 0xffffffff { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn parse_f32(s: str) -> Option<f32> {
+    try { .Some(std.num.parse_f64(s.trim())?.to_f32()) } catch { _ => .None }
+}
+
+/// Parses `text` as a value of `kind`. A link needs a world to look in, so only `none` works here.
+pub fn parse(kind: Kind, text: str) -> Option<Value> {
+    let t = text.trim()
+    match kind {
+        .Float => if parse_f32(t) is .Some(v) { .Some(.Float { v }) } else { .None },
+        // Whole numbers first: a mask has more digits than an f32 keeps.
+        .Int => if whole(t) is .Some(n) { .Some(.Int { v: n }) } else if parse_f32(t) is .Some(v) { .Some(.Int { v: v.to_u32() }) } else { .None },
+        .Bool => if t == "true" { .Some(.Bool { v: true }) } else if t == "false" { .Some(.Bool { v: false }) } else { .None },
+        .Text => .Some(.Text { v: unquote(t) }),
+        .Link => if t == "none" { .Some(.Link { e: NONE }) } else { .None },
+        .Pick => if t.len > 0 { .Some(.Pick { name: t.clone(), parts: [] }) } else { .None },
+        .Vec3 | .Color | .Angles => {
+            let inner = t.replace("(", "").replace(")", "").replace(",", " ")
+            let xs: Vec<f32> = []
+            for part in inner.split(" ") {
+                if part.len == 0 { continue }
+                let .Some(f) = parse_f32(part) else { return .None }
+                xs.push(f)
+            }
+            if xs.len() == 3 { .Some(.Vec3 { v: math.Vec3.new(xs[0], xs[1], xs[2]) }) }
+            else if xs.len() == 1 { .Some(.Vec3 { v: math.Vec3.splat(xs[0]) }) }
+            else { .None }
+        }
+    }
+}
+
+/// Tagged literals keep legacy paths (including backslashes and percent signs)
+/// unchanged. A literal percent is decoded last to prevent double unescaping.
+pub fn quote(s: str) -> str {
+    if s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        return "@\"".concat(s.replace("%","%25").replace("\"","%22").replace("\n","%0A").replace("\r","%0D")).concat("\"")
+    }
+    "\"".concat(s).concat("\"")
+}
+
+pub fn unquote(s: str) -> str {
+    if s.starts_with("@\"") && s.ends_with("\"") && s.len >= 3 {
+        return s[2..s.len - 1].clone().replace("%0D","\r").replace("%0A","\n").replace("%22","\"").replace("%25","%")
+    }
+    s.trim_matches("\"").clone()
+}

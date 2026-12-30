@@ -1,0 +1,253 @@
+/// The world: entity slots plus archetype tables.
+namespace ecs
+
+/// Where a live entity's row is.
+@derive(Copy, Eq)
+pub struct Loc { pub table: u32, pub row: u32 }
+
+@derive(Copy)
+priv struct Slot { priv gen: u32, priv table: u32, priv row: u32 }
+
+pub struct World<T: Table + std.Storable> {
+    pub tables: Vec<T>,
+    pub document: Document = Document {},
+    pub library: Map<str, str> = Map.new<str, str>(),
+    priv slots: Vec<Slot>,
+    pub schema: Vec<Description> = [],
+    pub picks: Membership = Membership {},
+    priv scratch: Vec<Sparse> = [],
+    priv pool_slots: Map<str, u64> = Map.new<str, u64>(),
+    priv pools: Vec<Pool> = [],
+    priv plans: Vec<Plan> = [],
+    pub state: GameState = GameState {},
+    priv free: Vec<u32>,
+    priv index: Map<u64, u32>,
+    priv live: u64,
+    /// Bumped by every structural or reflected change; caches compare against it.
+    pub tick: u64,
+    /// Stamp of the last time any entity came, went or changed tables.
+    pub moved: u64,
+}
+
+pub fn World.new<T: Table + std.Storable>() -> World<T> {
+    World<T> { tables: [], slots: [], free: [], index: Map.new<u64, u32>(), live: 0, tick: 1, moved: 0 }
+}
+
+pub fn World.len<T: Table + std.Storable>(w: World<T>) -> u64 { w.live }
+
+@inline pub fn World.find<T: Table + std.Storable>(w: World<T>, e: Entity) -> Option<Loc> {
+    let i = e.ix.to_u64()
+    if i >= w.slots.len() { return .None }
+    let s = w.slots[i]
+    if s.gen != e.gen || s.gen & 1 == 0 { .None } else { .Some(Loc { table: s.table, row: s.row }) }
+}
+
+pub fn World.alive<T: Table + std.Storable>(w: World<T>, e: Entity) -> bool { w.find(e) is .Some(_) }
+
+/// Live entity in slot `ix`, whatever its generation. Scene files and agents name entities by slot.
+pub fn World.at<T: Table + std.Storable>(w: World<T>, ix: u32) -> Option<Entity> {
+    let i = ix.to_u64()
+    if i < w.slots.len() && w.slots[i].gen & 1 == 1 { .Some(Entity { ix, gen: w.slots[i].gen }) } else { .None }
+}
+
+/// What `#ix` means in text: the entity living there, or else the one that would come next, so a
+/// file can mention an entity before the line that makes it.
+pub fn World.handle<T: Table + std.Storable>(w: World<T>, ix: u32) -> Entity {
+    let i = ix.to_u64()
+    if i >= w.slots.len() { return Entity { ix, gen: 1 } }
+    let g = w.slots[i].gen
+    Entity { ix, gen: if g & 1 == 1 { g } else { g + 1 } }
+}
+
+/// Compatibility view for existing built-in mask operations.
+pub fn World.mask<T: Table + std.Storable>(w: World<T>, e: Entity) -> u64 {
+    let .Some(l)=w.find(e) else { return 0 }
+    let mask=Table.head(w.tables[l.table.to_u64()]).mask
+    for i in 0..w.schema.len() {
+        let bit=Table.comp_count<T>()+i
+        if bit>=64 { break }
+        if w.has(e,bit) { mask |= 1u64<<bit }
+    }
+    mask
+}
+
+pub fn World.has<T: Table + std.Storable>(w:World<T>,e:Entity,bit:u64) -> bool {
+    let .Some(l)=w.find(e) else { return false }
+    if bit<Table.comp_count<T>() { return Table.head(w.tables[l.table.to_u64()]).has(bit) }
+    let i=bit-Table.comp_count<T>()
+    if i>=w.schema.len() { return false }
+    let k=pool_index(w,w.schema[i].path)
+    k<w.pools.len() && w.pools[k].rows.contains(e.ix)
+}
+
+pub fn World.members<T: Table + std.Storable>(w:World<T>,e:Entity) -> Membership {
+    let .Some(l)=w.find(e) else { return Membership {} }
+    let head=Table.head(w.tables[l.table.to_u64()])
+    let bits=Membership { low:head.mask,extra:head.extra.clone() }
+    runtime_members(w,e,mut bits)
+    move bits
+}
+
+priv fn table_for<T: Table + std.Storable>(mut w: World<T>, mask: Membership) -> u64 {
+    if mask.extra.len()==0 {
+        if w.index.get_view(mask.low) is .Some(i) { return i.to_u64() }
+    } else {
+        for k in 0..w.tables.len() {
+            let head=Table.head(w.tables[k])
+            if head.mask==mask.low && head.extra.len()==mask.extra.len() {
+                let same=true
+                for j in 0..mask.extra.len() { if head.extra[j]!=mask.extra[j] { same=false; break } }
+                if same { return k }
+            }
+        }
+    }
+    let i = w.tables.len()
+    w.tables.push(Table.make<T>(mask.low))
+    if mask.extra.len()==0 { w.index.insert(mask.low, i.to_u32()) }
+    else { Table.extend(mut w.tables[i],mask) }
+    i
+}
+
+priv fn place<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: Membership) {
+    let dense = split_mask(mut w, e, mask)
+    let t = table_for(mut w, dense)
+    let row = Table.head(w.tables[t]).ids.len()
+    Table.push_row(mut w.tables[t], e)
+    w.slots[e.ix.to_u64()] = Slot { gen: e.gen, table: t.to_u32(), row: row.to_u32() }
+    w.live += 1
+    w.tick += 1
+    w.moved = Table.head(w.tables[t]).ids.at
+}
+
+/// Creates an entity with default values for every component in `mask`.
+pub fn World.spawn<T: Table + std.Storable>(mut w: World<T>, mask: u64) -> Entity {
+    let members=Membership { low:mask }
+    w.spawn_members(members)
+}
+
+pub fn World.spawn_members<T: Table + std.Storable>(mut w: World<T>, mask: Membership) -> Entity {
+    let e = if w.free.len() > 0 {
+        let ix = w.free[w.free.len() - 1]
+        w.free.truncate(w.free.len() - 1)
+        Entity { ix, gen: w.slots[ix.to_u64()].gen + 1 }
+    } else {
+        w.slots.push(Slot { gen: 0, table: 0, row: 0 })
+        Entity { ix: (w.slots.len() - 1).to_u32(), gen: 1 }
+    }
+    place(mut w, e, mask)
+    e
+}
+
+/// Brings back a despawned entity under its old handle, so undo keeps every reference valid.
+/// `false` when the slot is occupied.
+pub fn World.revive<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: u64) -> bool {
+    let members=Membership { low:mask }
+    w.revive_members(e, members)
+}
+
+pub fn World.revive_members<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: Membership) -> bool {
+    let i = e.ix.to_u64()
+    while w.slots.len() <= i {
+        w.free.push(w.slots.len().to_u32())
+        w.slots.push(Slot { gen: 0, table: 0, row: 0 })
+    }
+    if w.slots[i].gen & 1 == 1 || e.gen & 1 == 0 { return false }
+    for k in 0..w.free.len() {
+        if w.free[k] == e.ix { let _ = take_row(mut w.free, k); break }
+    }
+    place(mut w, e, mask)
+    true
+}
+
+/// The row that `swap_remove` moved into the hole needs its slot patched.
+priv fn patch<T: Table + std.Storable>(mut w: World<T>, moved: Entity, row: u32) {
+    if moved != NONE { w.slots[moved.ix.to_u64()].row = row }
+}
+
+pub fn World.despawn<T: Table + std.Storable>(mut w: World<T>, e: Entity) -> bool {
+    let .Some(l) = w.find(e) else { return false }
+    let moved = Table.drop_row(mut w.tables[l.table.to_u64()], l.row.to_u64())
+    patch(mut w, moved, l.row)
+    for i in 0..w.pools.len() { let _ = w.pools[i].rows.remove(e.ix) }
+    w.slots[e.ix.to_u64()].gen = e.gen + 1
+    w.free.push(e.ix)
+    w.live -= 1
+    w.tick += 1
+    w.moved = Table.head(w.tables[l.table.to_u64()]).ids.at
+    true
+}
+
+/// Moves `e` to the table for `mask`, keeping shared components.
+pub fn World.remask<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: u64) -> bool {
+    let members=w.members(e)
+    members.low=mask
+    w.remask_members(e, members)
+}
+
+pub fn World.remask_members<T: Table + std.Storable>(mut w: World<T>, e: Entity, mask: Membership) -> bool {
+    let .Some(l) = w.find(e) else { return false }
+    let from = l.table.to_u64()
+    let dense = split_mask(mut w, e, mask)
+    let to = table_for(mut w, dense)
+    if to == from { return true }
+    let row = Table.head(w.tables[to]).ids.len()
+    // Two tables are written at once, so lift the source out of the vector meanwhile. An empty
+    // table owns no heap memory, which makes the placeholder free.
+    let src = std.mem.replace(mut w.tables[from], Table.make<T>(0))
+    let moved = Table.move_row(mut src, l.row.to_u64(), mut w.tables[to])
+    w.tables[from] = src
+    patch(mut w, moved, l.row)
+    w.slots[e.ix.to_u64()] = Slot { gen: e.gen, table: to.to_u32(), row: row.to_u32() }
+    w.tick += 1
+    w.moved = Table.head(w.tables[from]).ids.at
+    true
+}
+
+pub fn World.insert<T: Table + std.Storable>(mut w: World<T>, e: Entity, bits: u64) -> bool { w.remask(e, w.mask(e) | bits) }
+pub fn World.remove<T: Table + std.Storable>(mut w: World<T>, e: Entity, bits: u64) -> bool { w.remask(e, w.mask(e) & ~bits) }
+
+pub fn World.insert_members<T:Table + std.Storable>(mut w:World<T>,e:Entity,bits:Membership) -> bool {
+    let next=w.members(e).plus(bits)
+    w.remask_members(e,next)
+}
+
+pub fn World.remove_members<T:Table + std.Storable>(mut w:World<T>,e:Entity,bits:Membership) -> bool {
+    let next=w.members(e).minus(bits)
+    w.remask_members(e,next)
+}
+
+pub fn World.matches_members<T:Table + std.Storable>(w:World<T>,e:Entity,required:Membership,excluded:Membership) -> bool {
+    if !w.alive(e) { return false }
+    let present=w.members(e)
+    required.minus(present).empty() && !present.overlaps(excluded)
+}
+
+/// Whether `t` stores all of `with` and none of `without`: the whole of query matching.
+@inline pub fn matches<T: Table + std.Storable>(t: T, with: u64, without: u64) -> bool {
+    let m = Table.head(t).mask
+    m & with == with && m & without == 0 && Table.head(t).ids.len() > 0
+}
+
+/// Reads one reflected field. `.None` too for a setting whose variant is not active.
+pub fn World.get<T: Table + std.Storable>(w: World<T>, e: Entity, bit: u64, field: u64) -> Option<Value> {
+    let .Some(l) = w.find(e) else { return .None }
+    if bit >= Table.comp_count<T>() { return runtime_get(w, e, bit - Table.comp_count<T>(), field) }
+    let t = l.table.to_u64()
+    if !Table.head(w.tables[t]).has(bit) { return .None }
+    let v = Table.get(w.tables[t], bit, l.row.to_u64(), field)
+    if v is .Absent { .None } else { .Some(v) }
+}
+
+/// Writes one reflected field.
+pub fn World.set<T: Table + std.Storable>(mut w: World<T>, e: Entity, bit: u64, field: u64, v: Value) -> bool {
+    let .Some(l) = w.find(e) else { return false }
+    if bit >= Table.comp_count<T>() { return runtime_set(mut w, e, bit - Table.comp_count<T>(), field, v) }
+    w.tick += 1
+    Table.set(mut w.tables[l.table.to_u64()], bit, l.row.to_u64(), field, v)
+}
+
+/// Component bit named `name`.
+pub fn bit_named<T: Table + std.Storable>(name: str) -> Option<u64> {
+    for i in 0..Table.comp_count<T>() { if Table.comp_name<T>(i) == name { return .Some(i) } }
+    .None
+}

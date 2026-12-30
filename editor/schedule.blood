@@ -1,0 +1,367 @@
+/// Native system registration and dependency planning. Function values stay
+/// on their calling thread. Workers resolve the same registry slot locally.
+namespace bodot
+
+@derive(Copy, Eq)
+pub enum SchedulePhase { Startup, FixedUpdate, AfterPhysics }
+
+pub struct System {
+    pub name: str,
+    pub phase: SchedulePhase = .FixedUpdate,
+    pub bind: fn(mut Query) -> (),
+    pub with: u64 = 0,
+    pub without: u64 = 0,
+    pub after: str = "",
+    pub when: Option<fn(engine.Input, engine.Time) -> bool> = .None,
+    pub pressed: Option<u8> = .None,
+    pub changed: bool = false,
+    pub reads: u64 = 0,
+    pub writes: u64 = 0,
+    pub commands: bool = false,
+    pub exclusive: bool = false,
+    pub grouped: bool = false,
+    pub optional: u64 = 0,
+    pub resource_reads: Vec<str> = [],
+    pub resource_writes: Vec<str> = [],
+    pub has_local: bool = false,
+    pub once_only: bool = false,
+    pub resource: bool = false,
+    pub filters: Vec<ecs.Description> = [],
+    pub access: Vec<ecs.Access> = [],
+}
+
+pub shareable service Scheduler {
+    fn fetch(slot: u64) -> System
+}
+
+pub layer Sequential: Scheduler {
+    fn fetch(_slot: u64) -> System { System { name: "", bind: { mut _q => () } } }
+}
+
+pub struct Batch { pub phase: SchedulePhase, pub level: u64, pub slots: Vec<u64> = [] }
+
+fn conflicts(a: System, b: System) -> bool {
+    a.exclusive || b.exclusive || hazard(a, b) != "" ||
+        resource_conflicts(a, b).len() != 0 || a.writes & (b.reads | b.writes) != 0 || b.writes & a.reads != 0 || (a.commands && b.commands)
+}
+
+/// Build once. Resolve explicit dependencies before orienting read/write
+/// hazards to preserve the reference execution order.
+pub fn Project.install(mut p: Project, move systems: Vec<System>) -> str {
+    if p.setup_error != "" { return p.setup_error.clone() }
+    let discovered = ecs.World.new<engine.Table>()
+    for d in p.asset_types {
+        let error = discovered.register(d)
+        if error != "" { return error }
+    }
+    let blank = blank_table()
+    for i in 0..systems.len() {
+        let q = query(.Inspect, blank, engine.Input.none(), 0.0)
+        let bind = systems[i].bind
+        bind(mut q)
+        if systems[i].name == "" { systems[i].name = q.system_name.clone() }
+        let name = systems[i].name.clone()
+        for d in systems[i].filters {
+            let error = discovered.register(d)
+            if error != "" { return "$name: $error" }
+        }
+        for d in q.schema {
+            let error = discovered.register(d)
+            if error != "" { return "$name: $error" }
+        }
+        if systems[i].access.len() > 0 && (!q.injected || q.once_only) {
+            return "runtime filters require an IntoSystem row query in $name"
+        }
+        for j in 0..systems[i].access.len() {
+            for k in 0..j {
+                if systems[i].access[j].path == systems[i].access[k].path { return "duplicate runtime filter in $name" }
+            }
+        }
+        // The derive emits sparse parameter offsets in signature order.
+        // Append filter-only pools after them, folding required duplicates.
+        let reads_sparse = false
+        let access = q.access.clone()
+        for item in q.access { if !item.write { reads_sparse = true } }
+        for filter in systems[i].access {
+            let found = false
+            for j in 0..q.access.len() {
+                if access[j].path != filter.path { continue }
+                if filter.exclude { return "contradictory filters in $name" }
+                access[j].optional = false
+                found = true
+            }
+            if !found { access.push(filter.clone()) }
+        }
+        systems[i].access = move access
+        if name == "" || q.calls != 1 || q.invalid || q.reads & q.writes != 0 { return "invalid query for $name" }
+        if !q.once_only && !q.exclusive && q.access.len() == 0 && (q.reads | q.writes) == 0 { return "missing column in $name" }
+        if (q.once_only || q.exclusive) && q.access.len() == 0 && (q.reads | q.writes) == 0 && (systems[i].with | systems[i].without) != 0 { return "unexpected filters in $name" }
+        systems[i].commands = q.deferred
+        systems[i].exclusive = q.exclusive
+        systems[i].resource = q.resource
+        systems[i].grouped = q.grouped
+        systems[i].optional = q.optional
+        if q.grouped && (systems[i].changed || (systems[i].with | systems[i].without) != 0) { return "grouped query $name needs independent unfiltered tables" }
+        systems[i].resource_reads = q.resource_reads
+        systems[i].resource_writes = q.resource_writes
+        systems[i].has_local = q.has_local
+        systems[i].once_only = q.once_only || (q.exclusive && q.access.len() == 0 && (q.reads | q.writes) == 0)
+        if systems[i].changed && !reads_sparse && q.reads == 0 { return "changed needs a read column in $name" }
+        if systems[i].without & (systems[i].with | q.reads | q.writes) != 0 { return "contradictory filters in $name" }
+        for j in 0..i { if systems[j].name == name { return "duplicate system $name" } }
+        systems[i].reads = q.reads
+        systems[i].writes = q.writes
+    }
+    for s in systems {
+        if s.after == "" { continue }
+        let found = false
+        for earlier in systems {
+            if earlier.name != s.after { continue }
+            if earlier.phase != s.phase { return "${s.name} depends on ${s.after} in another phase" }
+            found = true
+            break
+        }
+        if !found { return "${s.name} depends on missing system ${s.after}" }
+    }
+    let batches: Vec<Batch> = []
+    let order: Vec<u64> = []
+    let levels = Vec.filled<u64>(systems.len(), 0)
+    for phase in [SchedulePhase.Startup, SchedulePhase.FixedUpdate, SchedulePhase.AfterPhysics] {
+        let base = batches.len()
+        loop {
+            let pending = systems.len()
+            let ready = false
+            for i in 0..systems.len() {
+                let s = systems[i]
+                if s.phase != phase || order.contains(i) { continue }
+                pending = i
+                let found = s.after == ""
+                let level = 0u64
+                for j in order {
+                    if systems[j].phase != phase { continue }
+                    let edge = systems[j].name == s.after
+                    if edge { found = true }
+                    if edge || conflicts(s, systems[j]) { level = std.num.max(level, levels[j] + 1) }
+                }
+                if !found { continue }
+                if batches.len() == base + level { batches.push(Batch { phase, level }) }
+                batches[base + level].slots.push(i)
+                levels[i] = level
+                order.push(i)
+                ready = true
+                break
+            }
+            if pending == systems.len() { break }
+            if !ready { return cycle_message(systems, pending) }
+        }
+    }
+    p.schema = std.mem.replace(mut discovered.schema, [])
+    p.systems = move systems
+    p.batches = move batches
+    p.order = move order
+    ""
+}
+
+pub fn Project.plan(p: Project) -> str {
+    let out = std.text.Builder.new()
+    for batch in p.batches {
+        let stage = match batch.phase { .Startup => "Startup", .FixedUpdate => "FixedUpdate", .AfterPhysics => "AfterPhysics" }
+        out.push_str("$stage batch ${batch.level+1}    ")
+        for i in 0..batch.slots.len() {
+            if i > 0 { out.push_str(" + ") }
+            out.push_str(p.systems[batch.slots[i]].name)
+        }
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+fn schedule_phase(stage: Stage) -> SchedulePhase { if stage == .FixedUpdate { .FixedUpdate } else { .AfterPhysics } }
+
+pub fn Project.begin_scheduled(p: Project, mut w: ecs.World<engine.Table>) needs { Scheduler, std.tasks.Tasks } {
+    p.reset(mut w)
+    scheduled(p, .Startup, mut w, engine.Input.none(), 0.0)
+}
+
+pub fn Project.run_scheduled(p: Project, stage: Stage, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32) needs { Scheduler, std.tasks.Tasks } {
+    p.manual(stage, mut w, input, dt)
+    scheduled(p, schedule_phase(stage), mut w, input, dt)
+}
+
+fn serial(p: Project, phase: SchedulePhase, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32) {
+    let commands = engine.Commands.new()
+    for slot in p.order {
+        if p.systems[slot].phase == phase { dispatch(p.systems[slot], slot, mut w, input, dt, mut commands) }
+    }
+    commands.apply(mut w)
+    if phase == .AfterPhysics { resources.expire(mut w.state.data) }
+}
+
+struct Partition { index: u64, columns: engine.Table }
+struct Job { slot: u64, pools: Vec<ecs.Sparse> = [], state: resources.State = resources.State.new(), local: resources.State = resources.State.new(), tables: Vec<Partition> = [], commands: engine.Commands = engine.Commands.new() }
+
+fn scheduled(p: Project, phase: SchedulePhase, mut w: ecs.World<engine.Table>, input: engine.Input, dt: f32) needs { Scheduler, std.tasks.Tasks } {
+    if !p.parallel || std.tasks.Tasks.width() <= 1 { serial(p, phase, mut w, input, dt); return }
+    let commands = engine.Commands.new()
+    let jobs: Vec<Job> = []
+    for batch in p.batches {
+        if batch.phase != phase { continue }
+        if batch.slots.len() == 1 {
+            let slot = batch.slots[0]
+            dispatch(p.systems[slot], slot, mut w, input, dt, mut commands)
+            continue
+        }
+        for slot in batch.slots {
+            prepare_job(p.systems[slot], slot, mut w, input, dt, mut jobs)
+        }
+        if jobs.len() == 1 {
+            execute_job(w, input, dt, mut jobs[0])
+        } else if jobs.len() > 1 {
+            std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), 1, { _index, mut chunk =>
+                execute_job(w, input, dt, mut chunk[0])
+            })
+        }
+        for i in 0..jobs.len() {
+            restore_job(p.systems[jobs[i].slot], mut w, mut jobs[i])
+            commands.append(mut jobs[i].commands)
+        }
+        jobs.clear()
+    }
+    commands.apply(mut w)
+    if phase == .AfterPhysics { resources.expire(mut w.state.data) }
+}
+
+/// Project.install gets the function name from the same inspection as its access set.
+pub fn schedule(bind: fn(mut Query) -> ()) -> System {
+    System { name: "", bind }
+}
+
+/// Supply an explicit label for custom queries or repeated registrations.
+pub fn system(name: str, bind: fn(mut Query) -> ()) -> System {
+    System { name: name.clone(), bind }
+}
+
+/// Run on the key-down edge. Other guards, if present, must also pass.
+pub fn System.on_press(move s: System, key: u8) -> System {
+    s.pressed = .Some(key)
+    move s
+}
+
+pub fn System.on_change(move s: System) -> System {
+    s.changed = true
+    move s
+}
+
+pub fn System.in_phase(move s: System, phase: SchedulePhase) -> System {
+    s.phase = phase
+    move s
+}
+
+pub fn System.depends_on(move s: System, name: str) -> System {
+    s.after = name.clone()
+    move s
+}
+
+priv fn column_names(bits: u64) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    for i in 0..ecs.Table.comp_count<engine.Table>() {
+        if bits & ecs.flag(i) == 0 { continue }
+        if !first { out.push_str(", ") }
+        out.push_str(ecs.Table.comp_name<engine.Table>(i))
+        first = false
+    }
+    out.finish()
+}
+
+/// Explain both implicit hazards and explicit ordering without running a scene.
+pub fn Project.explain(p: Project) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(p.plan())
+    for slot in p.order {
+        let s = p.systems[slot]
+        out.push_str("\n${s.name}")
+        if s.reads != 0 { out.push_str("    reads ${column_names(s.reads)}") }
+        if s.writes != 0 { out.push_str("    writes ${column_names(s.writes)}") }
+        for a in s.access {
+            if a.write { out.push_str("    writes ${a.path}") }
+            else { out.push_str("    reads ${a.path}") }
+        }
+        if s.resource_reads.len() != 0 { out.push_str("    reads resources ${resource_names(s.resource_reads)}") }
+        if s.resource_writes.len() != 0 { out.push_str("    writes resources ${resource_names(s.resource_writes)}") }
+        if s.has_local { out.push_str("    local state") }
+        if s.grouped { out.push_str("    independent groups") } else if s.exclusive { out.push_str("    exclusive state") }
+        if s.commands { out.push_str("    deferred commands") }
+        if s.changed { out.push_str("    on change") }
+        out.push_str("\n")
+        for prev in p.order {
+            if prev == slot { break }
+            let prior = p.systems[prev]
+            if prior.phase != s.phase { continue }
+            let sparse = hazard(s, prior)
+            if sparse != "" { out.push_str("    after ${prior.name}    shared $sparse\n") }
+            let shared = (s.writes & (prior.reads | prior.writes)) | (s.reads & prior.writes)
+            let data = resource_conflicts(s, prior)
+            if data.len() != 0 { out.push_str("    after ${prior.name}    resources ${resource_names(data)}\n") }
+            if shared != 0 { out.push_str("    after ${prior.name}    shared ${column_names(shared)}\n") }
+            else if s.after == prior.name { out.push_str("    after ${prior.name}    explicit dependency\n") }
+            else if s.exclusive || prior.exclusive { out.push_str("    after ${prior.name}    exclusive state\n") }
+            else if s.commands && prior.commands { out.push_str("    after ${prior.name}    command order\n") }
+        }
+    }
+    out.finish()
+}
+
+priv fn cycle_message(systems: Vec<System>, start: u64) -> str {
+    let path: Vec<u64> = []
+    let i = start
+    while !path.contains(i) {
+        path.push(i)
+        let next = systems[i].after.clone()
+        for j in 0..systems.len() {
+            if systems[j].name == next { i = j; break }
+        }
+    }
+    let out = std.text.Builder.new()
+    out.push_str("dependency cycle    ")
+    let inside = false
+    for j in path {
+        if j == i { inside = true }
+        if inside { out.push_str("${systems[j].name} -> ") }
+    }
+    out.push_str(systems[i].name)
+    out.finish()
+}
+
+/// Membership filters do not fetch or stamp component data.
+pub fn System.requiring<C: ecs.Reflect + std.Default>(move s: System) -> System {
+    if ecs.column_bit<engine.Table, C>() is .Some(bit) { s.with = s.with | ecs.flag(bit) }
+    else { s.filters.push(ecs.describe_type<C>()); s.access.push(ecs.Access { path: ecs.Reflect.type_path<C>(), exclude: false }) }
+    move s
+}
+
+pub fn System.excluding<C: ecs.Reflect + std.Default>(move s: System) -> System {
+    if ecs.column_bit<engine.Table, C>() is .Some(bit) { s.without = s.without | ecs.flag(bit) }
+    else { s.filters.push(ecs.describe_type<C>()); s.access.push(ecs.Access { path: ecs.Reflect.type_path<C>(), exclude: true }) }
+    move s
+}
+
+priv fn resource_conflicts(a: System, b: System) -> Vec<str> {
+    let shared: Vec<str> = []
+    for path in a.resource_writes {
+        if resources.overlaps(b.resource_reads, path) || resources.overlaps(b.resource_writes, path) { shared.push(path.clone()) }
+    }
+    for path in a.resource_reads {
+        if resources.overlaps(b.resource_writes, path) { shared.push(path.clone()) }
+    }
+    move shared
+}
+
+priv fn resource_names(paths: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..paths.len() {
+        if i != 0 { out.push_str(", ") }
+        out.push_str(paths[i])
+    }
+    out.finish()
+}

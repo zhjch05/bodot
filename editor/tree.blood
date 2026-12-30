@@ -1,0 +1,195 @@
+/// The left side: the scene tree above, files below.
+namespace bodot
+
+/// One line of the scene tree.
+pub struct Row { pub e: ecs.Entity, pub depth: u64, pub name: str, pub mask: u64, pub kids: bool }
+
+/// Rows shown at most. A 100,000-entity scene is browsed by filtering, not by scrolling.
+pub const ROWS: u64 = 300
+
+pub fn tree_rows(w: ecs.World<engine.Table>, filter: str, folded: Vec<u32>) -> Vec<Row> {
+    let want = filter.trim().lower()
+    let flat: Vec<Row> = []
+    let up: Vec<u32> = []
+    for t in w.tables {
+        for r in 0..t.head.ids.len() {
+            if flat.len() >= ROWS { break }
+            let name = if r < t.name.len() { t.name.all()[r].text.clone() } else { "Entity" }
+            if want.starts_with("#") { if want != "#${t.head.ids.all()[r].ix}" { continue } } else if want.len > 0 && !name.lower().contains(want) { continue }
+            flat.push(Row { e: t.head.ids.all()[r], depth: 0, name, mask: t.head.mask, kids: false })
+            up.push(if r < t.parent.len() && w.alive(t.parent.all()[r].entity) { t.parent.all()[r].entity.ix } else { 0xffff_ffff })
+        }
+    }
+    // Scene order is spawn order, whatever tables the entities landed in.
+    let order: Vec<u64> = []
+    for i in 0..flat.len() { order.push(i) }
+    order.sort_by { a, b => std.Ord.cmp(flat[a].e.ix, flat[b].e.ix) }
+    let out: Vec<Row> = []
+    for i in order {
+        // A child whose parent is filtered out is listed at the top level.
+        if parent_row(flat, up[i]) { continue }
+        place(flat, up, order, folded, i, 0, mut out)
+    }
+    out
+}
+
+priv fn parent_row(flat: Vec<Row>, slot: u32) -> bool {
+    if slot == 0xffff_ffff { return false }
+    for r in flat { if r.e.ix == slot { return true } }
+    false
+}
+
+pub fn is_folded(folded: Vec<u32>, ix: u32) -> bool { for f in folded { if f == ix { return true } }; false }
+
+priv fn place(flat: Vec<Row>, up: Vec<u32>, order: Vec<u64>, folded: Vec<u32>, i: u64, depth: u64, mut out: Vec<Row>) {
+    if out.len() >= flat.len() || depth > 16 { return }
+    let kids = false
+    for k in order { if up[k] == flat[i].e.ix && k != i { kids = true; break } }
+    out.push(Row { e: flat[i].e, depth, name: flat[i].name.clone(), mask: flat[i].mask, kids })
+    if !kids || is_folded(folded, flat[i].e.ix) { return }
+    for k in order { if up[k] == flat[i].e.ix && k != i { place(flat, up, order, folded, k, depth + 1, mut out) } }
+}
+
+/// Symbol and tint for an entity, from its most telling component.
+fn badge(mask: u64) -> (str, u32) {
+    if mask & engine.bit("player") != 0 { return ("gamecontroller.fill", BLUE) }
+    if mask & engine.bit("pickup") != 0 { return ("star.fill", YELLOW) }
+    if mask & engine.bit("enemy") != 0 { return ("flame.fill", RED) }
+    if mask & engine.ENV != 0 { return ("cloud.fill", TEAL) }
+    if mask & engine.SUN != 0 { return ("sun.max.fill", YELLOW) }
+    if mask & engine.LIGHT != 0 { return ("lightbulb.fill", YELLOW) }
+    if mask & engine.CAMERA != 0 { return ("video.fill", GREEN) }
+    if mask & engine.JOINT != 0 { return ("link.circle.fill", AMBER) }
+    if mask & engine.BODY != 0 { return ("figure.fall", PINK) }
+    if mask & engine.TEXT2D != 0 { return ("textformat", GREEN) }
+    if mask & engine.TILEMAP != 0 { return ("square.grid.3x3", TEAL) }
+    if mask & engine.ATLAS != 0 { return ("photo", BLUE) }
+    if mask & engine.SPRITE != 0 { return ("square.fill", 0x61E4D2) }
+    if mask & engine.COLLIDER != 0 && mask & (engine.MESH | engine.MODEL) == 0 { return ("square.dashed", GREEN) }
+    if mask & engine.MODEL != 0 { return ("shippingbox.fill", 0xC79A6B) }
+    if mask & engine.MESH != 0 { return ("cube.fill", 0x7E9BC8) }
+    ("circle.dotted", FAINT)
+}
+
+/// Symbol and tint for a component.
+pub fn comp_badge(bit: u64) -> (str, u32) {
+    let m: u64 = ecs.flag(bit)
+    if m == engine.TRANSFORM { return ("move.3d", GREEN) }
+    if m == engine.MODEL { return ("shippingbox.fill", 0xC79A6B) }
+    if m == engine.ATLAS || m == engine.TILEMAP || m == engine.TEXT2D { return badge(m) }
+    if m == engine.SPRITE { return ("square.fill", GREEN) }
+    if m == engine.MESH { return ("cube.fill", BLUE) }
+    if m == engine.MATERIAL { return ("paintpalette.fill", PINK) }
+    if m == engine.LIGHT { return ("lightbulb.fill", YELLOW) }
+    if m == engine.SUN { return ("sun.max.fill", YELLOW) }
+    if m == engine.SPIN { return ("arrow.clockwise", VIOLET) }
+    if m == engine.ORBIT { return ("circle.dashed", VIOLET) }
+    if m == engine.BODY { return ("figure.fall", RED) }
+    if m == engine.COLLIDER { return ("square.dashed", GREEN) }
+    if m == engine.JOINT { return ("link.circle.fill", AMBER) }
+    if m == engine.LOCK { return ("lock.fill", AMBER) }
+    if m == engine.RULES { return ("globe", TEAL) }
+    if m == engine.CAMERA { return ("video.fill", GREEN) }
+    if m == engine.ENV { return ("cloud.fill", TEAL) }
+    if m == engine.HIDDEN { return ("eye.slash.fill", FAINT) }
+    if m == engine.PARENT { return ("link", FAINT) }
+    ("puzzlepiece.fill", DIM)
+}
+
+/// Panel heading with room for buttons.
+pub fn heading(mut v: ui.View<Msg>, l: Look, title: str, note: str) {
+    word(mut v, "t", title, l.bold)
+    v.spacer("s", px(6.0), px(1.0))
+    word(mut v, "n", note, l.faint)
+    v.space()
+}
+
+pub fn left(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.col("left", ui.Box { w: px(a.lay.left), h: .Fill }) { mut v =>
+        v.col("scene", ui.Box { h: .Fill, style: l.island }) { mut v =>
+            v.row("h", ui.Box { h: px(38.0), align: .Center, pad: sides(12.0, 6.0) }) { mut v =>
+                heading(mut v, l, "Scene", group3(a.w.len()))
+                v.row("add", ui.Box { w: px(26.0), h: px(24.0), align: .Center, justify: .Center, style: l.button }) { mut v => icon(mut v, "i", "plus", 12.0, DIM) }
+                v.on_input { move ev => match ev.kind { .Down { .. } => .Send(.OpenMenu(.Create, ev.rect.x, ev.rect.y + 28.0)), _ => .Pass } }
+            }
+            v.row("find", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 7.0 } }) { mut v =>
+                v.field("f", "Filter by name", a.filter, ui.FieldSpec { h: px(27.0), style: if a.filter.len == 0 { l.field_hint } else { l.field } }, { move s => .Filter(move s) })
+            }
+            v.scroll("tree", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                for i in 0..a.rows.len() { tree_row(a, mut v, l, i) }
+                if a.rows.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 6.0) }) { mut v => v.text("t", if a.filter.len > 0 { "No entity has that name." } else { "This scene is empty. Press + to create something." }, l.faint) } }
+                if a.w.len() > a.rows.len() && a.rows.len() >= ROWS {
+                    v.row("more", ui.Box { h: px(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "${group3(a.w.len() - a.rows.len())} more. Filter to find them.", l.faint) }
+                }
+                v.spacer("end", .Fill, px(8.0))
+            }
+        }
+        divider(a, mut v, "d", .Files)
+        files(a, mut v, l)
+    }
+}
+
+priv fn picked(a: App, e: ecs.Entity) -> bool {
+    for x in a.sel { if x == e { return true } }
+    false
+}
+
+priv fn tree_row(a: App, mut v: ui.View<Msg>, l: Look, i: u64) {
+    let r = a.rows[i]
+    let e = r.e
+    let on = picked(a, e)
+    let hidden = r.mask & engine.HIDDEN != 0
+    let (symbol, hex) = badge(r.mask)
+    let hot = v.hover_within(v.id_at("e", i))
+    v.row_at("e", i, ui.Box { h: px(25.0), align: .Center, gap: 5.0, pad: sides(2.0, 3.0), style: if on { l.row_on } else { l.row } }) { mut v =>
+        for d in 0..r.depth { v.row_at("g", d, ui.Box { w: px(9.0), h: .Fill, justify: .End }) { mut v => v.rect("l", ui.Box { w: px(1.0), h: .Fill, style: l.guide }) } }
+        if r.kids { mini(mut v, l, "k", if is_folded(a.folded, e.ix) { "chevron.right" } else { "chevron.down" }, FAINT, .Fold(e.ix)) } else { v.spacer("k0", px(if r.depth > 0 { 6.0 } else { 14.0 }), px(1.0)) }
+        icon(mut v, "i", symbol, 11.0, if hidden { 0x4A505B } else { hex })
+        v.text("t", r.name, if hidden { l.off } else { l.ink })
+        v.space()
+        if r.mask & engine.SPIN != 0 { icon(mut v, "s", "arrow.clockwise", 9.0, FAINT) }
+        if r.mask & engine.ORBIT != 0 { icon(mut v, "o", "circle.dashed", 9.0, FAINT) }
+        if hot || hidden { mini(mut v, l, "eye", if hidden { "eye.slash" } else { "eye" }, if hidden { DIM } else { FAINT }, .Hide(e)) } else { v.spacer("e0", px(20.0), px(1.0)) }
+    }
+    v.on_click(.Pick(e))
+    v.on_input { move ev => match ev.kind {
+        .Down { button, clicks } => if button == .Right { .Send(.NodeMenu(e, ev.rect.x + ev.x, ev.rect.y + ev.y)) }
+            else if clicks == 2 { .Send(.Frame(e)) }
+            else if ev.mods.cmd || ev.mods.shift { .Send(.PickAlso(e)) } else { .Pass },
+        _ => .Pass,
+    } }
+}
+
+priv fn files(a: App, mut v: ui.View<Msg>, l: Look) {
+    v.col("files", ui.Box { h: px(a.lay.files), style: l.island }) { mut v =>
+        v.row("h", ui.Box { h: px(36.0), align: .Center, pad: sides(12.0, 6.0) }) { mut v =>
+            heading(mut v, l, "Files", "")
+            v.row("save", ui.Box { w: px(26.0), h: px(24.0), align: .Center, justify: .Center, style: l.button }) { mut v => icon(mut v, "i", "square.and.arrow.down", 12.0, if a.dirty() { AMBER } else { DIM }) }
+            v.on_click(.Save)
+        }
+        v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            for i in 0..a.files.len() {
+                let f = a.files[i]
+                file_row(mut v, l, i, "doc.text.fill", if f == a.path { BLUE } else { 0x6E88B0 }, stem(f), f == a.path, .Open(f.clone()))
+            }
+            v.row("mh", ui.Box { h: px(26.0), align: .Center, pad: sides(8.0, 2.0) }) { mut v =>
+                v.text("t", "Models", l.caps)
+                v.space()
+                mini(mut v, l, "add", "plus", DIM, .ChooseModel)
+            }
+            for i in 0..a.models.len() { file_row(mut v, l, 2000 + i, "shippingbox.fill", 0xC79A6B, model_stem(a.models[i]), false, .AddModel(a.models[i].clone())) }
+            if a.models.len() == 0 { file_row(mut v, l, 1999, "plus", FAINT, "Import a model", false, .ChooseModel) }
+            v.row("sample", ui.Box { h: px(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", "Generated", l.caps) }
+            file_row(mut v, l, 1000, "bolt.fill", AMBER, "100,000 shapes", a.path == "scenes/stress.bdsn", .Stress)
+            v.spacer("end", .Fill, px(6.0))
+        }
+    }
+}
+
+priv fn file_row(mut v: ui.View<Msg>, l: Look, i: u64, symbol: str, hex: u32, label: str, on: bool, move msg: Msg) {
+    v.row_at("f", i, ui.Box { h: px(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(7.0, 0.0), style: if on { l.row_on } else { l.row } }) { mut v =>
+        icon(mut v, "i", symbol, 11.0, hex)
+        v.text("t", label, l.ink)
+    }
+    v.on_click(move msg)
+}

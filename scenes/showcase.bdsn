@@ -1,0 +1,147 @@
+scene 2 showcase
+entity sun "Sun" transform.rotation=(-38.0, 52.0, 0.0) sun.intensity=5.5
+entity sky "Sky" env
+entity camera "Camera" transform.position=(0.0, 5.0, 14.0) transform.rotation=(-14.0, 0.0, 0.0) camera
+entity floor "Floor" transform.scale=(400.0, 1.0, 400.0) mesh.shape=plane material.color=(0.09, 0.095, 0.11) material.roughness=0.42
+entity probe_1 "Probe 1" transform.position=(-4.05, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.04
+entity probe_2 "Probe 2" transform.position=(-2.7, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.19
+entity probe_3 "Probe 3" transform.position=(-1.35, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.34
+entity probe_4 "Probe 4" transform.position=(0.0, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.49
+entity probe_5 "Probe 5" transform.position=(1.35, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.64
+entity probe_6 "Probe 6" transform.position=(2.7, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.79
+entity probe_7 "Probe 7" transform.position=(4.05, 0.55, 1.0) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(1.0, 0.5542271, 0.09151836) material.metallic=1.0 material.roughness=0.94
+entity probe_8 "Probe 8" transform.position=(-4.05, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.04
+entity probe_9 "Probe 9" transform.position=(-2.7, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.19
+entity probe_10 "Probe 10" transform.position=(-1.35, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.34
+entity probe_11 "Probe 11" transform.position=(0.0, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.49
+entity probe_12 "Probe 12" transform.position=(1.35, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.64
+entity probe_13 "Probe 13" transform.position=(2.7, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.79
+entity probe_14 "Probe 14" transform.position=(4.05, 0.55, -0.45) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.78931373, 0.02775528, 0.022012994) material.roughness=0.94
+entity probe_15 "Probe 15" transform.position=(-4.05, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.04
+entity probe_16 "Probe 16" transform.position=(-2.7, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.19
+entity probe_17 "Probe 17" transform.position=(-1.35, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.34
+entity probe_18 "Probe 18" transform.position=(0.0, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.49
+entity probe_19 "Probe 19" transform.position=(1.35, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.64
+entity probe_20 "Probe 20" transform.position=(2.7, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.79
+entity probe_21 "Probe 21" transform.position=(4.05, 0.55, -1.9) transform.scale=(1.1, 1.1, 1.1) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.6 material.roughness=0.94
+entity halo "Halo" transform.position=(0.0, 3.4, -5.6) transform.rotation=(90.0, 0.0, 0.0) transform.scale=(4.2, 4.2, 4.2) mesh.shape=torus material.color=(0.87513757, 0.89126205, 0.91575015) material.metallic=1.0 material.roughness=0.08 spin.axis=(0.3, 0.0, 1.0) spin.speed=24.0
+entity core "Core" transform.position=(0.0, 3.4, -5.6) transform.scale=(1.5, 1.5, 1.5) mesh.shape=sphere material.color=(1.0, 0.14497213, 0.006584957) material.emissive=5.0
+entity core_light "Core light" transform.position=(0.0, 3.4, -4.4) light.color=(1.0, 0.25902736, 0.038472746) light.intensity=60.0 light.range=14.0
+entity pillar_1 "Pillar 1" transform.position=(-10.76, 2.0, -3.36) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_1 "Cap 1" transform.position=(-10.76, 4.15, -3.36) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_2 "Pillar 2" transform.position=(-9.1, 2.0, -6.56) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_2 "Cap 2" transform.position=(-9.1, 4.15, -6.56) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_3 "Pillar 3" transform.position=(-6.08, 2.0, -9.0) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_3 "Cap 3" transform.position=(-6.08, 4.15, -9.0) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_4 "Pillar 4" transform.position=(-2.15, 2.0, -10.33) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_4 "Cap 4" transform.position=(-2.15, 4.15, -10.33) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_5 "Pillar 5" transform.position=(2.1, 2.0, -10.33) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_5 "Cap 5" transform.position=(2.1, 4.15, -10.33) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_6 "Pillar 6" transform.position=(6.03, 2.0, -9.03) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_6 "Cap 6" transform.position=(6.03, 4.15, -9.03) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_7 "Pillar 7" transform.position=(9.07, 2.0, -6.59) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_7 "Cap 7" transform.position=(9.07, 4.15, -6.59) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity pillar_8 "Pillar 8" transform.position=(10.75, 2.0, -3.4) transform.scale=(0.9, 4.0, 0.9) mesh.shape=cylinder material.color=(0.55, 0.53, 0.5) material.roughness=0.75
+entity cap_8 "Cap 8" transform.position=(10.75, 4.15, -3.4) transform.scale=(1.3, 0.3, 1.3) mesh material.color=(0.62, 0.6, 0.56) material.roughness=0.6
+entity firefly_1 "Firefly 1" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.emissive=5.0 light.color=(1.0, 0.024222942, 0.63877946) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 0.9, -1.0) orbit.radius=5.4 orbit.speed=18.0
+entity firefly_2 "Firefly 2" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.emissive=5.0 light.color=(0.024222942, 0.68002033, 0.91575015) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 1.25, -1.0) orbit.radius=5.85 orbit.speed=23.0 orbit.phase=60.0
+entity firefly_3 "Firefly 3" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.emissive=5.0 light.color=(0.26317474, 0.07176145, 1.0) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 1.6, -1.0) orbit.radius=6.3 orbit.speed=28.0 orbit.phase=120.0
+entity firefly_4 "Firefly 4" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.emissive=5.0 light.color=(0.038472746, 0.5604992, 0.10114516) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 1.95, -1.0) orbit.radius=6.75 orbit.speed=33.0 orbit.phase=180.0
+entity firefly_5 "Firefly 5" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.emissive=5.0 light.color=(1.0, 0.25902736, 0.009696328) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 2.3, -1.0) orbit.radius=7.2 orbit.speed=38.0 orbit.phase=240.0
+entity firefly_6 "Firefly 6" transform.scale=(0.18, 0.18, 0.18) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.emissive=5.0 light.color=(0.024222942, 0.14799802, 1.0) light.intensity=14.0 light.range=6.0 orbit.center=(0.0, 2.65, -1.0) orbit.radius=7.65 orbit.speed=43.0 orbit.phase=300.0
+entity ball_1 "Ball 1" transform.position=(8.27, 8.69, 4.09) transform.scale=(0.84, 0.84, 0.84) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_2 "Ball 2" transform.position=(9.89, 3.45, 7.71) transform.scale=(0.62, 0.62, 0.62) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_3 "Ball 3" transform.position=(7.48, 3.51, 7.19) transform.scale=(0.41, 0.41, 0.41) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_4 "Ball 4" transform.position=(8.43, 1.31, 5.44) transform.scale=(0.89, 0.89, 0.89) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_5 "Ball 5" transform.position=(8.08, 4.43, 4.86) transform.scale=(0.45, 0.45, 0.45) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_6 "Ball 6" transform.position=(7.51, 7.1, 5.61) transform.scale=(0.56, 0.56, 0.56) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_7 "Ball 7" transform.position=(10.88, 9.36, 5.01) transform.scale=(0.49, 0.49, 0.49) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_8 "Ball 8" transform.position=(10.62, 2.25, 6.11) transform.scale=(0.79, 0.79, 0.79) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_9 "Ball 9" transform.position=(8.29, 2.35, 7.13) transform.scale=(0.52, 0.52, 0.52) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_10 "Ball 10" transform.position=(10.0, 4.79, 6.55) transform.scale=(0.88, 0.88, 0.88) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_11 "Ball 11" transform.position=(9.65, 5.0, 7.11) transform.scale=(0.6, 0.6, 0.6) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_12 "Ball 12" transform.position=(7.96, 8.56, 5.06) transform.scale=(0.78, 0.78, 0.78) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_13 "Ball 13" transform.position=(10.65, 7.44, 6.65) transform.scale=(0.66, 0.66, 0.66) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_14 "Ball 14" transform.position=(8.91, 2.41, 4.7) transform.scale=(0.68, 0.68, 0.68) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_15 "Ball 15" transform.position=(9.36, 8.66, 6.43) transform.scale=(0.75, 0.75, 0.75) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_16 "Ball 16" transform.position=(10.22, 9.6, 4.34) transform.scale=(0.66, 0.66, 0.66) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_17 "Ball 17" transform.position=(10.31, 6.86, 7.75) transform.scale=(0.64, 0.64, 0.64) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_18 "Ball 18" transform.position=(10.71, 1.43, 4.24) transform.scale=(0.78, 0.78, 0.78) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_19 "Ball 19" transform.position=(9.19, 2.82, 5.32) transform.scale=(0.5, 0.5, 0.5) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_20 "Ball 20" transform.position=(9.81, 1.11, 7.57) transform.scale=(0.82, 0.82, 0.82) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_21 "Ball 21" transform.position=(7.16, 3.14, 6.15) transform.scale=(0.83, 0.83, 0.83) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_22 "Ball 22" transform.position=(9.33, 3.61, 4.94) transform.scale=(0.73, 0.73, 0.73) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_23 "Ball 23" transform.position=(7.29, 2.11, 5.27) transform.scale=(0.86, 0.86, 0.86) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_24 "Ball 24" transform.position=(9.13, 5.65, 7.42) transform.scale=(0.56, 0.56, 0.56) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_25 "Ball 25" transform.position=(8.05, 4.28, 6.7) transform.scale=(0.83, 0.83, 0.83) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_26 "Ball 26" transform.position=(10.85, 2.52, 6.42) transform.scale=(0.69, 0.69, 0.69) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_27 "Ball 27" transform.position=(8.98, 8.27, 4.92) transform.scale=(0.61, 0.61, 0.61) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_28 "Ball 28" transform.position=(9.07, 4.5, 4.76) transform.scale=(0.53, 0.53, 0.53) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_29 "Ball 29" transform.position=(10.08, 3.68, 4.43) transform.scale=(0.72, 0.72, 0.72) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_30 "Ball 30" transform.position=(8.85, 4.37, 4.47) transform.scale=(0.87, 0.87, 0.87) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_31 "Ball 31" transform.position=(7.04, 8.17, 5.57) transform.scale=(0.87, 0.87, 0.87) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_32 "Ball 32" transform.position=(8.41, 4.51, 5.97) transform.scale=(0.51, 0.51, 0.51) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_33 "Ball 33" transform.position=(7.74, 8.95, 7.15) transform.scale=(0.42, 0.42, 0.42) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_34 "Ball 34" transform.position=(8.9, 3.84, 6.93) transform.scale=(0.41, 0.41, 0.41) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_35 "Ball 35" transform.position=(8.98, 6.19, 7.26) transform.scale=(0.81, 0.81, 0.81) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_36 "Ball 36" transform.position=(9.3, 6.44, 5.99) transform.scale=(0.61, 0.61, 0.61) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_37 "Ball 37" transform.position=(8.52, 2.59, 5.94) transform.scale=(0.53, 0.53, 0.53) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_38 "Ball 38" transform.position=(8.09, 4.36, 7.94) transform.scale=(0.52, 0.52, 0.52) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_39 "Ball 39" transform.position=(9.44, 4.48, 6.61) transform.scale=(0.62, 0.62, 0.62) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_40 "Ball 40" transform.position=(9.41, 4.42, 7.97) transform.scale=(0.56, 0.56, 0.56) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_41 "Ball 41" transform.position=(8.75, 5.71, 4.22) transform.scale=(0.66, 0.66, 0.66) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_42 "Ball 42" transform.position=(10.91, 3.12, 5.82) transform.scale=(0.44, 0.44, 0.44) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_43 "Ball 43" transform.position=(9.81, 4.12, 6.79) transform.scale=(0.42, 0.42, 0.42) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_44 "Ball 44" transform.position=(9.16, 7.06, 7.91) transform.scale=(0.44, 0.44, 0.44) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_45 "Ball 45" transform.position=(9.91, 4.99, 6.72) transform.scale=(0.8, 0.8, 0.8) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_46 "Ball 46" transform.position=(9.05, 3.83, 7.99) transform.scale=(0.86, 0.86, 0.86) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_47 "Ball 47" transform.position=(8.85, 4.57, 7.3) transform.scale=(0.52, 0.52, 0.52) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_48 "Ball 48" transform.position=(9.72, 5.29, 4.86) transform.scale=(0.61, 0.61, 0.61) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_49 "Ball 49" transform.position=(9.35, 3.92, 5.46) transform.scale=(0.63, 0.63, 0.63) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_50 "Ball 50" transform.position=(9.1, 3.3, 6.66) transform.scale=(0.47, 0.47, 0.47) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_51 "Ball 51" transform.position=(9.69, 6.02, 5.2) transform.scale=(0.85, 0.85, 0.85) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_52 "Ball 52" transform.position=(8.36, 9.36, 7.67) transform.scale=(0.84, 0.84, 0.84) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_53 "Ball 53" transform.position=(9.38, 6.86, 4.53) transform.scale=(0.46, 0.46, 0.46) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_54 "Ball 54" transform.position=(10.58, 5.69, 4.79) transform.scale=(0.41, 0.41, 0.41) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_55 "Ball 55" transform.position=(7.36, 2.89, 5.96) transform.scale=(0.79, 0.79, 0.79) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_56 "Ball 56" transform.position=(9.41, 6.11, 7.92) transform.scale=(0.7, 0.7, 0.7) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_57 "Ball 57" transform.position=(9.31, 3.8, 5.91) transform.scale=(0.49, 0.49, 0.49) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_58 "Ball 58" transform.position=(7.55, 5.24, 4.79) transform.scale=(0.8, 0.8, 0.8) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_59 "Ball 59" transform.position=(9.0, 8.18, 5.0) transform.scale=(0.88, 0.88, 0.88) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_60 "Ball 60" transform.position=(10.7, 7.42, 6.71) transform.scale=(0.77, 0.77, 0.77) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_61 "Ball 61" transform.position=(9.71, 5.85, 6.51) transform.scale=(0.86, 0.86, 0.86) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_62 "Ball 62" transform.position=(7.76, 3.44, 4.57) transform.scale=(0.57, 0.57, 0.57) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_63 "Ball 63" transform.position=(7.83, 4.69, 5.18) transform.scale=(0.52, 0.52, 0.52) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_64 "Ball 64" transform.position=(10.63, 7.12, 7.12) transform.scale=(0.84, 0.84, 0.84) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_65 "Ball 65" transform.position=(7.55, 6.5, 5.73) transform.scale=(0.48, 0.48, 0.48) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_66 "Ball 66" transform.position=(7.58, 7.28, 6.23) transform.scale=(0.54, 0.54, 0.54) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_67 "Ball 67" transform.position=(7.67, 1.03, 4.43) transform.scale=(0.53, 0.53, 0.53) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_68 "Ball 68" transform.position=(10.12, 4.29, 7.25) transform.scale=(0.67, 0.67, 0.67) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_69 "Ball 69" transform.position=(7.32, 9.7, 4.26) transform.scale=(0.5, 0.5, 0.5) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_70 "Ball 70" transform.position=(7.54, 2.57, 7.02) transform.scale=(0.71, 0.71, 0.71) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_71 "Ball 71" transform.position=(9.47, 4.51, 7.17) transform.scale=(0.87, 0.87, 0.87) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_72 "Ball 72" transform.position=(10.23, 2.01, 6.21) transform.scale=(0.83, 0.83, 0.83) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_73 "Ball 73" transform.position=(10.88, 9.25, 5.52) transform.scale=(0.58, 0.58, 0.58) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_74 "Ball 74" transform.position=(10.82, 5.68, 6.14) transform.scale=(0.87, 0.87, 0.87) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_75 "Ball 75" transform.position=(8.07, 6.08, 4.79) transform.scale=(0.87, 0.87, 0.87) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_76 "Ball 76" transform.position=(7.71, 4.18, 6.91) transform.scale=(0.84, 0.84, 0.84) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_77 "Ball 77" transform.position=(10.68, 7.02, 5.72) transform.scale=(0.48, 0.48, 0.48) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_78 "Ball 78" transform.position=(8.7, 7.11, 5.22) transform.scale=(0.78, 0.78, 0.78) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_79 "Ball 79" transform.position=(10.37, 2.49, 5.06) transform.scale=(0.82, 0.82, 0.82) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_80 "Ball 80" transform.position=(10.5, 5.75, 7.04) transform.scale=(0.61, 0.61, 0.61) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_81 "Ball 81" transform.position=(7.08, 3.31, 5.66) transform.scale=(0.69, 0.69, 0.69) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_82 "Ball 82" transform.position=(10.04, 9.1, 7.94) transform.scale=(0.54, 0.54, 0.54) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_83 "Ball 83" transform.position=(9.94, 5.26, 6.88) transform.scale=(0.52, 0.52, 0.52) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_84 "Ball 84" transform.position=(8.51, 8.27, 5.81) transform.scale=(0.53, 0.53, 0.53) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_85 "Ball 85" transform.position=(10.79, 6.08, 4.2) transform.scale=(0.57, 0.57, 0.57) mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.roughness=0.3 body.bounce=0.55
+entity ball_86 "Ball 86" transform.position=(9.44, 2.7, 7.24) transform.scale=(0.64, 0.64, 0.64) mesh.shape=sphere material.color=(0.024222942, 0.68002033, 0.91575015) material.roughness=0.3 body.bounce=0.55
+entity ball_87 "Ball 87" transform.position=(7.03, 6.13, 5.07) transform.scale=(0.79, 0.79, 0.79) mesh.shape=sphere material.color=(0.26317474, 0.07176145, 1.0) material.roughness=0.3 body.bounce=0.55
+entity ball_88 "Ball 88" transform.position=(9.11, 2.41, 4.26) transform.scale=(0.69, 0.69, 0.69) mesh.shape=sphere material.color=(0.038472746, 0.5604992, 0.10114516) material.roughness=0.3 body.bounce=0.55
+entity ball_89 "Ball 89" transform.position=(9.32, 5.98, 5.42) transform.scale=(0.45, 0.45, 0.45) mesh.shape=sphere material.color=(1.0, 0.25902736, 0.009696328) material.roughness=0.3 body.bounce=0.55
+entity ball_90 "Ball 90" transform.position=(9.71, 3.04, 5.14) transform.scale=(0.65, 0.65, 0.65) mesh.shape=sphere material.color=(0.024222942, 0.14799802, 1.0) material.roughness=0.3 body.bounce=0.55
+entity carousel "Carousel" transform.position=(-9.0, 1.2, 5.0) spin.speed=40.0
+entity rider_1 "Rider 1" transform.position=(2.0, 0.0, 0.0) transform.scale=(0.9, 0.9, 0.9) parent.entity=@carousel mesh material.color=(0.024222942, 0.14799802, 1.0) material.metallic=0.4 material.roughness=0.35 spin.axis=(1.0, 1.0, 0.0) spin.speed=70.0
+entity rider_2 "Rider 2" transform.position=(0.62, 0.0, 1.9) transform.scale=(0.9, 0.9, 0.9) parent.entity=@carousel mesh.shape=sphere material.color=(1.0, 0.024222942, 0.63877946) material.metallic=0.4 material.roughness=0.35 spin.axis=(1.0, 1.0, 0.0) spin.speed=70.0
+entity rider_3 "Rider 3" transform.position=(-1.62, 0.0, 1.18) transform.scale=(0.9, 0.9, 0.9) parent.entity=@carousel mesh.shape=cone material.color=(0.038472746, 0.5604992, 0.10114516) material.metallic=0.4 material.roughness=0.35 spin.axis=(1.0, 1.0, 0.0) spin.speed=70.0
+entity rider_4 "Rider 4" transform.position=(-1.62, 0.0, -1.18) transform.scale=(0.9, 0.9, 0.9) parent.entity=@carousel mesh.shape=cylinder material.color=(0.26317474, 0.07176145, 1.0) material.metallic=0.4 material.roughness=0.35 spin.axis=(1.0, 1.0, 0.0) spin.speed=70.0
+entity rider_5 "Rider 5" transform.position=(0.62, 0.0, -1.9) transform.scale=(0.9, 0.9, 0.9) parent.entity=@carousel mesh.shape=torus material.color=(0.78931373, 0.02775528, 0.022012994) material.metallic=0.4 material.roughness=0.35 spin.axis=(1.0, 1.0, 0.0) spin.speed=70.0

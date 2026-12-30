@@ -1,0 +1,11 @@
+/// `gltf`: reads glTF 2.0 models. It gets bytes and returns plain data; the host finds the files.
+Package {
+    name: "gltf"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

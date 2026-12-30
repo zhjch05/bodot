@@ -1,0 +1,206 @@
+namespace bodot
+
+pub struct SaveJob { priv guard: Guard, pub document:u64, pub origin: str, pub path: str, pub revision: u64, pub text: str, pub close: bool }
+
+fn document_id(a:App,i:u64) -> u64 { if i==a.tab { a.document } else { a.tabs[i].document } }
+
+fn authored(a: App, i: u64) -> str {
+    if i != a.tab { return engine.save(a.tabs[i].w) }
+    if a.before is .Some(w) { return engine.save(w) }
+    engine.save(a.w)
+}
+
+fn queue_save(mut a: App, i: u64, target: str, close: bool) {
+    if i >= a.tabs.len() { return }
+    if target.starts_with("blood:") { a.tell(.Bad,"Use Save As to export a Blood scene"); return }
+    let origin = a.tab_path(i)
+    if origin != target {
+        for j in 0..a.tabs.len() { if a.tab_path(j) == target { a.tell(.Bad,"Already open"); return } }
+    }
+    let rev = if i == a.tab { if a.before is .Some(_) { a.play_rev } else { a.rev } } else { a.tabs[i].rev }
+    let document=document_id(a,i)
+    let guard = if i != a.tab { scene_guard(a.tabs[i].w) }
+        else if a.before is .Some(w) { scene_guard(w) } else { scene_guard(a.w) }
+    a.todo.push(.Write(SaveJob { guard,document,origin, path:target.clone(),revision:rev,text:authored(a,i),close }))
+}
+
+fn saved_job(mut a: App, job: SaveJob) {
+    for i in 0..a.tabs.len() {
+        if document_id(a,i)!=job.document || a.tab_path(i) != job.origin { continue }
+        let revision = revision_of(job.guard,job.text)
+        if i == a.tab {
+            a.w.document.disk = job.text.clone()
+            a.w.document.revision = revision.clone()
+            if std.mem.replace(mut a.before,.None) is .Some(w) { w.document.disk=job.text.clone(); w.document.revision = revision.clone(); a.before = .Some(move w) }
+        } else { a.tabs[i].w.document.disk=job.text.clone(); a.tabs[i].w.document.revision = revision.clone() }
+        if i == a.tab { a.path = job.path.clone(); a.saved = job.revision }
+        else { a.tabs[i].path = job.path.clone(); a.tabs[i].saved = job.revision }
+        if job.close && !a.tab_dirty(i) { close_tab(mut a,i) }
+        break
+    }
+}
+
+fn write_scene(mut a: App, job: SaveJob) needs { std.sys.Fs } {
+    let live=false
+    for i in 0..a.tabs.len() {
+        if document_id(a,i)==job.document && a.tab_path(i)==job.origin { live=true }
+        else if a.tab_path(i)==job.path { a.tell(.Bad,"Already open"); return }
+    }
+    if !live { a.tell(.Bad,"Save cancelled after closing or renaming"); return }
+    try {
+        if !std.sys.Fs.exists("scenes")? { std.sys.Fs.create_dir("scenes")? }
+        let error = publish(job.path,job.text,job.guard,job.origin!=job.path || job.guard.expected=="")
+        if error.starts_with("conflict:") && job.origin==job.path && job.guard.expected!="" {
+            let retry=retry_save(mut a,job)
+            if retry!="" { report_conflict(mut a,retry); return }
+        } else {
+            if error!="" { a.log("! $error"); a.tell(.Bad,error); return }
+            saved_job(mut a,job)
+        }
+        if a.path==job.path { a.conflict="" }
+        a.log("saved ${job.path}")
+        a.tell(.Good,"Saved ${stem(job.path)}")
+        a.files = scenes()
+    } catch { _ => { a.tell(.Bad,"Save failed"); a.log("! cannot write ${job.path}") } }
+}
+
+fn preferences(a: App) -> str {
+    "${a.lay.left} ${a.lay.right} ${a.lay.dock} ${a.lay.files} ${a.left_on} ${a.right_on} ${a.dock_on} ${a.steps.x} ${a.steps.y} ${a.steps.z} ${a.snap} ${a.grid}"
+}
+
+fn read_preferences(mut a: App, s: str) {
+    let f = s.split(" ")
+    if f.len()!=12 { return }
+    let nums: Vec<f32> = []
+    for i in [0u64,1,2,3,7,8,9] {
+        let .Some(.Float { v }) = ecs.parse(.Float,f[i]) else { return }
+        if !std.f32.is_finite(v) || v <= 0.0 { return }
+        nums.push(v)
+    }
+    a.lay = Lay { left:std.f32.clamp(nums[0],200.0,420.0),right:std.f32.clamp(nums[1],280.0,460.0),
+        dock:std.f32.clamp(nums[2],130.0,std.f32.max(131.0,a.start.y-420.0)),files:std.f32.clamp(nums[3],110.0,std.f32.max(111.0,a.start.y-380.0)) }
+    a.left_on = f[4]=="true"
+    a.right_on = f[5]=="true"
+    a.dock_on = f[6]=="true"
+    a.steps = math.Vec3.new(nums[4],nums[5],nums[6])
+    a.snap = f[10]=="true"
+    a.grid = f[11]=="true"
+}
+
+priv const RECOVERY: str = ".bodot/recovery.txt"
+priv const PREFS: str = ".bodot/preferences.txt"
+
+fn load_workspace(mut a: App) needs { std.sys.Fs } {
+    try { read_preferences(mut a,std.sys.Fs.read_text(PREFS)?) } catch { _ => () }
+    try { a.recover = std.sys.Fs.read_text(RECOVERY)? } catch { _ => () }
+    if a.recover.len>0 { let _ = dependencies(mut a.w,a.recover); a.dock_on=true; a.dock=.Tools }
+}
+
+fn recovery_key(a: App) -> str {
+    let s = ""
+    for i in 0..a.tabs.len() {
+        if !a.tab_dirty(i) { continue }
+        let rev = if a.tab == i { if a.before is .Some(_) { a.play_rev } else { a.rev } } else { a.tabs[i].rev }
+        s = s.concat("${document_id(a,i)} ${a.tab_path(i)} $rev\n")
+    }
+    s
+}
+
+fn recovery_text(a: App) -> str {
+    let first = true
+    let b = std.text.Builder.new()
+    for i in 0..a.tabs.len() {
+        if !a.tab_dirty(i) { continue }
+        if !first { b.push_str("\n") }
+        first = false
+        b.push_line("// recover ${a.tab_path(i)}")
+        let text = authored(a,i)
+        b.push_str(text)
+    }
+    b.finish()
+}
+
+fn recover_tabs(mut a: App) {
+    let text = a.recover.clone()
+    let parts="\n".concat(text).split("\n// recover ")
+    if parts.len()<2 || parts[0].len>0 { a.tell(.Bad,"Invalid recovery file"); return }
+    for part in parts {
+        if part.len==0 { continue }
+        let k = part.find("\n") ?? part.len
+        if k==part.len { a.tell(.Bad,"Truncated recovery header"); return }
+        let probe = a.w.empty_like()
+        if !engine.load(mut probe,part[k+1..part.len].clone()).ok { a.tell(.Bad,"Invalid recovery file"); return }
+    }
+    for part in parts {
+        if part.len==0 { continue }
+        let k = part.find("\n") ?? part.len
+        let path = free_path(a)
+        a.open_tab(path,part[k+1..part.len].clone())
+        a.saved=0xffffffffffffffff
+        a.log("Recovered ${part[0..k]} as $path")
+    }
+    a.recover=""
+    a.checkpoint="!"
+}
+
+/// Called periodically by the owning window, and once more on clean exit.
+fn checkpoint(mut a: App) needs { std.sys.Fs } {
+    let prefs = preferences(a)
+    if prefs != a.last_prefs {
+        try { std.sys.Fs.write_atomic(PREFS,std.bytes.of_str(prefs).view_of())?; a.last_prefs=prefs.clone() } catch { _ => a.log("! preferences write failed") }
+    }
+    if a.recover.len>0 || a.h.is_open { return }
+    let key = recovery_key(a)
+    if key == a.checkpoint { return }
+    try {
+        if key.len==0 { if std.sys.Fs.exists(RECOVERY)? { std.sys.Fs.remove(RECOVERY)? } }
+        else { std.sys.Fs.write_atomic(RECOVERY,std.bytes.of_str(recovery_text(a)).view_of())? }
+        a.checkpoint=key.clone()
+    } catch { _ => a.log("! recovery write failed") }
+}
+
+/// Reconcile a queued save on a private copy. A second writer may beat us
+/// during planning, so publish checks the new disk snapshot again under lock.
+fn retry_save(mut a: App, job: SaveJob) -> str needs { std.sys.Fs } {
+    for i in 0..a.tabs.len() {
+        if document_id(a,i)!=job.document || a.tab_path(i)!=job.origin { continue }
+        if i==a.tab && (a.mode!=.Edit || a.typing || a.agent.state!=.Idle) { return "conflict: finish editing or playing first" }
+        let s = if i==a.tab {
+            Sheet { document:a.document,path:a.path.clone(),w:a.w.clone(),h:a.h.clone(),sel:a.sel.clone(),
+                only:a.only.clone(),goal:a.goal,rev:a.rev,saved:a.saved }
+        } else { a.tabs[i].clone() }
+        if s.rev!=job.revision || s.w.document.revision!=job.guard.expected || engine.save(s.w)!=job.text {
+            return "conflict: save request superseded"
+        }
+        let next=s.w.empty_like()
+        let text=scene_source(next,job.path)
+        if text=="" { return "conflict: missing scene" }
+        let missing=dependencies(mut next,text)
+        if missing!="" { return missing }
+        let r=engine.load(mut next,text)
+        if !r.ok { return r.text.clone() }
+        let guard=scene_guard(next)
+        guard.expected=revision_of(guard,text)
+        next.document.revision=guard.expected.clone()
+        let error=reconcile(mut s.w,mut s.h,mut s.sel,mut s.only,mut s.rev,mut s.saved,move next)
+        if error!="" { return error }
+        let merged=engine.save(s.w)
+        let failed=publish(job.path,merged,guard,false)
+        if failed!="" { return failed }
+        s.w.document.disk=merged.clone()
+        s.w.document.revision=revision_of(guard,merged)
+        s.saved=s.rev
+        if i==a.tab {
+            a.w=std.mem.replace(mut s.w,ecs.World.new<engine.Table>())
+            a.h=std.mem.replace(mut s.h,ecs.History.new())
+            a.sel=std.mem.replace(mut s.sel,[])
+            a.only=std.mem.replace(mut s.only,[])
+            a.rev=s.rev
+            a.saved=s.saved
+            invalidate_scene(mut a)
+        } else { a.tabs[i]=move s }
+        if job.close { close_tab(mut a,i) }
+        return ""
+    }
+    "conflict: document closed"
+}

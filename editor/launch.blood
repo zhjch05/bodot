@@ -1,0 +1,124 @@
+/// Resolve callbacks on the calling worker from the exact schedule installed
+/// at startup. A worker keeps only the requested binding.
+namespace bodot
+
+@deriver(bodot.derive_schedule, outputs: ["layer {T}_workers"], uses: [bodot.GameSchedule, bodot.lookup_system, bodot.collect_systems, bodot.copy_system, bodot.copy_schedule])
+pub trait Schedule {}
+
+pub fn copy_system(s: System) -> System { s.clone() }
+
+pub fn derive_schedule(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Fn { sig, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "expected a schedule function" } }
+    if sig.needs.len() != 0 || sig.fails.len() != 0 {
+        fail std.meta.Refused { field: "", reason: "a schedule must be pure" }
+    }
+    let b = std.meta.builder(s)
+    let scheduler = std.meta.declared_use(s, "bodot.GameSchedule")?
+    if sig.params.len() == 1 {
+        let p = sig.params[0]
+        let .Named { def, .. } = s.types[p.ty.id] else { fail std.meta.Refused { field: p.name.clone(), reason: "expected mut bodot.Systems" } }
+        if std.meta.def_info(s, def).path != "bodot.Systems" || !(p.convention is .Inout) || !(s.types[sig.return_type.id] is .Unit) {
+            fail std.meta.Refused { field: p.name.clone(), reason: "expected fn systems(mut app: bodot.Systems)" }
+        }
+        let lookup = std.meta.declared_use(s, "bodot.lookup_system")?
+        let collect = std.meta.declared_use(s, "bodot.collect_systems")?
+        let build = std.meta.push_expr(mut b, .Def { target: s.target })
+        let slot = std.meta.param(mut b, 0)
+        let fetch = std.meta.ImplFn { name: "fetch", overflow: .Default, body: quote { $lookup($build, $slot) } }
+        let all = std.meta.ImplFn { name: "all", overflow: .Default, body: quote { $collect($build) } }
+        return std.meta.items(b, [.Layer { name: "${info.name}_workers", params: [], needs: [], ops: [fetch, all], target: .Some(scheduler) }])
+    }
+    if sig.params.len() != 0 { fail std.meta.Refused { field: "", reason: "expected one mut bodot.Systems parameter" } }
+    let .Array { elem, .. } = s.types[sig.return_type.id] else {
+        fail std.meta.Refused { field: "", reason: "take mut bodot.Systems or return a fixed array of bodot.System" }
+    }
+    let .Named { def, .. } = s.types[elem.id] else { fail std.meta.Refused { field: "", reason: "expected bodot.System entries" } }
+    if std.meta.def_info(s, def).path != "bodot.System" { fail std.meta.Refused { field: "", reason: "expected bodot.System entries" } }
+    let copy = std.meta.declared_use(s, "bodot.copy_system")?
+    let slot = std.meta.param(mut b, 0)
+    let systems = std.meta.fn_call(mut b, s.target, [])
+    let element = std.meta.push_expr(mut b, .Index { base: systems, index: slot })
+    let fetch = std.meta.ImplFn { name: "fetch", overflow: .Default, body: quote { $copy($element) } }
+    let collect = std.meta.declared_use(s, "bodot.copy_schedule")?
+    let all = std.meta.ImplFn { name: "all", overflow: .Default, body: quote { $collect($systems) } }
+    std.meta.items(b, [.Layer { name: "${info.name}_workers", params: [], needs: [], ops: [fetch, all], target: .Some(scheduler) }])
+}
+
+pub shareable service GameSchedule {
+    fn fetch(slot: u64) -> System
+    fn all() -> Vec<System>
+}
+
+pub fn copy_schedule(systems: [System]) -> Vec<System> {
+    let result: Vec<System> = []
+    for s in systems { result.push(s.clone()) }
+    result
+}
+
+pub layer GameWorkers: Scheduler needs { GameSchedule } {
+    fn fetch(slot: u64) -> System { GameSchedule.fetch(slot) }
+}
+
+pub fn launch(scene: str) -> u8 needs { std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, GameSchedule } {
+    launch_project(Project.new(scene))
+}
+
+pub fn launch_project(move app: Project) -> u8 needs { std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, GameSchedule } {
+    provide { GameWorkers } {
+        if app.setup_error != "" { say("Invalid template: ${app.setup_error}"); return 1 }
+        let scene = app.scene.clone()
+        let error = app.install(GameSchedule.all())
+        if error != "" { say("Invalid schedule for $scene\n$error"); return 1 }
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "plan" { std.sys.Stdio.write_out(if args.contains("--verbose") { app.explain() } else { app.plan() }) ?? (); return 0 }
+        app.parallel = !args.contains("--serial")
+        return run_scheduled(app)
+    }
+}
+
+/// Blood requires std.Unsafe to remain explicit at the application root.
+pub bundle Host = { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks }
+
+/// The same pure registration function runs at install and at worker dispatch.
+/// During dispatch we count slots and retain just one callback, without growing a list.
+pub struct Systems {
+    priv wanted: Option<u64> = .None,
+    priv cursor: u64 = 0,
+    priv selected: Option<System> = .None,
+    priv entries: Vec<System> = [],
+}
+
+pub fn Systems.add_systems(mut app: Systems, phase: SchedulePhase, entries: [System]) {
+    if app.wanted is .Some(slot) {
+        let first = app.cursor
+        app.cursor += entries.len
+        if slot >= first && slot < app.cursor {
+            app.selected = .Some(entries[slot - first].clone().in_phase(phase))
+        }
+        return
+    }
+    for entry in entries { app.entries.push(entry.clone().in_phase(phase)) }
+}
+
+pub fn collect_systems(build: fn(mut Systems) -> ()) -> Vec<System> {
+    let app = Systems {}
+    build(mut app)
+    move app.entries
+}
+
+pub fn lookup_system(build: fn(mut Systems) -> (), slot: u64) -> System {
+    let app = Systems { wanted: .Some(slot) }
+    build(mut app)
+    let .Some(entry) = move app.selected else { assert false; return System { name: "", bind: { mut _q => () } } }
+    move entry
+}
+
+pub fn Project.template(move app: Project, name: str, scene: engine.Scene) -> Project {
+    if app.setup_error == "" { app.setup_error = app.add_scene("blood:$name", scene) }
+    move app
+}
+
+pub fn Project.run(move app: Project) -> u8 needs { std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, GameSchedule } {
+    launch_project(move app)
+}

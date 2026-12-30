@@ -1,0 +1,33 @@
+namespace cascade3d
+
+fn project() -> bodot.Project {
+    let app = bodot.Project.new("scenes/cascade-3d.bdsn")
+    app.add_startup(start_paddles)
+    app.add_system(.FixedUpdate, reverse_paddles)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        return bodot.run(project())
+    }
+}
+
+fn start_paddles(mut w: ecs.World<engine.Table>) { drive(mut w, false) }
+
+fn reverse_paddles(mut w: ecs.World<engine.Table>, input: engine.Input, _dt: f32) {
+    if input.hit(engine.KEY_SPACE) { drive(mut w, true) }
+}
+
+priv fn drive(mut w: ecs.World<engine.Table>, reverse: bool) {
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], engine.NAME | engine.BODY, 0) { continue }
+        for r in 0..w.tables[i].body.len() {
+            let name = w.tables[i].name.all()[r].text
+            if name != "Paddle -1" && name != "Paddle 1" { continue }
+            let speed: f32 = if name == "Paddle -1" { -95.0 } else { 95.0 }
+            let bodies = w.tables[i].body.edit()
+            bodies[r].turn.z = if reverse { -bodies[r].turn.z } else { speed }
+        }
+    }
+}

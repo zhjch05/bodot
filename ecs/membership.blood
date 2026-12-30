@@ -1,0 +1,88 @@
+/// The first word is inline. Additional words exist only up to the highest
+/// active component. Keep trailing zeroes out of stored sets.
+namespace ecs
+
+pub struct Membership {
+    pub low:u64 = 0,
+    pub extra:Vec<u64> = [],
+}
+
+pub fn flag(bit:u64) -> u64 { if bit<64 { 1u64<<bit } else { 0 } }
+
+pub fn single(bit:u64) -> Membership {
+    let bits=Membership {}
+    bits.put(bit,true)
+    move bits
+}
+
+pub fn Membership.has(bits:Membership,bit:u64) -> bool {
+    if bit<64 { return bits.low & (1u64<<bit)!=0 }
+    let i=bit/64-1
+    i<bits.extra.len() && bits.extra[i] & (1u64<<(bit%64))!=0
+}
+
+fn trim_words(mut bits:Membership) {
+    while bits.extra.len()>0 && bits.extra[bits.extra.len()-1]==0 { bits.extra.truncate(bits.extra.len()-1) }
+}
+
+pub fn Membership.put(mut bits:Membership,bit:u64,on:bool) {
+    let f=1u64<<(bit%64)
+    if bit<64 {
+        bits.low=if on { bits.low|f } else { bits.low & ~f }
+        return
+    }
+    let i=bit/64-1
+    if !on && i>=bits.extra.len() { return }
+    while bits.extra.len()<=i { bits.extra.push(0) }
+    bits.extra[i]=if on { bits.extra[i]|f } else { bits.extra[i] & ~f }
+    if !on { trim_words(mut bits) }
+}
+
+pub fn Membership.empty(bits:Membership) -> bool { bits.low==0 && bits.extra.len()==0 }
+
+pub fn Membership.overlaps(a:Membership,b:Membership) -> bool {
+    if a.low & b.low!=0 { return true }
+    for i in 0..a.extra.len() {
+        if i>=b.extra.len() { break }
+        if a.extra[i]&b.extra[i]!=0 { return true }
+    }
+    false
+}
+
+pub fn Membership.same(a:Membership,b:Membership) -> bool {
+    if a.low!=b.low || a.extra.len()!=b.extra.len() { return false }
+    for i in 0..a.extra.len() { if a.extra[i]!=b.extra[i] { return false } }
+    true
+}
+
+pub fn Membership.minus(a:Membership,b:Membership) -> Membership {
+    let out=a.clone()
+    out.low &= ~b.low
+    for i in 0..out.extra.len() {
+        if i>=b.extra.len() { break }
+        out.extra[i] &= ~b.extra[i]
+    }
+    trim_words(mut out)
+    move out
+}
+
+pub fn Membership.toggled(a:Membership,b:Membership) -> Membership {
+    let out=a.clone()
+    out.low=out.low^b.low
+    for i in 0..b.extra.len() {
+        if i==out.extra.len() { out.extra.push(0) }
+        out.extra[i]=out.extra[i]^b.extra[i]
+    }
+    trim_words(mut out)
+    move out
+}
+
+pub fn Membership.plus(a:Membership,b:Membership) -> Membership {
+    let out=a.clone()
+    out.low |= b.low
+    for i in 0..b.extra.len() {
+        if i==out.extra.len() { out.extra.push(0) }
+        out.extra[i] |= b.extra[i]
+    }
+    move out
+}

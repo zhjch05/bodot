@@ -1,0 +1,27 @@
+namespace bench
+
+/// Time the same fixed ticks as the playable scenes, excluding loading and rendering.
+fn physics(file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => { say("cannot read $file"); return 1 } }
+    let w = ecs.World.new<engine.Table>()
+    let loaded = engine.load(mut w, text)
+    if !loaded.ok { say(loaded.text); return 1 }
+    let p = engine.Physics.new()
+    let samples: Vec<u64> = []
+    let (contacts, awake, events, total) = (0u64, 0u64, 0u64, 0u64)
+    for tick in 0..600 {
+        let start = std.perf.now_ns()
+        p.step(mut w, engine.STEP)
+        let ns = std.perf.now_ns() - start
+        if tick < 120 { continue }
+        samples.push(ns)
+        total += ns
+        contacts += p.counts().contacts
+        awake += p.counts().awake
+        events += p.touches.len()
+    }
+    samples.sort()
+    let n = samples.len()
+    say("$file,$n,${samples[n / 2]},${samples[(95 * n - 1) / 100]},${total / n},${awake / n},${contacts / n},$events")
+    0
+}

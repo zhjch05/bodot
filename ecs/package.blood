@@ -1,0 +1,7 @@
+/// `ecs`: archetype storage, queries, reflection and undoable edits. Pure data: no capabilities.
+Package {
+    name: "ecs"
+    src: "."
+    caps: []
+    deps: [Dep { name: "resources" }, Dep { name: "math", source: .Blood }]
+}

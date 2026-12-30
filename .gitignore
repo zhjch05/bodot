@@ -1,0 +1,6 @@
+/out/
+/.bodot/
+.blood/
+*.o
+.DS_Store
+/stress/rapier/target/

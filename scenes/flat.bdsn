@@ -1,0 +1,75 @@
+scene 2 flat
+// 2D: the same engine with rules.flat. Z only decides what is in front.
+entity rules "Rules" rules rules.flat=true
+entity camera "Camera" camera.height=16.5 transform.position=(0, 6.5, 24)
+entity backdrop "Backdrop" sprite transform.position=(0, 6, -1.5) transform.scale=(60, 30, 0.2) sprite.color=(0.10, 0.11, 0.17)
+entity ground "Ground" sprite transform.position=(0, -1, 0) transform.scale=(60, 2, 3) sprite.color=(0.17, 0.18, 0.26)
+entity left_bank "Left bank" sprite collider transform.position=(-10, 1.5, 0) transform.scale=(6, 3, 2) sprite.color=#3b4468
+entity right_bank "Right bank" sprite collider transform.position=(1, 1.5, 0) transform.scale=(4, 3, 2) sprite.color=#3b4468
+entity plank_1 "Plank 1" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@left_bank transform.position=(-6.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_2 "Plank 2" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_1 transform.position=(-6.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_3 "Plank 3" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_2 transform.position=(-5.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_4 "Plank 4" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_3 transform.position=(-5.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_5 "Plank 5" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_4 transform.position=(-4.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_6 "Plank 6" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_5 transform.position=(-4.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_7 "Plank 7" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_6 transform.position=(-3.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_8 "Plank 8" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_7 transform.position=(-3.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_9 "Plank 9" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_8 transform.position=(-2.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_10 "Plank 10" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_9 transform.position=(-2.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_11 "Plank 11" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_10 transform.position=(-1.75, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity plank_12 "Plank 12" sprite body body.mass=0.6 joint joint.kind=hinge joint.anchor=(-0.5, 0, 0) joint.to=@plank_11 transform.position=(-1.25, 2.9, 0) transform.scale=(0.48, 0.2, 1.2) sprite.color=#c98f56
+entity clasp "Clasp" parent.entity=@plank_12 joint joint.kind=hinge joint.to=@right_bank transform.position=(0.5, 0, 0)
+entity toy_1 "Toy 1" sprite body transform.position=(-5.5, 5, 0) transform.rotation=(0, 0, 0) transform.scale=0.7 sprite.color=#ff5a3c
+entity toy_2 "Toy 2" sprite.disk=true body transform.position=(-4.7, 5.8, 0) transform.rotation=(0, 0, 17) transform.scale=0.7 sprite.color=#ffc14d
+entity toy_3 "Toy 3" sprite body transform.position=(-3.9, 6.6, 0) transform.rotation=(0, 0, 34) transform.scale=0.7 sprite.color=#3cc8ff
+entity toy_4 "Toy 4" sprite.disk=true body transform.position=(-3.1, 7.4, 0) transform.rotation=(0, 0, 51) transform.scale=0.7 sprite.color=#8b5cff
+entity toy_5 "Toy 5" sprite body transform.position=(-2.3, 8.2, 0) transform.rotation=(0, 0, 68) transform.scale=0.7 sprite.color=#ff4fa3
+entity toy_6 "Toy 6" sprite.disk=true body transform.position=(-5.5, 9, 0) transform.rotation=(0, 0, 85) transform.scale=0.7 sprite.color=#45d18a
+entity toy_7 "Toy 7" sprite body transform.position=(-4.7, 9.8, 0) transform.rotation=(0, 0, 102) transform.scale=0.7 sprite.color=#ff5a3c
+entity toy_8 "Toy 8" sprite.disk=true body transform.position=(-3.9, 10.6, 0) transform.rotation=(0, 0, 119) transform.scale=0.7 sprite.color=#ffc14d
+entity toy_9 "Toy 9" sprite body transform.position=(-3.1, 11.4, 0) transform.rotation=(0, 0, 136) transform.scale=0.7 sprite.color=#3cc8ff
+entity toy_10 "Toy 10" sprite.disk=true body transform.position=(-2.3, 12.2, 0) transform.rotation=(0, 0, 153) transform.scale=0.7 sprite.color=#8b5cff
+entity toy_11 "Toy 11" sprite body transform.position=(-5.5, 13, 0) transform.rotation=(0, 0, 170) transform.scale=0.7 sprite.color=#ff4fa3
+entity toy_12 "Toy 12" sprite.disk=true body transform.position=(-4.7, 13.8, 0) transform.rotation=(0, 0, 187) transform.scale=0.7 sprite.color=#45d18a
+entity toy_13 "Toy 13" sprite body transform.position=(-3.9, 14.6, 0) transform.rotation=(0, 0, 204) transform.scale=0.7 sprite.color=#ff5a3c
+entity toy_14 "Toy 14" sprite.disk=true body transform.position=(-3.1, 15.4, 0) transform.rotation=(0, 0, 221) transform.scale=0.7 sprite.color=#ffc14d
+entity block_00 "Block 00" sprite body transform.position=(6.42, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_01 "Block 01" sprite body transform.position=(7.28, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_02 "Block 02" sprite body transform.position=(8.14, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_03 "Block 03" sprite body transform.position=(9, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_04 "Block 04" sprite body transform.position=(9.86, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_05 "Block 05" sprite body transform.position=(10.72, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_06 "Block 06" sprite body transform.position=(11.58, 0.4, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity block_10 "Block 10" sprite body transform.position=(6.85, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_11 "Block 11" sprite body transform.position=(7.71, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_12 "Block 12" sprite body transform.position=(8.57, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_13 "Block 13" sprite body transform.position=(9.43, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_14 "Block 14" sprite body transform.position=(10.29, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_15 "Block 15" sprite body transform.position=(11.15, 1.2, 0) transform.scale=0.8 sprite.color=#ffc14d
+entity block_20 "Block 20" sprite body transform.position=(7.28, 2, 0) transform.scale=0.8 sprite.color=#3cc8ff
+entity block_21 "Block 21" sprite body transform.position=(8.14, 2, 0) transform.scale=0.8 sprite.color=#3cc8ff
+entity block_22 "Block 22" sprite body transform.position=(9, 2, 0) transform.scale=0.8 sprite.color=#3cc8ff
+entity block_23 "Block 23" sprite body transform.position=(9.86, 2, 0) transform.scale=0.8 sprite.color=#3cc8ff
+entity block_24 "Block 24" sprite body transform.position=(10.72, 2, 0) transform.scale=0.8 sprite.color=#3cc8ff
+entity block_30 "Block 30" sprite body transform.position=(7.71, 2.8, 0) transform.scale=0.8 sprite.color=#8b5cff
+entity block_31 "Block 31" sprite body transform.position=(8.57, 2.8, 0) transform.scale=0.8 sprite.color=#8b5cff
+entity block_32 "Block 32" sprite body transform.position=(9.43, 2.8, 0) transform.scale=0.8 sprite.color=#8b5cff
+entity block_33 "Block 33" sprite body transform.position=(10.29, 2.8, 0) transform.scale=0.8 sprite.color=#8b5cff
+entity block_40 "Block 40" sprite body transform.position=(8.14, 3.6, 0) transform.scale=0.8 sprite.color=#ff4fa3
+entity block_41 "Block 41" sprite body transform.position=(9, 3.6, 0) transform.scale=0.8 sprite.color=#ff4fa3
+entity block_42 "Block 42" sprite body transform.position=(9.86, 3.6, 0) transform.scale=0.8 sprite.color=#ff4fa3
+entity block_50 "Block 50" sprite body transform.position=(8.57, 4.4, 0) transform.scale=0.8 sprite.color=#45d18a
+entity block_51 "Block 51" sprite body transform.position=(9.43, 4.4, 0) transform.scale=0.8 sprite.color=#45d18a
+entity block_60 "Block 60" sprite body transform.position=(9, 5.2, 0) transform.scale=0.8 sprite.color=#ff5a3c
+entity rotor "Rotor" sprite body body.mass=0 spin.axis=(0, 0, 1) spin.speed=90 transform.position=(1, 6.2, 0) transform.scale=(3.6, 0.35, 1) sprite.color=#ffc14d
+entity marble_1 "Marble 1" sprite.disk=true body body.bounce=0.5 transform.position=(1, 9, 0) transform.scale=0.5 sprite.color=#3cc8ff
+entity marble_2 "Marble 2" sprite.disk=true body body.bounce=0.5 transform.position=(1.2, 9.7, 0) transform.scale=0.5 sprite.color=#8b5cff
+entity marble_3 "Marble 3" sprite.disk=true body body.bounce=0.5 transform.position=(1.4, 10.4, 0) transform.scale=0.5 sprite.color=#ff4fa3
+entity marble_4 "Marble 4" sprite.disk=true body body.bounce=0.5 transform.position=(1, 11.1, 0) transform.scale=0.5 sprite.color=#45d18a
+entity marble_5 "Marble 5" sprite.disk=true body body.bounce=0.5 transform.position=(1.2, 11.8, 0) transform.scale=0.5 sprite.color=#ff5a3c
+entity marble_6 "Marble 6" sprite.disk=true body body.bounce=0.5 transform.position=(1.4, 12.5, 0) transform.scale=0.5 sprite.color=#ffc14d
+entity marble_7 "Marble 7" sprite.disk=true body body.bounce=0.5 transform.position=(1, 13.2, 0) transform.scale=0.5 sprite.color=#3cc8ff
+entity marble_8 "Marble 8" sprite.disk=true body body.bounce=0.5 transform.position=(1.2, 13.9, 0) transform.scale=0.5 sprite.color=#8b5cff
+entity marble_9 "Marble 9" sprite.disk=true body body.bounce=0.5 transform.position=(1.4, 14.6, 0) transform.scale=0.5 sprite.color=#ff4fa3
+entity marble_10 "Marble 10" sprite.disk=true body body.bounce=0.5 transform.position=(1, 15.3, 0) transform.scale=0.5 sprite.color=#45d18a
+entity pendulum "Pendulum" sprite.disk=true body body.mass=25 joint joint.kind=ball joint.anchor=(-2.6, 2.6, 0) transform.position=(9.2, 8.6, 0) transform.scale=1.5 sprite.color=#3a3d44

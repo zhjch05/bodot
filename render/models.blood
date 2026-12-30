@@ -1,0 +1,217 @@
+/// Imported models on the GPU: buffers, textures and the materials of their parts.
+namespace render
+
+/// How one part is drawn.
+@derive(Copy)
+priv struct Part {
+    count: u32,
+    /// First index, counted in indices.
+    start: u32,
+    base: i32,
+    center: math.Vec3,
+    radius: f32,
+    blend: gltf.Blend,
+    two_sided: bool,
+    /// Colour, roughness and metallic, normal, occlusion, glow.
+    maps: [Obj; 5],
+}
+
+/// A loaded model. Its parts are meshes `first..first + parts`.
+priv struct Loaded { path: str, first: u64, parts: u64, verts: Obj, coat: Obj, index: Obj, textures: Vec<Obj> }
+
+/// What a path stands for: a model, or one that failed to load and shows as a marker.
+pub struct Library {
+    priv loaded: Vec<Loaded>,
+    priv failed: Vec<str>,
+    /// Every part of every model; mesh `SHAPE_COUNT + i` is `parts[i]`.
+    priv parts: Vec<Part>,
+    /// Which entry of `loaded` a part came from; past the end once replaced.
+    priv owner: Vec<u64>,
+    priv skins: Vec<Skin>,
+    priv skin_buffer: Option<Obj>,
+    priv white: Option<Obj>,
+    /// Counts loads and failures, after which entities may draw something else.
+    priv version: u64,
+}
+
+pub fn Library.new() -> Library { Library { loaded: [], failed: [], parts: [], owner: [], skins: [], skin_buffer: .None, white: .None, version: 0 } }
+
+/// Uploads eight-bit RGBA with a full set of mipmaps.
+priv fn upload(dev: Obj, c: Obj, w: u64, h: u64, srgb: bool, pixels: [u8]) -> Obj needs { Mtl } {
+    let d = Mtl.tex_desc(Mtl.tex_class(), if srgb { 71 } else { 70 }, w, h, w > 1 || h > 1)
+    Mtl.set_usage(d, 1)
+    Mtl.set_storage(d, 0)
+    let t = Mtl.texture(dev, d)
+    Mtl.write_pixels(t, Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, pixels, w * 4)
+    if w > 1 || h > 1 {
+        let e = Mtl.blit(c)
+        Mtl.make_mips(e, t)
+        Mtl.end(e)
+    }
+    t
+}
+
+priv fn map_of(ts: Vec<Obj>, i: u32, white: Obj) -> Obj { if i.to_u64() < ts.len() { ts[i.to_u64()] } else { white } }
+
+priv fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// Puts a model on the GPU, replacing the one already at `path`.
+pub fn Renderer.add_model(mut r: Renderer, path: str, m: gltf.Model) needs { Mtl, std.Unsafe } {
+    drain(mut r)
+    drop_model(mut r.models, path)
+    let pool = Mtl.pool_push()
+    let c = Mtl.commands(r.queue)
+    if r.models.white is .None { r.models.white = .Some(upload(r.dev, c, 1, 1, false, [255u8, 255, 255, 255])) }
+    let .Some(white) = r.models.white else { return }
+    let textures: Vec<Obj> = []
+    for p in m.pictures { textures.push(upload(r.dev, c, p.w.to_u64(), p.h.to_u64(), p.srgb, p.pixels.view_of())) }
+    let verts: Vec<f32> = []
+    let coat: Vec<u32> = []
+    let index: Vec<u32> = []
+    let first = r.models.parts.len()
+    for p in m.parts {
+        let s = p.surface
+        r.models.parts.push(Part {
+            count: p.index.len().to_u32(), start: index.len().to_u32(), base: (verts.len() / 6).to_i32(),
+            center: p.center, radius: p.radius, blend: s.blend, two_sided: s.two_sided,
+            maps: [map_of(textures, s.base_map, white), map_of(textures, s.rough_map, white), map_of(textures, s.normal_map, white), map_of(textures, s.shade_map, white), map_of(textures, s.glow_map, white)],
+        })
+        r.models.owner.push(r.models.loaded.len())
+        r.models.skins.push(Skin {
+            color: v4(s.color, s.alpha), glow: v4(s.glow, s.cutoff),
+            surf: std.simd.f32x4.from_array([s.metallic, s.roughness, s.bump, s.shade]),
+            flags: std.simd.u32x4.from_array([flag(s.normal_map != gltf.NONE), flag(s.unlit), flag(s.two_sided), 0]),
+        })
+        for x in p.verts { verts.push(x) }
+        for x in p.paint { coat.push(x) }
+        for x in p.index { index.push(x) }
+    }
+    if textures.len() > 0 { Mtl.commit(c); Mtl.wait(c) }
+    if pool is .Some(p) { Mtl.pool_pop(p) }
+    r.models.loaded.push(Loaded {
+        path: path.clone(), first: first + SHAPE_COUNT, parts: m.parts.len(),
+        verts: Mtl.buffer_f32(r.dev, verts.view_of(), verts.len() * 4, 0),
+        coat: Mtl.buffer_u32(r.dev, coat.view_of(), coat.len() * 4, 0),
+        index: Mtl.buffer_u32(r.dev, index.view_of(), index.len() * 4, 0),
+        textures,
+    })
+    if r.models.skin_buffer is .Some(b) { Mtl.release(b) }
+    let b = Mtl.buffer(r.dev, r.models.skins.len() * 64, 0)
+    for i in 0..r.models.skins.len() { poke(b, i * 64, r.models.skins[i]) }
+    r.models.skin_buffer = .Some(b)
+    // Draw records are sized by the number of meshes.
+    for s in r.slots { drop_slot(s) }
+    r.slots.clear()
+    r.sent.clear()
+    r.models.version += 1
+}
+
+/// Shows a marker wherever the model at `path` is used.
+pub fn Renderer.fail_model(mut r: Renderer, path: str) { if !r.models.failed.contains(path) { r.models.failed.push(path.clone()); r.models.version += 1 } }
+
+/// Frees the model at `path`. Its mesh numbers stay unused, so the others keep theirs.
+priv fn drop_model(mut m: Library, path: str) needs { Mtl } {
+    m.version += 1
+    let keep: Vec<str> = []
+    for p in m.failed { if p != path { keep.push(p.clone()) } }
+    m.failed = keep
+    for l in m.loaded {
+        if l.path != path || l.parts == 0 { continue }
+        for o in [l.verts, l.coat, l.index] { Mtl.release(o) }
+        for t in l.textures { Mtl.release(t) }
+    }
+    for i in 0..m.loaded.len() { if m.loaded[i].path == path { m.loaded[i].path = "\0"; m.loaded[i].parts = 0; m.loaded[i].textures.clear() } }
+}
+
+/// One part of one entity, waiting to be packed.
+@derive(Copy)
+priv struct Piece { table: u32, row: u32, mesh: u32 }
+
+/// Mesh number of the marker for a model that failed to load.
+priv const MARKER: u32 = 0xffff
+
+/// Stamps of everything the pieces of models and their instances are worked out from.
+priv fn model_marks(w: ecs.World<engine.Table>, m: Library) -> Vec<u64> {
+    let out: Vec<u64> = [m.version]
+    for i in 0..w.tables.len() {
+        let t = w.tables[i]
+        // Which tables match depends on their being empty or not, and pieces name them by number.
+        if t.head.mask & (engine.MODEL | engine.TRANSFORM) != engine.MODEL | engine.TRANSFORM || t.head.mask & engine.HIDDEN != 0 { continue }
+        for x in [i, t.head.ids.stamp(), t.model.stamp(), t.transform.stamp(), t.global.stamp(), t.material.stamp()] { out.push(x) }
+    }
+    out
+}
+
+/// Lists what every model entity draws. `first` receives where each model table's rows begin.
+priv fn pieces(w: ecs.World<engine.Table>, m: Library, only: Vec<ecs.Entity>, mut rows: Vec<u64>, mut first: Vec<u64>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let hit: u64 = 0
+    for t in 0..w.tables.len() {
+        first.push(rows.len())
+        if !ecs.matches(w.tables[t], engine.MODEL | engine.TRANSFORM, engine.HIDDEN) { continue }
+        for i in 0..w.tables[t].model.len() {
+            rows.push(out.len())
+            if !engine.visible(w.tables[t],i,only) { continue }
+            // Neighbours usually use the same model.
+            if hit >= m.loaded.len() || m.loaded[hit].path != w.tables[t].model.all()[i].file {
+                hit = m.loaded.len()
+                for k in 0..m.loaded.len() { if m.loaded[k].path == w.tables[t].model.all()[i].file { hit = k; break } }
+            }
+            if hit < m.loaded.len() {
+                for p in 0..m.loaded[hit].parts { out.push(Piece { table: t.to_u32(), row: i.to_u32(), mesh: (m.loaded[hit].first + p).to_u32() }) }
+            } else if m.failed.contains(w.tables[t].model.all()[i].file) { out.push(Piece { table: t.to_u32(), row: i.to_u32(), mesh: MARKER }) }
+        }
+    }
+    rows.push(out.len())
+    out
+}
+
+/// Packs pieces `[at, at + out.len())`.
+priv fn pack_pieces(w: ecs.World<engine.Table>, m: Library, all: [Piece], at: u64, mut out: [Inst]) {
+    for i in 0..out.len() {
+        let p = all[at + i]
+        let t = w.tables[p.table.to_u64()]
+        let r = p.row.to_u64()
+        let x = if t.global.len() > 0 { let g = t.global.all()[r]; engine.Transform { position: g.position, rotation: g.rotation, scale: g.scale } } else { t.transform.all()[r] }
+        let big = std.f32.max(std.f32.abs(x.scale.x), std.f32.max(std.f32.abs(x.scale.y), std.f32.abs(x.scale.z)))
+        let rot = std.simd.f32x4.from_array([x.rotation.x, x.rotation.y, x.rotation.z, x.rotation.w])
+        if p.mesh == MARKER {
+            out[i] = Inst { pos: v4(x.position, big * RADIUS[0]), rot, scale: v4(x.scale, 1.0), mat: std.simd.u32x4.from_array([1.0f32.to_bits(), 0, 0.6f32.to_bits(), 255 << 8]) }
+            continue
+        }
+        let q = m.parts[p.mesh.to_u64() - SHAPE_COUNT]
+        let c = math.Vec3.add(x.position, math.Quat.mul_vec3(x.rotation, math.Vec3.mul(q.center, x.scale)))
+        let s = if r < t.material.len() { t.material.all()[r] } else { engine.Material { color: math.Vec3.ONE, metallic: 1.0, roughness: 1.0, emissive: -1.0 } }
+        out[i] = Inst {
+            pos: v4(c, big * q.radius), rot, scale: v4(x.scale, s.emissive),
+            mat: std.simd.u32x4.from_array([s.color.x.to_bits(), s.color.y.to_bits(), s.color.z.to_bits(), unit8(s.metallic) | unit8(s.roughness) << 8 | p.mesh << 16]),
+        }
+    }
+}
+
+/// Draws the model parts of one view whose blending is `kind`. `lit` binds materials.
+priv fn draw_models(r: Renderer, e: Obj, s: Slot, view: u64, kind: gltf.Blend, lit: bool) needs { Mtl } {
+    let buckets = r.per.len() * LODS
+    let bound: u64 = 0xffff
+    let .Some(skins) = r.models.skin_buffer else { return }
+    if lit || kind == .Cut { Mtl.fs_buffer(e, skins, 0, 7) }
+    for i in 0..r.models.parts.len() {
+        let p = r.models.parts[i]
+        if r.per[SHAPE_COUNT + i] == 0 || p.blend != kind { continue }
+        let l = r.models.loaded[r.models.owner[i]]
+        if bound != r.models.owner[i] {
+            bound = r.models.owner[i]
+            Mtl.vs_buffer(e, l.verts, 0, 4)
+            Mtl.vs_buffer(e, l.coat, 0, 7)
+        }
+        Mtl.cull(e, if p.two_sided { 0 } else { 2 })
+        if lit { for k in 0..5 { Mtl.fs_texture(e, p.maps[k], k + 2) } } else if kind == .Cut { Mtl.fs_texture(e, p.maps[0], 2) }
+        Mtl.draw_indirect(e, 3, 1, l.index, 0, s.args, (view * buckets + (SHAPE_COUNT + i) * LODS) * ARG)
+    }
+}
+
+/// Whether anything drawn this frame blends as `kind`.
+priv fn any_model(r: Renderer, kind: gltf.Blend) -> bool {
+    for i in 0..r.models.parts.len() { if r.models.parts[i].blend == kind && r.per[SHAPE_COUNT + i] > 0 { return true } }
+    false
+}

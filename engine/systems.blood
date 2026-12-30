@@ -1,0 +1,139 @@
+/// The frame's systems. Each takes whole columns, so a system is a loop over slices.
+namespace engine
+
+priv const CHUNK: u64 = 4096
+
+/// What physics cares about. Things like these turn and circle in step with it, so that whatever
+/// rides on them feels the motion.
+const SOLID: u64 = BODY | COLLIDER
+
+/// Applies `Spin` to everything with `with` and nothing in `without`.
+pub fn spin(mut w: ecs.World<Table>, dt: f32, with: u64, without: u64) needs { std.tasks.Tasks } {
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], TRANSFORM | SPIN | with, without) { continue }
+        let t = std.mem.replace(mut w.tables[i], ecs.Table.make<Table>(0))
+        let sp = t.spin.all()
+        std.tasks.par_for_chunks_mut(mut t.transform.edit(), CHUNK, { c, mut xs =>
+            for k in 0..xs.len() {
+                let s = sp[c * CHUNK + k]
+                let q = math.Quat.from_axis_angle(math.Vec3.normalize_or_zero(s.axis), s.speed * dt * 0.017453292)
+                xs[k].rotation = math.Quat.normalize_or_identity(math.Quat.mul(xs[k].rotation, q))
+            }
+        })
+        w.tables[i] = t
+    }
+}
+
+/// Applies `Orbit`, a pure function of time so that scrubbing and replays agree.
+pub fn orbit(mut w: ecs.World<Table>, time: f32, with: u64, without: u64) needs { std.tasks.Tasks } {
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], TRANSFORM | ORBIT | with, without) { continue }
+        let t = std.mem.replace(mut w.tables[i], ecs.Table.make<Table>(0))
+        let ob = t.orbit.all()
+        std.tasks.par_for_chunks_mut(mut t.transform.edit(), CHUNK, { c, mut xs =>
+            for k in 0..xs.len() {
+                let o = ob[c * CHUNK + k]
+                let a = (o.phase + o.speed * time) * 0.017453292
+                xs[k].position = math.Vec3.new(o.center.x + std.f32.cos(a) * o.radius, o.center.y, o.center.z + std.f32.sin(a) * o.radius)
+            }
+        })
+        w.tables[i] = t
+    }
+}
+
+/// Computes `Global` for parented entities, where they or anything above them changed. A pass over
+/// a table settles one more level, and the passes end when nothing moves.
+pub fn propagate(mut w: ecs.World<Table>) {
+    let kids: Vec<u64> = []
+    for i in 0..w.tables.len() {
+        if !ecs.matches(w.tables[i], TRANSFORM | PARENT | GLOBAL, 0) { continue }
+        kids.push(i)
+        let h = w.tables[i].head
+        if h.seen.len() < 2 || h.seen[0] != w.moved || h.seen[1] != w.tables[i].parent.stamp() { let up = parents(w, i); w.tables[i].head.from = up; w.tables[i].head.seen.clear() }
+    }
+    let out: Vec<Global> = []
+    // Parents in a ring never settle, so there is an end to it.
+    for _pass in 0..32 {
+        let any = false
+        for i in kids {
+            let now = marks(w, i)
+            if now == w.tables[i].head.seen { continue }
+            w.tables[i].head.seen = now
+            out.clear()
+            let differs = false
+            for r in 0..w.tables[i].transform.len() {
+                let x = w.tables[i].transform.all()[r]
+                let up = world_transform(w, w.tables[i].parent.all()[r].entity)
+                let g = if up is .Some(u) { compose(u, x) } else { x }
+                let concealed = if w.find(w.tables[i].parent.all()[r].entity) is .Some(l) {
+                    let parent = w.tables[l.table.to_u64()]
+                    parent.head.mask & HIDDEN != 0 || parent.global.len() > 0 && parent.global.all()[l.row.to_u64()].concealed
+                } else { false }
+                let was = w.tables[i].global.all()[r]
+                if concealed != was.concealed || was.position != g.position || was.scale != g.scale || was.rotation.x != g.rotation.x || was.rotation.y != g.rotation.y || was.rotation.z != g.rotation.z || was.rotation.w != g.rotation.w { differs = true }
+                out.push(Global { concealed, position: g.position, rotation: g.rotation, scale: g.scale })
+            }
+            any = true
+            if !differs { continue }
+            let to = w.tables[i].global.edit()
+            for r in 0..to.len() { to[r] = out[r] }
+        }
+        if !any { return }
+    }
+}
+
+/// The tables that hold the parents of table `i`.
+priv fn parents(w: ecs.World<Table>, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in w.tables[i].parent.all() { if w.find(p.entity) is .Some(l) && !out.contains(l.table) { out.push(l.table) } }
+    out
+}
+
+/// Stamps of everything the `Global`s of table `i` are worked out from.
+priv fn marks(w: ecs.World<Table>, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [w.moved, w.tables[i].parent.stamp(), w.tables[i].transform.stamp()]
+    for k in w.tables[i].head.from { out.push(w.tables[k.to_u64()].transform.stamp()); out.push(w.tables[k.to_u64()].global.stamp()) }
+    out
+}
+
+/// `child` expressed in the space of `parent`, as translation, rotation and scale.
+pub fn compose(parent: Transform, child: Transform) -> Transform {
+    Transform {
+        position: math.Vec3.add(parent.position, math.Quat.mul_vec3(parent.rotation, math.Vec3.mul(parent.scale, child.position))),
+        rotation: math.Quat.mul(parent.rotation, child.rotation),
+        scale: math.Vec3.mul(parent.scale, child.scale),
+    }
+}
+
+/// Motion that nothing collides with. It follows the display instead of the fixed step.
+pub fn drift(mut w: ecs.World<Table>, time: f32, dt: f32) needs { std.tasks.Tasks } {
+    spin(mut w, dt, 0, SOLID)
+    orbit(mut w, time, 0, SOLID)
+}
+
+/// Advances everything by one display frame's worth, for hosts without a game.
+pub fn step(mut w: ecs.World<Table>, mut p: Physics, time: f32, dt: f32) needs { std.tasks.Tasks } {
+    drift(mut w, time, dt)
+    for _i in 0..std.num.max((dt / STEP + 0.5).to_u64(), 1) { p.step(mut w, STEP) }
+}
+
+/// The first entity that has every component in `mask`.
+pub fn first(w: ecs.World<Table>, mask: u64) -> Option<ecs.Entity> {
+    for t in w.tables { if ecs.matches(t, mask, 0) && t.head.ids.len() > 0 { return .Some(t.head.ids.all()[0]) } }
+    .None
+}
+
+/// Entities with every component in `mask` whose bounding sphere comes within `r` of `p`.
+pub fn near(w: ecs.World<Table>, mask: u64, p: math.Vec3, r: f32) -> Vec<ecs.Entity> {
+    let out: Vec<ecs.Entity> = []
+    for t in w.tables {
+        if !ecs.matches(t, mask | TRANSFORM, 0) { continue }
+        for i in 0..t.transform.len() {
+            let x = t.transform.all()[i]
+            let d = math.Vec3.sub(x.position, p)
+            let reach = r + std.f32.max(x.scale.x, std.f32.max(x.scale.y, x.scale.z)) * 0.5
+            if math.Vec3.dot(d, d) <= reach * reach { out.push(t.head.ids.all()[i]) }
+        }
+    }
+    out
+}

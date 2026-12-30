@@ -1,0 +1,690 @@
+/// Collision shapes: their mass, bounds and nearest points.
+namespace rigid
+
+@derive(Copy, Eq)
+pub enum Kind { Ball, Capsule, Box, Cylinder, Cone, Hull, Mesh }
+
+/// A shape centred on its own origin. Capsules, cylinders and cones stand along Y.
+@derive(Copy)
+pub struct Shape {
+    pub kind: Kind = .Ball,
+    /// Half size of a box. For round shapes `x` is the radius and `y` half the height; a capsule's
+    /// `y` leaves out its caps.
+    pub half: math.Vec3 = math.Vec3 { x: 0.5, y: 0.5, z: 0.5 },
+    /// Which solid a hull or mesh uses.
+    pub solid: u32 = 0,
+}
+
+@derive(Copy)
+struct Edge { a: u32, b: u32, f: u32, g: u32 }
+
+/// A convex polyhedron. Face `i` is the loop `loops[from[i]..from[i + 1]]`, counter-clockwise.
+struct Poly {
+    verts: Vec<math.Vec3> = [],
+    normals: Vec<math.Vec3> = [],
+    dist: Vec<f32> = [],
+    from: Vec<u32> = [],
+    loops: Vec<u32> = [],
+    edges: Vec<Edge> = [],
+    mid: math.Vec3 = math.Vec3.ZERO,
+    /// Corners and edges again, four at a time.
+    wide: Vec<W> = [],
+    wedges: Vec<Four> = [],
+}
+
+/// Four edges: their directions and the normals to either side.
+@derive(Copy)
+struct Four { u: W, n: W, m: W }
+
+/// Geometry too big to hold in a `Shape`: a hull, or triangles with a tree over them.
+pub struct Solid {
+    outline: Vec<math.Vec3> = [],
+    hull: Poly = Poly {},
+    verts: Vec<math.Vec3> = [],
+    index: Vec<u32> = [],
+    /// For each triangle, which edges stick out. A flat or inner edge must not catch things that
+    /// slide over it.
+    ridge: Vec<u8> = [],
+    tree: Tree = Tree {},
+    pub bounds: Bounds = NOWHERE,
+}
+
+// ---- building polyhedra
+
+/// Refills the wide copies. The last group repeats its final entry.
+priv fn widen(mut p: Poly) {
+    p.wide.clear()
+    p.wedges.clear()
+    let i: u64 = 0
+    let n = p.verts.len() - 1
+    while i <= n { p.wide.push(lanes([p.verts[i], p.verts[std.num.min(i + 1, n)], p.verts[std.num.min(i + 2, n)], p.verts[std.num.min(i + 3, n)]])); i += 4 }
+    i = 0
+    let n = p.edges.len() - 1
+    while i <= n {
+        let u: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+        let (a, b) = (u, u)
+        for k in 0..4 {
+            let e = p.edges[std.num.min(i + k, n)]
+            u[k] = sub(p.verts[e.b.to_u64()], p.verts[e.a.to_u64()])
+            a[k] = p.normals[e.f.to_u64()]
+            b[k] = p.normals[e.g.to_u64()]
+        }
+        p.wedges.push(Four { u: lanes(u), n: lanes(a), m: lanes(b) })
+        i += 4
+    }
+}
+
+/// Fills in planes, edges and centre once vertices and loops are in place.
+priv fn finish_poly(mut p: Poly) {
+    let c = math.Vec3.ZERO
+    for v in p.verts { c = add(c, v) }
+    p.mid = mul(c, 1.0 / p.verts.len().to_f32())
+    p.normals.clear()
+    p.dist.clear()
+    p.edges.clear()
+    let seen = Map.new<u64, u64>()
+    for f in 0..p.from.len() - 1 {
+        let at = p.from[f].to_u64()
+        let n = p.from[f + 1].to_u64() - at
+        let sum = math.Vec3.ZERO
+        let o = p.verts[p.loops[at].to_u64()]
+        for i in 1..n - 1 { sum = add(sum, cross(sub(p.verts[p.loops[at + i].to_u64()], o), sub(p.verts[p.loops[at + i + 1].to_u64()], o))) }
+        let nn = unit_or(sum, math.Vec3.Y)
+        p.normals.push(nn)
+        let d: f32 = -1.0e30
+        for i in 0..n { d = fmax(d, dot(nn, p.verts[p.loops[at + i].to_u64()])) }
+        p.dist.push(d)
+        for i in 0..n {
+            let a = p.loops[at + i]
+            let b = p.loops[at + (if i + 1 == n { 0 } else { i + 1 })]
+            // The neighbour walks the same edge the other way.
+            let back = b.to_u64() << 32 | a.to_u64()
+            if seen.get_view(back) is .Some(k) { p.edges[k].g = f.to_u32() }
+            else {
+                seen.insert(a.to_u64() << 32 | b.to_u64(), p.edges.len())
+                p.edges.push(Edge { a, b, f: f.to_u32(), g: f.to_u32() })
+            }
+        }
+    }
+    widen(mut p)
+}
+
+fn box_poly(h: math.Vec3) -> Poly {
+    let p = Poly {}
+    for i: u64 in 0..8 { p.verts.push(v3(if i & 1 == 0 { -h.x } else { h.x }, if i & 2 == 0 { -h.y } else { h.y }, if i & 4 == 0 { -h.z } else { h.z })) }
+    p.from = [0, 4, 8, 12, 16, 20, 24]
+    p.loops = [0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 4, 5, 7, 6]
+    finish_poly(mut p)
+    p
+}
+
+priv const ROUND: u64 = 16
+
+/// A prism standing in for a cylinder, or a pyramid for a cone. Corner 0 lies on +X; contact tests
+/// turn it so that a corner, which is on the true surface, always faces the other shape.
+fn round_poly(r: f32, h: f32, cone: bool) -> Poly {
+    let p = Poly {}
+    for i in 0..ROUND {
+        let a = i.to_f32() / ROUND.to_f32() * 6.2831853
+        p.verts.push(v3(std.f32.cos(a) * r, -h, std.f32.sin(a) * r))
+    }
+    p.from.push(0)
+    for i in 0..ROUND { p.loops.push(i.to_u32()) }
+    p.from.push(p.loops.len().to_u32())
+    if cone { p.verts.push(v3(0.0, h, 0.0)) } else {
+        for i in 0..ROUND { let v = p.verts[i]; p.verts.push(v3(v.x, h, v.z)) }
+        for i in 0..ROUND { p.loops.push((ROUND + ROUND - 1 - i).to_u32()) }
+        p.from.push(p.loops.len().to_u32())
+    }
+    for i in 0..ROUND {
+        let j = (i + 1) % ROUND
+        if cone { p.loops.push(j.to_u32()); p.loops.push(i.to_u32()); p.loops.push(ROUND.to_u32()) }
+        else { p.loops.push(j.to_u32()); p.loops.push(i.to_u32()); p.loops.push((i + ROUND).to_u32()); p.loops.push((j + ROUND).to_u32()) }
+        p.from.push(p.loops.len().to_u32())
+    }
+    finish_poly(mut p)
+    p
+}
+
+/// A triangle as a two-sided polyhedron, for tests against convex shapes.
+fn set_tri(mut p: Poly, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    p.verts.clear()
+    p.verts.push(a)
+    p.verts.push(b)
+    p.verts.push(c)
+    let n = unit_or(cross(sub(b, a), sub(c, a)), math.Vec3.Y)
+    if p.from.len() == 0 {
+        p.from = [0, 3, 6]
+        p.loops = [0, 1, 2, 0, 2, 1]
+        p.edges = [Edge { a: 0, b: 1, f: 0, g: 1 }, Edge { a: 1, b: 2, f: 0, g: 1 }, Edge { a: 2, b: 0, f: 0, g: 1 }]
+        p.normals = [n, neg(n)]
+        p.dist = [0.0, 0.0]
+    }
+    p.normals[0] = n
+    p.normals[1] = neg(n)
+    p.dist[0] = dot(n, a)
+    p.dist[1] = -dot(n, a)
+    p.mid = mul(add(add(a, b), c), 0.33333334)
+    widen(mut p)
+}
+
+/// The convex hull of `points`, with at most about 50 corners. Nothing when they are flat.
+fn hull_of(points: [math.Vec3]) -> Option<Poly> {
+    // Keep the farthest point along each of a spread of directions; the rest add little.
+    let pts: Vec<math.Vec3> = []
+    let b = NOWHERE
+    for p in points { b = join(b, Bounds { lo: p, hi: p }) }
+    let size = len(sub(b.hi, b.lo))
+    if points.len() < 4 || !(size > 1.0e-6) || size > 1.0e9 { return .None }
+    let near = size * 0.004
+    let dirs: u64 = 66
+    // Stretching the directions with the shape spreads the corners evenly over long ones too.
+    let e = sub(b.hi, b.lo)
+    let even = v3(size / fmax(e.x, near), size / fmax(e.y, near), size / fmax(e.z, near))
+    for i in 0..dirs {
+        // A Fibonacci sphere, after the six axes.
+        let d = if i < 6 { [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z][i] } else {
+            let y = 1.0 - (i.to_f32() - 5.5) / 30.0
+            let r = std.f32.sqrt(fmax(1.0 - y * y, 0.0))
+            let a = i.to_f32() * 2.3999632
+            v3(std.f32.cos(a) * r * even.x, y * even.y, std.f32.sin(a) * r * even.z)
+        }
+        let best = points[0]
+        for p in points { if dot(p, d) > dot(best, d) { best = p } }
+        let fresh = true
+        for q in pts { if len(sub(q, best)) < near { fresh = false } }
+        if fresh { pts.push(best) }
+    }
+    let n = pts.len()
+    if n < 4 { return .None }
+    // A first tetrahedron: two far points, then the farthest from their line, then from the plane.
+    let i0: u64 = 0
+    let i1: u64 = 1
+    for i in 1..n { if len(sub(pts[i], pts[i0])) > len(sub(pts[i1], pts[i0])) { i1 = i } }
+    let ax = sub(pts[i1], pts[i0])
+    let i2: u64 = 0
+    let far: f32 = 0.0
+    for i in 0..n { let d = len(cross(ax, sub(pts[i], pts[i0]))); if d > far { far = d; i2 = i } }
+    let nn = unit_or(cross(ax, sub(pts[i2], pts[i0])), math.Vec3.Y)
+    let i3: u64 = 0
+    far = 0.0
+    for i in 0..n { let d = std.f32.abs(dot(nn, sub(pts[i], pts[i0]))); if d > far { far = d; i3 = i } }
+    if far < near { return .None }
+    if dot(nn, sub(pts[i3], pts[i0])) > 0.0 { let t = i1; i1 = i2; i2 = t }
+    let tris: Vec<[u64; 3]> = [[i0, i1, i2], [i0, i3, i1], [i1, i3, i2], [i2, i3, i0]]
+    for i in 0..n {
+        if i == i0 || i == i1 || i == i2 || i == i3 { continue }
+        // Drop the triangles the point can see and join it to the rim of the hole.
+        let keep: Vec<[u64; 3]> = []
+        let rim: Vec<(u64, u64)> = []
+        for t in tris {
+            let u = unit_or(cross(sub(pts[t[1]], pts[t[0]]), sub(pts[t[2]], pts[t[0]])), math.Vec3.ZERO)
+            if dot(u, sub(pts[i], pts[t[0]])) <= near * 0.02 { keep.push(t); continue }
+            for e in 0..3 {
+                let edge = (t[e], t[(e + 1) % 3])
+                let twin: u64 = rim.len()
+                for k in 0..rim.len() { if rim[k].0 == edge.1 && rim[k].1 == edge.0 { twin = k } }
+                if twin < rim.len() { rim[twin] = rim[rim.len() - 1]; rim.truncate(rim.len() - 1) } else { rim.push(edge) }
+            }
+        }
+        for (a, c) in rim { keep.push([a, c, i]) }
+        tris = keep
+    }
+    .Some(merge(pts, tris))
+}
+
+/// Joins triangles that lie in one plane into single faces.
+priv fn merge(pts: Vec<math.Vec3>, tris: Vec<[u64; 3]>) -> Poly {
+    let p = Poly {}
+    let slot: Vec<u32> = []
+    for _i in 0..pts.len() { slot.push(0xffffffff) }
+    let used: Vec<bool> = []
+    for _t in tris { used.push(false) }
+    p.from.push(0)
+    for i in 0..tris.len() {
+        if used[i] { continue }
+        let t = tris[i]
+        let n = unit_or(cross(sub(pts[t[1]], pts[t[0]]), sub(pts[t[2]], pts[t[0]])), math.Vec3.ZERO)
+        let rim: Vec<(u64, u64)> = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
+        used[i] = true
+        let more = true
+        while more {
+            more = false
+            for j in 0..tris.len() {
+                if used[j] { continue }
+                let s = tris[j]
+                let m = unit_or(cross(sub(pts[s[1]], pts[s[0]]), sub(pts[s[2]], pts[s[0]])), n)
+                if dot(n, m) < 0.9998 { continue }
+                let at: Option<(u64, u64)> = .None
+                for k in 0..rim.len() { for e in 0..3 { if rim[k].0 == s[(e + 1) % 3] && rim[k].1 == s[e] { at = .Some((k, e)) } } }
+                let .Some((k, e)) = at else { continue }
+                // The shared edge becomes the triangle's other two, or cancels with its neighbours.
+                rim[k] = (s[(e + 1) % 3], s[(e + 2) % 3])
+                rim.push((s[(e + 2) % 3], s[e]))
+                let a: u64 = 0
+                while a < rim.len() {
+                    let gone = false
+                    for c in a + 1..rim.len() {
+                        if rim[a].0 == rim[c].1 && rim[a].1 == rim[c].0 {
+                            rim[c] = rim[rim.len() - 1]
+                            rim.truncate(rim.len() - 1)
+                            rim[a] = rim[rim.len() - 1]
+                            rim.truncate(rim.len() - 1)
+                            gone = true
+                            break
+                        }
+                    }
+                    if !gone { a += 1 }
+                }
+                used[j] = true
+                more = true
+            }
+        }
+        let start = rim[0].0
+        let at = start
+        for _k in 0..rim.len() {
+            if slot[at] == 0xffffffff { slot[at] = p.verts.len().to_u32(); p.verts.push(pts[at]) }
+            p.loops.push(slot[at])
+            for (a, c) in rim { if a == at { at = c; break } }
+            if at == start { break }
+        }
+        p.from.push(p.loops.len().to_u32())
+    }
+    finish_poly(mut p)
+    p
+}
+
+/// A convex solid around `points`; a thin box when they are flat.
+pub fn Solid.hull(points: [math.Vec3]) -> Solid {
+    let b = NOWHERE
+    for p in points { b = join(b, Bounds { lo: p, hi: p }) }
+    if hull_of(points) is .Some(h) { return Solid { hull: h, bounds: b, outline: silhouette(points) } }
+    if points.len() == 0 { b = Bounds { lo: v3(-0.5, -0.5, -0.5), hi: v3(0.5, 0.5, 0.5) } }
+    let half = high(mul(sub(b.hi, b.lo), 0.5), v3(0.005, 0.005, 0.005))
+    let mid = mul(add(b.lo, b.hi), 0.5)
+    let p = box_poly(half)
+    for i in 0..p.verts.len() { p.verts[i] = add(p.verts[i], mid) }
+    finish_poly(mut p)
+    let outline = silhouette(points)
+    if outline.len() < 3 { outline = silhouette(p.verts.view_of()) }
+    Solid { hull: p, outline, bounds: Bounds { lo: sub(mid, half), hi: add(mid, half) } }
+}
+
+/// The exact triangles, for things that never move freely.
+pub fn Solid.mesh(verts: [math.Vec3], index: [u32]) -> Solid {
+    let s = Solid {}
+    // Models repeat a vertex at every seam; edges can only be matched once those are joined.
+    let same = Map.new<(u32, u32, u32), u32>()
+    let to: Vec<u32> = []
+    for v in verts {
+        let key = ((v.x + 0.0).to_bits(), (v.y + 0.0).to_bits(), (v.z + 0.0).to_bits())
+        if same.get_view(key.clone()) is .Some(k) { to.push(k) } else {
+            same.insert(key, s.verts.len().to_u32())
+            to.push(s.verts.len().to_u32())
+            s.verts.push(v)
+        }
+    }
+    let edges = Map.new<u64, u32>()
+    for i in 0..index.len() / 3 {
+        let (a, b, c) = (to[index[i * 3].to_u64()], to[index[i * 3 + 1].to_u64()], to[index[i * 3 + 2].to_u64()])
+        let (pa, pb, pc) = (s.verts[a.to_u64()], s.verts[b.to_u64()], s.verts[c.to_u64()])
+        if len(cross(sub(pb, pa), sub(pc, pa))) < 1.0e-10 { continue }
+        let t = (s.index.len() / 3).to_u32()
+        s.index.push(a)
+        s.index.push(b)
+        s.index.push(c)
+        s.ridge.push(7)
+        edges.insert(a.to_u64() << 32 | b.to_u64(), t * 4)
+        edges.insert(b.to_u64() << 32 | c.to_u64(), t * 4 + 1)
+        edges.insert(c.to_u64() << 32 | a.to_u64(), t * 4 + 2)
+        let bb = Bounds { lo: low(low(pa, pb), pc), hi: high(high(pa, pb), pc) }
+        s.bounds = join(s.bounds, bb)
+        s.tree.items.push(Item { box: bb, id: t })
+    }
+    for t in 0..s.ridge.len() {
+        let n = s.tri_normal(t)
+        for e in 0..3 {
+            let a = s.index[t * 3 + e]
+            let b = s.index[t * 3 + (e + 1) % 3]
+            if edges.get_view(b.to_u64() << 32 | a.to_u64()) is .Some(o) {
+                let u = (o / 4).to_u64()
+                let tip = s.verts[s.index[u * 3 + ((o % 4).to_u64() + 2) % 3].to_u64()]
+                // Behind this triangle's plane means the edge is a ridge.
+                if dot(n, sub(tip, s.verts[a.to_u64()])) > -0.02 * len(sub(tip, s.verts[a.to_u64()])) { s.ridge[t] = s.ridge[t] & ~(1u8 << e.to_u8()) }
+            }
+        }
+    }
+    s.tree.build()
+    if s.index.len() == 0 { return Solid.hull(verts) }
+    s
+}
+
+fn Solid.tri_normal(s: Solid, t: u64) -> math.Vec3 {
+    let a = s.verts[s.index[t * 3].to_u64()]
+    unit_or(cross(sub(s.verts[s.index[t * 3 + 1].to_u64()], a), sub(s.verts[s.index[t * 3 + 2].to_u64()], a)), math.Vec3.Y)
+}
+
+pub fn Solid.is_mesh(s: Solid) -> bool { s.index.len() > 0 }
+
+// ---- drawing
+
+fn circle(mut out: Vec<(math.Vec3, math.Vec3)>, c: math.Vec3, u: math.Vec3, v: math.Vec3, from: u64, to: u64) {
+    for i in from..to {
+        let (a, b) = (i.to_f32() * 0.2617994, (i + 1).to_f32() * 0.2617994)
+        out.push((mad(mad(c, u, std.f32.cos(a)), v, std.f32.sin(a)), mad(mad(c, u, std.f32.cos(b)), v, std.f32.sin(b))))
+    }
+}
+
+/// A shape as lines, in its own space. A mesh shows only its bounds.
+pub fn wires(solids: Vec<Solid>, s: Shape) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = []
+    let r = s.half.x
+    let (x, y, z) = (v3(r, 0.0, 0.0), v3(0.0, r, 0.0), v3(0.0, 0.0, r))
+    match s.kind {
+        .Ball => { circle(mut out, math.Vec3.ZERO, x, y, 0, 24); circle(mut out, math.Vec3.ZERO, x, z, 0, 24); circle(mut out, math.Vec3.ZERO, y, z, 0, 24) }
+        .Capsule | .Cylinder => {
+            for e in [-s.half.y, s.half.y] {
+                let c = v3(0.0, e, 0.0)
+                circle(mut out, c, x, z, 0, 24)
+                if s.kind == .Capsule { let k: u64 = if e < 0.0 { 12 } else { 0 }; circle(mut out, c, x, y, k, k + 12); circle(mut out, c, z, y, k, k + 12) }
+            }
+            for d in [x, neg(x), z, neg(z)] { out.push((v3(d.x, -s.half.y, d.z), v3(d.x, s.half.y, d.z))) }
+        }
+        .Cone => {
+            circle(mut out, v3(0.0, -s.half.y, 0.0), x, z, 0, 24)
+            for d in [x, neg(x), z, neg(z)] { out.push((v3(d.x, -s.half.y, d.z), v3(0.0, s.half.y, 0.0))) }
+        }
+        .Hull => { let p = solids[s.solid.to_u64()].hull; for e in p.edges { out.push((p.verts[e.a.to_u64()], p.verts[e.b.to_u64()])) } }
+        .Box | .Mesh => {
+            let b = if s.kind == .Box { Bounds { lo: neg(s.half), hi: s.half } } else { solids[s.solid.to_u64()].bounds }
+            let p = box_poly(mul(sub(b.hi, b.lo), 0.5))
+            let c = mul(add(b.lo, b.hi), 0.5)
+            for e in p.edges { out.push((add(c, p.verts[e.a.to_u64()]), add(c, p.verts[e.b.to_u64()]))) }
+        }
+    }
+    out
+}
+
+// ---- mass
+
+/// What a shape weighs per unit density, where its centre is, and its inertia there per unit mass.
+@derive(Copy)
+pub struct Heft { pub volume: f32 = 0.0, pub mid: math.Vec3 = math.Vec3.ZERO, pub inertia: Sym = Sym {} }
+
+fn heft(solids: Vec<Solid>, s: Shape) -> Heft {
+    let r = s.half.x
+    let h = s.half.y
+    match s.kind {
+        .Ball => { let i = 0.4 * r * r; Heft { volume: 4.18879 * r * r * r, mid: math.Vec3.ZERO, inertia: Sym { xx: i, yy: i, zz: i } } }
+        .Box => {
+            let q = v3(s.half.x * s.half.x, s.half.y * s.half.y, s.half.z * s.half.z)
+            Heft { volume: 8.0 * s.half.x * s.half.y * s.half.z, mid: math.Vec3.ZERO, inertia: Sym { xx: (q.y + q.z) / 3.0, yy: (q.x + q.z) / 3.0, zz: (q.x + q.y) / 3.0 } }
+        }
+        .Cylinder => { let i = r * r * 0.25 + h * h / 3.0; Heft { volume: 6.2831853 * r * r * h, mid: math.Vec3.ZERO, inertia: Sym { xx: i, yy: 0.5 * r * r, zz: i } } }
+        .Cone => {
+            let i = 0.15 * r * r + 0.15 * h * h
+            Heft { volume: 2.0943951 * r * r * h, mid: v3(0.0, -0.5 * h, 0.0), inertia: Sym { xx: i, yy: 0.3 * r * r, zz: i } }
+        }
+        .Capsule => {
+            let tube = 6.2831853 * r * r * h
+            let caps = 4.18879 * r * r * r
+            let all = tube + caps
+            let (a, b) = (tube / all, caps / all)
+            let side = a * (r * r * 0.25 + h * h / 3.0) + b * (0.4 * r * r + h * h + 0.75 * h * r)
+            Heft { volume: all, mid: math.Vec3.ZERO, inertia: Sym { xx: side, yy: a * 0.5 * r * r + b * 0.4 * r * r, zz: side } }
+        }
+        .Hull | .Mesh => {
+            let p = solids[s.solid.to_u64()].hull
+            if p.verts.len() == 0 { return Heft { volume: 1.0, mid: math.Vec3.ZERO, inertia: Sym { xx: 1.0, yy: 1.0, zz: 1.0 } } }
+            // Sum over tetrahedra from the middle to each piece of surface.
+            let vol: f32 = 0.0
+            let c = math.Vec3.ZERO
+            let m = Sym {}
+            for f in 0..p.normals.len() {
+                let at = p.from[f].to_u64()
+                let a = sub(p.verts[p.loops[at].to_u64()], p.mid)
+                for i in at + 1..p.from[f + 1].to_u64() - 1 {
+                    let b = sub(p.verts[p.loops[i].to_u64()], p.mid)
+                    let d = sub(p.verts[p.loops[i + 1].to_u64()], p.mid)
+                    let v = dot(a, cross(b, d)) / 6.0
+                    vol += v
+                    let sum = add(add(a, b), d)
+                    c = mad(c, sum, v * 0.25)
+                    // Second moments of a tetrahedron with one corner at the origin.
+                    let k = v * 0.05
+                    m.xx += k * (sum.x * sum.x + a.x * a.x + b.x * b.x + d.x * d.x)
+                    m.yy += k * (sum.y * sum.y + a.y * a.y + b.y * b.y + d.y * d.y)
+                    m.zz += k * (sum.z * sum.z + a.z * a.z + b.z * b.z + d.z * d.z)
+                    m.xy += k * (sum.x * sum.y + a.x * a.y + b.x * b.y + d.x * d.y)
+                    m.xz += k * (sum.x * sum.z + a.x * a.z + b.x * b.z + d.x * d.z)
+                    m.yz += k * (sum.y * sum.z + a.y * a.z + b.y * b.z + d.y * d.z)
+                }
+            }
+            let k = 1.0 / fmax(vol, 1.0e-12)
+            let mid = mul(c, k)
+            let i = Sym { xx: (m.yy + m.zz) * k, yy: (m.xx + m.zz) * k, zz: (m.xx + m.yy) * k, xy: -m.xy * k, xz: -m.xz * k, yz: -m.yz * k }
+            Heft { volume: vol, mid: add(p.mid, mid), inertia: sym_add(i, sym_shift(mid), -1.0) }
+        }
+    }
+}
+
+// ---- bounds
+
+fn bounds_at(solids: Vec<Solid>, s: Shape, p: math.Vec3, q: math.Quat) -> Bounds {
+    let r = s.half.x
+    match s.kind {
+        .Ball => grow(Bounds { lo: p, hi: p }, r),
+        .Capsule => { let a = vabs(rot(q, v3(0.0, s.half.y, 0.0))); grow(Bounds { lo: sub(p, a), hi: add(p, a) }, r) }
+        .Box => { let e = spread(s.half, q); Bounds { lo: sub(p, e), hi: add(p, e) } }
+        .Cylinder | .Cone => {
+            let a = rot(q, math.Vec3.Y)
+            let e = v3(std.f32.abs(a.x) * s.half.y + r * std.f32.sqrt(fmax(1.0 - a.x * a.x, 0.0)), std.f32.abs(a.y) * s.half.y + r * std.f32.sqrt(fmax(1.0 - a.y * a.y, 0.0)), std.f32.abs(a.z) * s.half.y + r * std.f32.sqrt(fmax(1.0 - a.z * a.z, 0.0)))
+            Bounds { lo: sub(p, e), hi: add(p, e) }
+        }
+        .Hull | .Mesh => {
+            let b = solids[s.solid.to_u64()].bounds
+            let e = spread(mul(sub(b.hi, b.lo), 0.5), q)
+            let c = add(p, rot(q, mul(add(b.lo, b.hi), 0.5)))
+            Bounds { lo: sub(c, e), hi: add(c, e) }
+        }
+    }
+}
+
+/// Half size of the upright box around a turned one.
+@inline priv fn spread(h: math.Vec3, q: math.Quat) -> math.Vec3 {
+    add(add(vabs(rot(q, v3(h.x, 0.0, 0.0))), vabs(rot(q, v3(0.0, h.y, 0.0)))), vabs(rot(q, v3(0.0, 0.0, h.z))))
+}
+
+/// The radius of the biggest ball that surely fits, and of the smallest that surely covers, both
+/// about the shape's own origin.
+fn reach(solids: Vec<Solid>, s: Shape) -> (f32, f32) {
+    match s.kind {
+        .Ball => (s.half.x, s.half.x),
+        .Capsule => (s.half.x, s.half.x + s.half.y),
+        .Box => (fmin(s.half.x, fmin(s.half.y, s.half.z)), len(s.half)),
+        .Cylinder => (fmin(s.half.x, s.half.y), std.f32.sqrt(s.half.x * s.half.x + s.half.y * s.half.y)),
+        .Cone => (fmin(s.half.x, s.half.y) * 0.4, std.f32.sqrt(s.half.x * s.half.x + s.half.y * s.half.y)),
+        .Hull | .Mesh => {
+            let b = solids[s.solid.to_u64()].bounds
+            let h = mul(sub(b.hi, b.lo), 0.5)
+            (fmin(h.x, fmin(h.y, h.z)) * 0.5, len(high(vabs(b.lo), vabs(b.hi))))
+        }
+    }
+}
+
+// ---- nearest points
+
+/// The surface point nearest to some point, the direction out of the surface there, and the
+/// distance, which is negative inside.
+@derive(Copy)
+pub struct Near { pub p: math.Vec3 = math.Vec3.ZERO, pub n: math.Vec3 = math.Vec3.Y, pub d: f32 = 1.0e30 }
+
+@inline priv fn sign(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+fn near_box(h: math.Vec3, p: math.Vec3) -> Near {
+    let c = high(neg(h), low(h, p))
+    let d = sub(p, c)
+    let l = dot(d, d)
+    if l > 1.0e-12 { let k = std.f32.sqrt(l); return Near { p: c, n: mul(d, 1.0 / k), d: k } }
+    let g = sub(h, vabs(p))
+    if g.x <= g.y && g.x <= g.z { Near { p: v3(h.x * sign(p.x), p.y, p.z), n: v3(sign(p.x), 0.0, 0.0), d: -g.x } }
+    else if g.y <= g.z { Near { p: v3(p.x, h.y * sign(p.y), p.z), n: v3(0.0, sign(p.y), 0.0), d: -g.y } }
+    else { Near { p: v3(p.x, p.y, h.z * sign(p.z)), n: v3(0.0, 0.0, sign(p.z)), d: -g.z } }
+}
+
+/// Nearest point of the segment `a b`, as a fraction along it.
+@inline fn along(a: math.Vec3, b: math.Vec3, p: math.Vec3) -> f32 {
+    let e = sub(b, a)
+    fclamp(dot(sub(p, a), e) / fmax(dot(e, e), 1.0e-12), 0.0, 1.0)
+}
+
+/// Cylinders and cones are solved in the plane through the axis, where they are a convex outline.
+priv fn near_round(r: f32, h: f32, cone: bool, p: math.Vec3) -> Near {
+    let rho = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let ux: f32 = if rho > 1.0e-7 { p.x / rho } else { 1.0 }
+    let uz: f32 = if rho > 1.0e-7 { p.z / rho } else { 0.0 }
+    let q = v3(rho, p.y, 0.0)
+    let best = Near {}
+    let inner: f32 = -1.0e30
+    let inside = Near {}
+    let n: u64 = if cone { 2 } else { 3 }
+    for i in 0..n {
+        let (a, b) = if i == 0 { (v3(0.0, -h, 0.0), v3(r, -h, 0.0)) } else if cone { (v3(r, -h, 0.0), v3(0.0, h, 0.0)) } else if i == 1 { (v3(r, -h, 0.0), v3(r, h, 0.0)) } else { (v3(r, h, 0.0), v3(0.0, h, 0.0)) }
+        let e = sub(b, a)
+        let out = unit_or(v3(e.y, -e.x, 0.0), math.Vec3.Y)
+        let gap = dot(sub(q, a), out)
+        if gap > inner { inner = gap; inside = Near { p: sub(q, mul(out, gap)), n: out, d: gap } }
+        if gap > 0.0 {
+            let c = mad(a, e, along(a, b, q))
+            let l = len(sub(q, c))
+            if l < best.d { best = Near { p: c, n: if l > 1.0e-7 { mul(sub(q, c), 1.0 / l) } else { out }, d: l } }
+        }
+    }
+    let w = if inner > 0.0 { best } else { inside }
+    Near { p: v3(w.p.x * ux, w.p.y, w.p.x * uz), n: v3(w.n.x * ux, w.n.y, w.n.x * uz), d: w.d }
+}
+
+fn near_poly(h: Poly, p: math.Vec3) -> Near {
+    let inner: f32 = -1.0e30
+    let k: u64 = 0
+    for f in 0..h.normals.len() { let d = dot(h.normals[f], p) - h.dist[f]; if d > inner { inner = d; k = f } }
+    if inner <= 0.0 { return Near { p: mad(p, h.normals[k], -inner), n: h.normals[k], d: inner } }
+    let best = Near {}
+    for f in 0..h.normals.len() {
+        let gap = dot(h.normals[f], p) - h.dist[f]
+        if gap <= 0.0 || gap > best.d { continue }
+        let n = h.normals[f]
+        let foot = mad(p, n, -gap)
+        let from = h.from[f].to_u64()
+        let to = h.from[f + 1].to_u64()
+        let within = true
+        for i in from..to {
+            let a = h.verts[h.loops[i].to_u64()]
+            let b = h.verts[h.loops[if i + 1 == to { from } else { i + 1 }].to_u64()]
+            if dot(cross(n, sub(b, a)), sub(foot, a)) >= 0.0 { continue }
+            within = false
+            let c = mad(a, sub(b, a), along(a, b, p))
+            let l = len(sub(p, c))
+            if l < best.d { best = Near { p: c, n: if l > 1.0e-7 { mul(sub(p, c), 1.0 / l) } else { n }, d: l } }
+        }
+        if within { best = Near { p: foot, n, d: gap } }
+    }
+    best
+}
+
+/// The nearest point of a triangle and which part it is on: 0 for the face, then a bit for each
+/// edge it touches.
+fn near_tri(a: math.Vec3, b: math.Vec3, c: math.Vec3, p: math.Vec3) -> (math.Vec3, u8) {
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a))
+    let d1 = dot(ab, ap)
+    let d2 = dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (a, 5) }
+    let bp = sub(p, b)
+    let d3 = dot(ab, bp)
+    let d4 = dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return (b, 3) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return (mad(a, ab, d1 / fmax(d1 - d3, 1.0e-20)), 1) }
+    let cp = sub(p, c)
+    let d5 = dot(ab, cp)
+    let d6 = dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return (c, 6) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return (mad(a, ac, d2 / fmax(d2 - d6, 1.0e-20)), 4) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return (mad(b, sub(c, b), (d4 - d3) / fmax((d4 - d3) + (d5 - d6), 1.0e-20)), 2) }
+    let k = 1.0 / (va + vb + vc)
+    (add(a, add(mul(ab, vb * k), mul(ac, vc * k))), 0)
+}
+
+/// Nearest point of a convex shape to `p`, both in the shape's own space.
+fn near(solids: Vec<Solid>, s: Shape, p: math.Vec3) -> Near {
+    match s.kind {
+        .Ball => { let l = len(p); let n = if l > 1.0e-7 { mul(p, 1.0 / l) } else { math.Vec3.Y }; Near { p: mul(n, s.half.x), n, d: l - s.half.x } }
+        .Capsule => {
+            let c = v3(0.0, fclamp(p.y, -s.half.y, s.half.y), 0.0)
+            let l = len(sub(p, c))
+            let n = if l > 1.0e-7 { mul(sub(p, c), 1.0 / l) } else { math.Vec3.X }
+            Near { p: mad(c, n, s.half.x), n, d: l - s.half.x }
+        }
+        .Box => near_box(s.half, p),
+        .Cylinder => near_round(s.half.x, s.half.y, false, p),
+        .Cone => near_round(s.half.x, s.half.y, true, p),
+        .Hull => near_poly(solids[s.solid.to_u64()].hull, p),
+        .Mesh => near_mesh(solids[s.solid.to_u64()], p, 1.0e9),
+    }
+}
+
+/// Nearest point of a triangle mesh within `most`. Meshes have no inside, so `d` is never negative.
+fn near_mesh(m: Solid, p: math.Vec3, most: f32) -> Near {
+    let best = Near { d: most }
+    m.tree.each(if most > 1.0e8 { m.bounds } else { grow(Bounds { lo: p, hi: p }, most) }, { t =>
+        let k = t.to_u64() * 3
+        let (c, _on) = near_tri(m.verts[m.index[k].to_u64()], m.verts[m.index[k + 1].to_u64()], m.verts[m.index[k + 2].to_u64()], p)
+        let l = len(sub(p, c))
+        if l < best.d { best = Near { p: c, n: if l > 1.0e-7 { mul(sub(p, c), 1.0 / l) } else { m.tri_normal(t.to_u64()) }, d: l } }
+    })
+    best
+}
+
+/// Moves a ball of radius `r` from `o` along the unit vector `d` until it meets the shape. Each
+/// step goes to the plane through the nearest point, which convex shapes never cross.
+fn sweep(solids: Vec<Solid>, s: Shape, o: math.Vec3, d: math.Vec3, r: f32, most: f32) -> Option<(f32, math.Vec3)> {
+    if s.kind == .Mesh {
+        let m = solids[s.solid.to_u64()]
+        let n = math.Vec3.Y
+        let t = m.tree.sweep(o, d, r, most, { id, best =>
+            let k = id.to_u64() * 3
+            let (a, b, c) = (m.verts[m.index[k].to_u64()], m.verts[m.index[k + 1].to_u64()], m.verts[m.index[k + 2].to_u64()])
+            if sweep_tri(a, b, c, o, d, r, best) is .Some((t, u)) && t < best { n = u; t } else { best }
+        })
+        return if t < most { .Some((t, n)) } else { .None }
+    }
+    let t: f32 = 0.0
+    for _i in 0..32 {
+        let e = near(solids, s, mad(o, d, t))
+        let gap = e.d - r
+        if gap < 0.0005 { return .Some((t, e.n)) }
+        let toward = -dot(e.n, d)
+        if toward <= 1.0e-5 { return .None }
+        t += gap / toward
+        if t > most { return .None }
+    }
+    .Some((t, math.Vec3.neg(d)))
+}
+
+priv fn sweep_tri(a: math.Vec3, b: math.Vec3, c: math.Vec3, o: math.Vec3, d: math.Vec3, r: f32, most: f32) -> Option<(f32, math.Vec3)> {
+    let t: f32 = 0.0
+    for _i in 0..32 {
+        let p = mad(o, d, t)
+        let (q, _on) = near_tri(a, b, c, p)
+        let l = len(sub(p, q))
+        let n = if l > 1.0e-6 { mul(sub(p, q), 1.0 / l) } else { let u = unit_or(cross(sub(b, a), sub(c, a)), math.Vec3.Y); if dot(u, d) > 0.0 { neg(u) } else { u } }
+        if l - r < 0.0005 { return .Some((t, n)) }
+        let toward = -dot(n, d)
+        if toward <= 1.0e-5 { return .None }
+        t += (l - r) / toward
+        if t > most { return .None }
+    }
+    .None
+}

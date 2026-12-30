@@ -1,0 +1,282 @@
+/// Everything that opens over the window: menus, the command palette, the colour picker, dialogs.
+namespace bodot
+
+/// One menu line. An empty label is a separator.
+pub struct Item { pub symbol: str, pub hex: u32, pub label: str, pub note: str, pub keys: str, pub on: bool, pub msg: Msg }
+
+priv fn item(symbol: str, label: str, keys: str, move msg: Msg) -> Item { Item { symbol: symbol.clone(), hex: DIM, label: label.clone(), note: "", keys: keys.clone(), on: true, msg } }
+priv fn split() -> Item { Item { symbol: "", hex: 0, label: "", note: "", keys: "", on: false, msg: .CloseMenu } }
+priv fn when(on: bool, move i: Item) -> Item { Item { symbol: i.symbol.clone(), hex: i.hex, label: i.label.clone(), note: i.note.clone(), keys: i.keys.clone(), on, msg: i.msg.clone() } }
+priv fn check(on: bool, label: str, keys: str, move msg: Msg) -> Item { Item { symbol: if on { "checkmark" } else { "" }, hex: BLUE, label: label.clone(), note: "", keys: keys.clone(), on: true, msg } }
+
+priv fn items(a: App, kind: MenuKind) -> Vec<Item> {
+    let some = a.sel.len() > 0
+    let out: Vec<Item> = []
+    match kind {
+        .Scene => {
+            out.push(item("plus", "New scene", "⌘N", .New))
+            out.push(item("square.on.square", "New 2D scene", "", .New2D))
+            out.push(item("square.and.arrow.down", "Save", "⌘S", .Save))
+            out.push(item("doc","Save As…","",.Show(.Tools)))
+            out.push(item("square.stack","Save All","",.SaveAll))
+            out.push(item("checkmark.circle","Check scene","",.CheckScene))
+            if a.mode==.Pause { out.push(item("forward.frame","Step one tick","",.Step)) }
+            out.push(split())
+            out.push(if a.mode == .Edit { item("play.fill", "Play", "⌘P", .Play) } else { item("stop.fill", "Stop", "⌘P", .Stop) })
+            out.push(item("bolt.fill", "Stress test: 100,000 shapes", "", .Stress))
+            out.push(split())
+            out.push(item("xmark", "Close scene", "", .CloseTab(a.tab)))
+        }
+        .Edit => {
+            out.push(when(a.h.done.len() > 0, item("arrow.uturn.backward", "Undo", "⌘Z", .Undo)))
+            out.push(when(a.h.undone.len() > 0, item("arrow.uturn.forward", "Redo", "⇧⌘Z", .Redo)))
+            out.push(split())
+            out.push(when(some, item("plus.square.on.square", "Duplicate", "⌘D", .Duplicate)))
+            out.push(when(some,item("square.stack","Duplicate branch","",.DuplicateBranch)))
+            out.push(when(some,item("link","Reparent…","",.Show(.Tools))))
+            out.push(when(some, item("pencil", "Rename", "F2", .RenameStart)))
+            out.push(when(some, item("trash", "Delete", "⌫", .Delete)))
+        }
+        .Create => {
+            let all = kinds(a)
+            for i in 0..all.len() {
+                let (label, symbol, _c) = all[i]
+                if i == 6 || i == 8 { out.push(split()) }
+                out.push(Item { symbol: symbol.clone(), hex: if i == 6 { YELLOW } else if i == 7 { PINK } else { 0x7E9BC8 }, label: label.clone(), note: "", keys: "", on: true, msg: .Create(i) })
+            }
+            if !engine.scene_rules(a.w).flat {
+                out.push(split())
+                out.push(item("shippingbox.fill", "Import model…", "", .ChooseModel))
+            }
+        }
+        .View => {
+            out.push(check(a.left_on, "Scene and files", "", .Toggle(.Left)))
+            out.push(check(a.right_on, "Inspector and history", "", .Toggle(.Right)))
+            out.push(check(a.dock_on, "Bottom panel", "", .Toggle(.Bottom)))
+            out.push(check(!(a.left_on || a.right_on || a.dock_on), "Viewport only", "⌘.", .Zen))
+            out.push(split())
+            out.push(item("photo","Sprite browser","",.Show(.Sprites)))
+            out.push(item("slider.horizontal.3","Snap increments…","",.Show(.Tools)))
+            out.push(when(some || a.only.len()>0,item("scope",if a.only.len()>0 { "Exit isolation" } else { "Isolate selection" },"",.Isolate)))
+            out.push(check(a.local_axes,"Local axes","",.LocalAxes))
+            let pivot=if a.pivot==0 { "Individual" } else if a.pivot==1 { "Active" } else { "Mean" }
+            out.push(item("scope","Pivot · $pivot","",.CyclePivot))
+            out.push(check(a.grid, "Grid", "G", .Grid))
+            out.push(check(a.snap, "Snap", "N", .Snap))
+            if !engine.scene_rules(a.w).flat {
+                out.push(split())
+                out.push(check(false, "Look from the front", "", .Aim(2)))
+                out.push(check(false, "Look from the right", "", .Aim(0)))
+                out.push(check(false, "Look from the top", "", .Aim(1)))
+            }
+        }
+        .Node => if a.main_pick() is .Some(e) {
+            out.push(item("viewfinder", "Frame in view", "F", .Focus))
+            out.push(item("pencil", "Rename", "F2", .RenameStart))
+            out.push(item("plus.square.on.square", "Duplicate", "⌘D", .Duplicate))
+            out.push(item("square.stack","Duplicate branch","",.DuplicateBranch))
+            out.push(item("link","Reparent…","",.Show(.Tools)))
+            out.push(if a.w.mask(e) & engine.HIDDEN != 0 { item("eye", "Show", "H", .Hide(e)) } else { item("eye.slash", "Hide", "H", .Hide(e)) })
+            out.push(split())
+            out.push(Item { hex: RED, symbol: "trash", label: "Delete", note: "", keys: "⌫", on: true, msg: .Delete })
+        }
+        .Property(bit,f) => {
+            if a.w.document.source!="" {
+                out.push(item("doc.text","Copy field origin","",.CopyOrigin(bit,f)))
+                out.push(item("pin","Pin current value","",.BindField(bit,f,"=")))
+                out.push(item("arrow.uturn.backward","Inherit property","",.BindField(bit,f,"^")))
+            }
+            out.push(item("terminal","Copy as command","",.CopyField(bit,f,true)))
+            out.push(item("doc.on.doc","Copy for --set","",.CopyField(bit,f,false)))
+            if ecs.flag(bit) != engine.PARENT {
+                out.push(item("square.on.square","Copy component","",.CopyComp(bit)))
+                out.push(when(a.copied.len()>0 && a.copied[0].bit==bit,item("doc.on.clipboard","Paste component","",.PasteComp(bit))))
+                out.push(item("arrow.uturn.backward","Reset property","",.Reset(bit,f)))
+            }
+        }
+        .Components => if a.main_pick() is .Some(e) {
+            for bit in 0..a.w.component_count() {
+                if a.w.has(e,bit) || ecs.flag(bit) & (engine.GLOBAL | engine.PARENT | engine.HIDDEN) != 0 { continue }
+                let (symbol, hex) = comp_badge(bit)
+                out.push(Item { symbol: symbol.clone(), hex, label: title_case(a.w.key(bit)), note: "", keys: "", on: true, msg: .AddComp(bit) })
+            }
+        }
+    }
+    out
+}
+
+pub fn menu(a: App, mut v: ui.View<Msg>, l: Look) {
+    let .Some(m) = a.menu else { return }
+    let list = items(a, m.kind)
+    let w: f32 = 236.0
+    let h: f32 = 12.0
+    for i in list { h += if i.label.len == 0 { 9.0 } else { 27.0 } }
+    // The bar stays live above the catcher, so its menus can be switched by sliding.
+    let above = if m.kind == .Node || m.kind == .Components { 0.0 } else { TOP }
+    let x = std.f32.clamp(m.x, 6.0, std.f32.max(a.win.x - w - 8.0, 6.0))
+    let y = std.f32.clamp(m.y, 6.0, std.f32.max(a.win.y - h - 8.0, 6.0))
+    v.col("catch", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: above, bottom: 0.0 } }) { mut v =>
+        v.rect("c", ui.Box { h: .Fill, style: l.catcher })
+        v.on_click(.CloseMenu)
+    }
+    v.col("menu", ui.Box { w: .Hug, pad: ui.Insets { left: x, right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        v.col("m", ui.Box { w: px(w), pad: ui.Insets.all(6.0), style: l.sheet }) { mut v =>
+            for i in 0..list.len() {
+                let it = list[i]
+                if it.label.len == 0 { v.col_at("s", i, ui.Box { h: px(9.0), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => rule(mut v, "r", l) }; continue }
+                v.row_at("i", i, ui.Box { h: px(27.0), align: .Center, gap: 8.0, pad: sides(8.0, 9.0), style: if it.on { l.row } else { l.clear } }) { mut v =>
+                    if it.symbol.len > 0 { icon(mut v, "i", it.symbol, 11.5, if it.on { it.hex } else { 0x565C68 }) } else { v.spacer("i0", px(16.5), px(1.0)) }
+                    v.text("t", it.label, if it.on { l.ink } else { l.off })
+                    v.space()
+                    if it.keys.len > 0 { word(mut v, "k", it.keys, l.key) }
+                }
+                if it.on { v.on_click(it.msg.clone()) }
+            }
+        }
+    }
+}
+
+/// What the palette lists for the typed text: actions, then entities, then the agent.
+pub fn found(a: App) -> Vec<Item> {
+    let want = a.find.trim().lower()
+    let out: Vec<Item> = []
+    if is_command(a.find.trim()) { out.push(Item { symbol: "terminal", hex: BLUE, label: a.find.trim().clone(), note: "Run this command", keys: "", on: true, msg: .Run(a.find.trim().clone()) }) }
+    let ideas = ["Make it sunset", "Build a circle of 12 gold pillars", "Drop 60 bouncy balls", "Add 5 glowing blue spheres"]
+    if want.len == 0 { for q in ideas { out.push(Item { symbol: "sparkle", hex: AMBER, label: q.clone(), note: "Agent", keys: "", on: true, msg: .Ask(q.clone()) }) } }
+    let acts: Vec<Item> = []
+    for kind in [MenuKind.Scene, MenuKind.Edit, MenuKind.View] {
+        for i in items(a, kind) { if i.on && i.label.len > 0 { acts.push(Item { symbol: if kind == .View { "macwindow" } else { i.symbol.clone() }, hex: DIM, label: i.label.clone(), note: "", keys: i.keys.clone(), on: true, msg: i.msg.clone() }) } }
+    }
+    for i in items(a, .Create) { if i.label.len > 0 { acts.push(Item { symbol: i.symbol.clone(), hex: i.hex, label: if i.msg is .Create(_) { "Create ${i.label.lower()}" } else { i.label.clone() }, note: "", keys: "", on: true, msg: i.msg.clone() }) } }
+    for p in a.models { acts.push(Item { symbol: "shippingbox.fill", hex: 0xC79A6B, label: "Add ${model_stem(p)}", note: "", keys: "", on: true, msg: .AddModel(p.clone()) }) }
+    for i in acts { if out.len() < 9 && (want.len == 0 || i.label.lower().contains(want)) { out.push(Item { symbol: i.symbol.clone(), hex: i.hex, label: i.label.clone(), note: "", keys: i.keys.clone(), on: true, msg: i.msg.clone() }) } }
+    if want.len > 0 {
+        let n: u64 = 0
+        for t in a.w.tables {
+            for r in 0..t.name.len() {
+                if n >= 5 || out.len() >= 10 { break }
+                if !t.name.all()[r].text.lower().contains(want) { continue }
+                let (symbol, hex) = badge(t.head.mask)
+                out.push(Item { symbol: symbol.clone(), hex, label: t.name.all()[r].text.clone(), note: "Go to", keys: "", on: true, msg: .Frame(t.head.ids.all()[r]) })
+                n += 1
+            }
+        }
+        if !is_command(a.find.trim()) { out.push(Item { symbol: "sparkle", hex: AMBER, label: a.find.trim().clone(), note: "Ask the agent", keys: "", on: true, msg: .Ask(a.find.trim().clone()) }) }
+    }
+    out
+}
+
+pub fn palette(a: App, mut v: ui.View<Msg>, l: Look) {
+    if !a.palette { return }
+    v.rect("scrim", ui.Box { h: .Fill, style: l.scrim })
+    v.on_click(.Palette)
+    let list = found(a)
+    v.col("palette", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: a.win.y * 0.16, bottom: 0.0 } }) { mut v =>
+        v.col("box", ui.Box { w: px(600.0), style: l.sheet }) { mut v =>
+            v.row("line", ui.Box { h: px(54.0), align: .Center, gap: 10.0, pad: sides(16.0, 14.0) }) { mut v =>
+                icon(mut v, "i", "magnifyingglass", 15.0, DIM)
+                v.field("q", "Search, run a command or ask the agent", a.find, ui.FieldSpec { h: px(34.0), style: if a.find.len == 0 { l.large_hint } else { l.large } }, { move s => .Find(move s) })
+                v.on_key(.Enter, ui.Mods {}, .FindGo)
+                v.on_key(.Up, ui.Mods {}, .FindMove(false))
+                v.on_key(.Down, ui.Mods {}, .FindMove(true))
+                keycap(mut v, "k", "esc", l)
+            }
+            rule(mut v, "r", l)
+            v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+                for i in 0..list.len() {
+                    let it = list[i]
+                    let on = i == a.find_at
+                    v.row_at("i", i, ui.Box { h: px(34.0), align: .Center, gap: 10.0, pad: sides(10.0, 10.0), style: if on { l.row_on } else { l.row } }) { mut v =>
+                        icon(mut v, "i", it.symbol, 13.0, it.hex)
+                        v.text("t", clip(it.label, 70), l.ink)
+                        v.space()
+                        if it.note.len > 0 { word(mut v, "n", it.note, l.faint) }
+                        if it.keys.len > 0 { word(mut v, "k", it.keys, l.key) }
+                        if on { keycap(mut v, "e", "↩", l) }
+                    }
+                    v.on_click(it.msg.clone())
+                }
+            }
+        }
+    }
+}
+
+/// "Save before closing?"
+pub fn closing(a: App, mut v: ui.View<Msg>, l: Look) {
+    if a.closing is .None { return }
+    v.rect("scrim2", ui.Box { h: .Fill, style: l.scrim })
+    v.on_click(.CloseKeep)
+    v.col("ask", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: a.win.y * 0.3, bottom: 0.0 } }) { mut v =>
+        v.col("box", ui.Box { w: px(380.0), gap: 6.0, pad: ui.Insets.all(18.0), style: l.sheet }) { mut v =>
+            v.text("t", "Save changes to ${stem(a.path)}?", l.title)
+            v.text("b", "Closing without saving loses them.", l.dim)
+            v.spacer("s", .Fill, px(8.0))
+            v.row("b2", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                text_button(mut v, "drop", "Discard", l.danger, .CloseDrop)
+                v.space()
+                text_button(mut v, "keep", "Cancel", l.chip, .CloseKeep)
+                text_button(mut v, "save", "Save", l.accent, .CloseSave)
+            }
+        }
+    }
+}
+
+priv const AREA: f32 = 216.0
+
+priv fn rainbow(k: u64) -> ui.Color { rgb(rgb_of(from_hsv((k % 6).to_f32() / 6.0, 1.0, 1.0)), 1.0) }
+
+/// The colour picker, beside the inspector.
+pub fn tint_panel(a: App, mut v: ui.View<Msg>, l: Look) {
+    let .Some(t) = a.tint else { return }
+    let w = AREA + 24.0
+    let pure = rgb(rgb_of(from_hsv(t.hue, 1.0, 1.0)), 1.0)
+    let now = rgb_of(from_hsv(t.hue, t.sat, t.val))
+    let x = std.f32.max(a.win.x - a.lay.right - GAP * 2.0 - w - 4.0, 6.0)
+    let y = std.f32.clamp(t.y - 60.0, TOP, std.f32.max(a.win.y - 330.0, TOP))
+    v.col("tint", ui.Box { w: .Hug, pad: ui.Insets { left: x, right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        let panel = v.style(ui.Style { blocks_input: false, ..v.lookup_style(l.sheet) })
+        v.col("p", ui.Box { w: px(w), gap: 10.0, pad: ui.Insets.all(12.0), style: panel }) { mut v =>
+            v.row("h", ui.Box { h: px(18.0), align: .Center }) { mut v =>
+                v.text("t", title_case(a.w.fields(t.bit)[t.field].name), l.bold)
+                v.space()
+                mini(mut v, l, "x", "xmark", FAINT, .Escape)
+            }
+            let side = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(0xFFFFFF, 1.0), to: pure, vertical: false, rim_alpha: 0.0 }), radius: 7.0 })
+            let down = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(0x000000, 0.0), to: rgb(0x000000, 1.0), vertical: true, rim_alpha: 0.0 }), radius: 7.0 })
+            let ring = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(now, 1.0)), border: .Some(rgb(0xFFFFFF, 1.0)), border_w: 2.0, shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.5 })
+            v.stack("area", ui.Box { w: px(AREA), h: px(140.0) }) { mut v =>
+                v.rect("a", ui.Box { h: .Fill, style: side })
+                v.rect("b", ui.Box { h: .Fill, style: down })
+                v.col("k", ui.Box { w: .Hug, pad: ui.Insets { left: t.sat * (AREA - 14.0), top: (1.0 - t.val) * 126.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("r", ui.Box { w: px(14.0), h: px(14.0), style: ring }) }
+            }
+            v.on_drag { ev => .Some(.TintArea(phase_of(ev.kind), ev.ratio_x(), ev.ratio_y())) }
+            v.stack("hue", ui.Box { w: px(AREA), h: px(14.0) }) { mut v =>
+                v.row("s", ui.Box { h: .Fill }) { mut v =>
+                    for i in 0..6 {
+                        let s = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rainbow(i), to: rainbow(i + 1), vertical: false, rim_alpha: 0.0 }), radii: .Some(ui.CornerRadii { tl: if i == 0 { 7.0 } else { 0.0 }, bl: if i == 0 { 7.0 } else { 0.0 }, tr: if i == 5 { 7.0 } else { 0.0 }, br: if i == 5 { 7.0 } else { 0.0 } }) })
+                        v.col_at("h", i, ui.Box { w: px(AREA / 6.0), h: .Fill, style: s }) { mut _v => () }
+                    }
+                }
+                let knob = v.style(ui.Style { corners: .Circle, bg: .Some(pure), border: .Some(rgb(0xFFFFFF, 1.0)), border_w: 2.0 })
+                v.col("k", ui.Box { w: .Hug, pad: ui.Insets { left: t.hue * (AREA - 14.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("r", ui.Box { w: px(14.0), h: px(14.0), style: knob }) }
+            }
+            v.on_drag { ev => .Some(.TintHue(phase_of(ev.kind), ev.ratio_x())) }
+            v.row("hex", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let chip = v.style(ui.Style { bg: .Some(rgb(now, 1.0)), radius: 7.0, border: .Some(veil(0xFFFFFF, 0.15)), border_w: 1.0 })
+                v.rect("c", ui.Box { w: px(40.0), h: px(26.0), style: chip })
+                v.field("f", "#rrggbb", hex_text(now), ui.FieldSpec { h: px(26.0), style: l.field }, { move s => .TintHex(move s) })
+            }
+            v.row("sw", ui.Box { gap: 5.0 }) { mut v =>
+                let all: [u32; 10] = [0xF4F4F4, 0x8A8F99, 0x1B1D22, 0xE5322D, 0xFF8A1F, 0xFFD02E, 0x3AC45A, 0x2FD6F5, 0x2F6BFF, 0x8B4DFF]
+                for i in 0..all.len() {
+                    let hex: u32 = all[i]
+                    let s = v.style(ui.Style { bg: .Some(rgb(hex, 1.0)), corners: .Circle, border: .Some(veil(0xFFFFFF, 0.18)), hover_border: .Some(rgb(0xFFFFFF, 1.0)), border_w: 1.0 })
+                    v.col_at("s", i, ui.Box { w: px(17.0), h: px(17.0), style: s }) { mut _v => () }
+                    v.on_click(.TintHex(hex_text(hex)))
+                }
+            }
+        }
+    }
+}
+
+pub fn phase_of(k: ui.DragKind) -> Phase { match k { .Start => .Start, .Move => .Move, _ => .End } }

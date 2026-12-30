@@ -1,0 +1,43 @@
+/// Resources supplied by the system scheduler.
+namespace engine
+
+@derive(Copy)
+pub struct Time { pub delta: f32 }
+
+enum Pending {
+    Spawn(ecs.Membership),
+    Despawn(ecs.Entity),
+    Insert { entity: ecs.Entity, mask: ecs.Membership },
+    Remove { entity: ecs.Entity, mask: ecs.Membership },
+}
+
+/// Structural edits are visible at the end of the stage, in submission order.
+/// A stale entity handle never changes the new occupant of a reused slot.
+pub struct Commands { priv pending: Vec<Pending> = [] }
+
+pub fn Commands.new() -> Commands { Commands {} }
+pub fn Commands.spawn(mut c: Commands, mask: u64) { c.spawn_members(ecs.Membership { low:mask }) }
+pub fn Commands.despawn(mut c: Commands, e: ecs.Entity) { c.pending.push(.Despawn(e)) }
+pub fn Commands.insert(mut c: Commands, e: ecs.Entity, bits: u64) { c.pending.push(.Insert { entity: e, mask: ecs.Membership { low:bits } }) }
+pub fn Commands.remove(mut c: Commands, e: ecs.Entity, bits: u64) { c.pending.push(.Remove { entity: e, mask: ecs.Membership { low:bits } }) }
+
+pub fn Commands.spawn_members(mut c:Commands,bits:ecs.Membership) { c.pending.push(.Spawn(bits.clone())) }
+pub fn Commands.insert_members(mut c:Commands,e:ecs.Entity,bits:ecs.Membership) { c.pending.push(.Insert { entity:e,mask:bits.clone() }) }
+pub fn Commands.remove_members(mut c:Commands,e:ecs.Entity,bits:ecs.Membership) { c.pending.push(.Remove { entity:e,mask:bits.clone() }) }
+
+pub fn Commands.apply(mut c: Commands, mut w: ecs.World<Table>) {
+    for op in c.pending {
+        match op {
+            .Spawn(mask) => { let _ = w.spawn_members(mask) }
+            .Despawn(e) => { let _ = w.despawn(e) }
+            .Insert { entity, mask } => { let _ = w.insert_members(entity, mask) }
+            .Remove { entity, mask } => { let _ = w.remove_members(entity, mask) }
+        }
+    }
+    c.pending.clear()
+}
+
+/// Merge a worker's deferred operations at the barrier, before stage playback.
+pub fn Commands.append(mut c: Commands, mut other: Commands) {
+    for op in move std.mem.replace(mut other.pending, []) { c.pending.push(move op) }
+}

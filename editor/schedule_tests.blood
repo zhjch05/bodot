@@ -1,0 +1,554 @@
+namespace bodot
+
+@derive(bodot.IntoSystem)
+fn move_test(mut t: engine.Transform) { t.position.x += 1.0 }
+
+@derive(bodot.IntoSystem)
+fn accelerate_test(mut b: engine.Body) { b.velocity.x += 2.0 }
+
+@derive(bodot.IntoSystem)
+fn steer_test(b: engine.Body, mut t: engine.Transform) { t.position.x += b.velocity.x }
+
+@derive(bodot.Schedule)
+priv fn test_systems() -> [System; 3] {
+    [
+        System { name: "move", bind: move_test_system },
+        System { name: "accelerate", bind: accelerate_test_system },
+        System { name: "steer", bind: steer_test_system },
+    ]
+}
+
+
+test "independent writes run together before their dependent join" {
+    provide { std.tasks.PoolTasks, test_systems_workers, GameWorkers } {
+        let p = Project.new("")
+        assert p.install(GameSchedule.all()) == ""
+        assert p.plan() == "FixedUpdate batch 1    move + accelerate\nFixedUpdate batch 2    steer\n"
+        p.parallel = true
+        let a = ecs.World.new<engine.Table>()
+        let _ = a.spawn(engine.BODY | engine.TRANSFORM)
+        let _ = a.spawn(engine.TRANSFORM)
+        let b = a.clone()
+        for _i in 0..10 {
+            p.run_scheduled(.FixedUpdate, mut a, engine.Input.none(), engine.STEP)
+            p.run_stage(.FixedUpdate, mut b, engine.Input.none(), engine.STEP)
+            assert engine.save(a) == engine.save(b)
+        }
+        assert a.tables[0].transform.all()[0].position.x == 120.0
+        assert a.tables[1].transform.all()[0].position.x == 10.0
+    }
+}
+
+test "invalid systems and dependency cycles reject the whole plan" {
+    let p = Project.new("")
+    let defs = test_systems().to_vec()
+    defs[0].after = "accelerate"
+    assert p.install(defs.clone()) == ""
+    assert p.order == [1, 0, 2]
+    defs[1].after = "move"
+    assert p.install(defs.clone()).contains("cycle")
+    assert p.order == [1, 0, 2]
+    defs[1].after = ""
+    defs[0].without = engine.TRANSFORM
+    assert p.install(defs.clone()).contains("contradictory")
+    defs[0].without = 0
+    defs[0].changed = true
+    assert p.install(defs.clone()).contains("changed")
+    defs[0].name = "accelerate"
+    defs[0].changed = false
+    assert p.install(defs.clone()).contains("duplicate")
+}
+
+test "native queries defer structural edits and reject aliased writes" {
+    let p = Project.new("")
+    let w = ecs.World.new<engine.Table>()
+    assert p.install([System { name: "bad", bind: { mut q =>
+        q.write_pair<engine.Body, engine.Body>({ mut _a, mut _b => () })
+    } }].to_vec()).contains("invalid")
+    let defs = [
+        System { name: "init", phase: .Startup, bind: { mut q =>
+            q.once({ mut _state, _input, _time, mut commands => commands.spawn(engine.BODY | engine.TRANSFORM) })
+        } },
+        System { name: "pair", bind: { mut q =>
+            q.write_pair<engine.Body, engine.Transform>({ mut b, mut t =>
+                b.velocity.x = 3.0
+                t.position.x = 4.0
+            })
+        } },
+        System { name: "remove", bind: { mut q =>
+            q.each<engine.Body>({ e, mut b, mut commands =>
+                assert b.velocity.x == 3.0
+                commands.remove(e, engine.BODY)
+            })
+        } },
+        System { name: "observe", bind: { mut q =>
+            q.read<engine.Body>({ b => assert b.velocity.x == 3.0 })
+        } },
+    ]
+    assert p.install(defs.to_vec()) == ""
+    p.start(mut w)
+    let e = w.tables[0].head.ids.all()[0]
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.mask(e) == engine.TRANSFORM
+    assert w.tables[1].transform.all()[0].position.x == 4.0
+}
+
+test "component derive resolves storage by type even when the scene key differs" {
+    let p = Project.new("")
+    assert p.install([System { name: "sky", bind: { mut q =>
+        q.write<engine.Environment>({ mut _sky => () })
+    } }].to_vec()) == ""
+    assert p.systems[0].writes == engine.ENV
+    assert engine.Component.name<engine.Environment>() == "env"
+    let w = ecs.World.new<engine.Table>()
+    let _ = w.spawn(engine.ENV)
+    let before = w.tables[0].env.stamp()
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.tables[0].env.stamp() != before
+}
+
+test "plan explains hazards and names broken dependencies" {
+    let p = Project.new("")
+    let defs = test_systems().to_vec()
+    assert p.install(defs.clone()) == ""
+    assert p.explain().contains("after accelerate    shared body")
+    defs[0].after = "missing"
+    assert p.install(defs.clone()) == "move depends on missing system missing"
+    defs[0].after = "accelerate"
+    defs[1].phase = .Startup
+    assert p.install(defs.clone()).contains("another phase")
+    defs[1].phase = .FixedUpdate
+    defs[1].after = "move"
+    let error = p.install(defs.clone())
+    assert error.contains("move") && error.contains("accelerate") && error.contains("cycle")
+}
+
+@derive(bodot.IntoSystem)
+fn startup_test(mut _state: resources.State, _input: engine.Input, _time: engine.Time, mut commands: engine.Commands) {
+    commands.spawn(engine.BODY)
+}
+
+@derive(bodot.IntoSystem)
+fn cleanup_test(e: ecs.Entity, _body: engine.Body, mut commands: engine.Commands) {
+    commands.despawn(e)
+}
+
+test "schedule helpers preserve phase, input edges and deferred edits" {
+    let p = Project.new("")
+    assert p.install([
+        system("init", startup_test_system).in_phase(.Startup),
+        system("move", accelerate_test_system),
+        system("clear", cleanup_test_system).on_press(engine.KEY_SPACE).depends_on("move"),
+    ].to_vec()) == ""
+    assert p.systems[2].reads == engine.BODY && p.systems[2].writes == 0
+    let w = ecs.World.new<engine.Table>()
+    p.start(mut w)
+    let input = engine.Input.none()
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    assert w.len() == 1
+    input.set(engine.KEY_SPACE, true)
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    assert w.len() == 0
+}
+
+@derive(bodot.IntoSystem)
+fn integrate_rows(mut t: engine.Transform, clock: engine.Time, b: engine.Body, id: ecs.Entity, input: engine.Input, p: engine.Parent, mut commands: engine.Commands) {
+    t.position.x += b.velocity.x * clock.delta
+    if p.entity == ecs.NONE && input.hit(engine.KEY_SPACE) { commands.remove(id, engine.PARENT) }
+}
+
+@derive(bodot.IntoSystem)
+fn auto_start(mut commands: engine.Commands) { commands.spawn(engine.BODY | engine.TRANSFORM | engine.PARENT) }
+
+test "DI resolves arbitrary parameter order and independent change cursors" {
+    let p = Project.new("")
+    assert p.install([
+        system("start", auto_start_system).in_phase(.Startup),
+        system("integrate", integrate_rows_system).on_change(),
+    ].to_vec()) == ""
+    assert p.systems[1].writes == engine.TRANSFORM
+    assert p.systems[1].reads == (engine.BODY | engine.PARENT)
+    let w = ecs.World.new<engine.Table>()
+    p.start(mut w)
+    let input = engine.Input.none()
+    let e = w.tables[0].head.ids.all()[0]
+    let first = w.tables[0].body.edit(); first[0].velocity.x = 4.0
+    p.run_stage(.FixedUpdate, mut w, input, 0.5)
+    p.run_stage(.FixedUpdate, mut w, input, 0.5)
+    assert w.tables[0].transform.all()[0].position.x == 2.0
+    let parents = w.tables[0].parent.edit(); parents[0].entity = ecs.NONE
+    p.run_stage(.FixedUpdate, mut w, input, 0.5)
+    assert w.tables[0].transform.all()[0].position.x == 4.0
+    input.set(engine.KEY_SPACE, true)
+    let second = w.tables[0].body.edit(); second[0].velocity.x = 6.0
+    p.run_stage(.FixedUpdate, mut w, input, 0.5)
+    assert w.mask(e) == (engine.BODY | engine.TRANSFORM)
+    assert w.tables[1].transform.all()[0].position.x == 7.0
+}
+
+@derive(std.Default, ecs.Reflect)
+struct UnknownFilter {}
+
+test "typed filters use reflected identity and leave component access unchanged" {
+    let p = Project.new("")
+    let entry = system("move", move_test_system).requiring<engine.Environment>().excluding<engine.Hidden>()
+    assert p.install([entry].to_vec()) == ""
+    assert p.systems[0].with == engine.ENV && p.systems[0].without == engine.HIDDEN
+    assert p.systems[0].reads == 0 && p.systems[0].writes == engine.TRANSFORM
+    let w = ecs.World.new<engine.Table>()
+    let _ = w.spawn(engine.TRANSFORM | engine.ENV)
+    let _ = w.spawn(engine.TRANSFORM | engine.ENV | engine.HIDDEN)
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.tables[0].transform.all()[0].position.x == 1.0
+    assert w.tables[1].transform.all()[0].position.x == 0.0
+    let runtime = system("runtime", move_test_system).requiring<UnknownFilter>()
+    assert p.install([runtime].to_vec()) == ""
+    let .Some(e) = w.at(1) else { assert false; return }
+    assert w.attach(e, UnknownFilter {})
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.tables[0].transform.all()[0].position.x == 1.0
+    assert w.tables[1].transform.all()[0].position.x == 1.0
+    let bad = system("bad", move_test_system).requiring<UnknownFilter>().excluding<UnknownFilter>()
+    assert p.install([bad].to_vec()) != ""
+}
+
+@derive(Copy, components.Component)
+struct RuntimeGain { value: f32 = 1.0 }
+
+@derive(Copy, components.Component)
+struct RuntimeOutput { value: f32 = 0.0 }
+
+@derive(bodot.IntoSystem)
+fn accumulate_runtime(gain: RuntimeGain, mut out: RuntimeOutput) { out.value += gain.value }
+
+test "runtime query detects sparse membership and reads without retriggering its own writes" {
+    let p = Project.new("")
+    assert p.install([system("sum", accumulate_runtime_system).on_change()].to_vec()) == ""
+    let w = ecs.World.new<engine.Table>()
+    let a = w.spawn(0)
+    let b = w.spawn(0)
+    assert w.attach(a, RuntimeGain {}) && w.attach(b, RuntimeGain { value: 2.0 })
+    assert w.attach(a, RuntimeOutput {})
+    let input = engine.Input.none()
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    let .Some(first) = w.component(a, RuntimeOutput {}) else { assert false; return }
+    assert first.value == 1.0 && w.component(b, RuntimeOutput {}) is .None
+    assert w.attach(b, RuntimeOutput {})
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    let .Some(second) = w.component(b, RuntimeOutput {}) else { assert false; return }
+    assert second.value == 2.0
+    assert w.attach(b, RuntimeGain { value: 4.0 })
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    let .Some(last) = w.component(b, RuntimeOutput {}) else { assert false; return }
+    assert last.value == 6.0
+}
+
+@derive(resources.Resource)
+struct TestScore { points: u64 = 11 }
+
+@derive(resources.Resource)
+struct TestBonus { amount: u64 = 3 }
+
+@derive(bodot.IntoSystem)
+fn add_bonus(mut score: resources.Res<TestScore>, bonus: resources.Res<TestBonus>, mut calls: resources.Local<TestScore>) {
+    score.value.points += bonus.value.amount
+    calls.value.points += 1
+}
+
+@derive(bodot.IntoSystem)
+fn observe_score(score: resources.Res<TestScore>) { assert score.value.points >= 14 }
+
+test "typed resources share a world key and isolate a local of the same type" {
+    let app = Project.new("")
+    assert app.install([system("add", add_bonus_system), system("observe", observe_score_system)].to_vec()) == ""
+    assert app.batches.len() == 2
+    assert app.explain().contains("after add    resources bodot.TestScore")
+    let w = ecs.World.new<engine.Table>()
+    app.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.state.data.get<TestScore>().points == 14
+    assert w.state.locals[0].get<TestScore>().points == 12
+    let copy = w.clone()
+    w.state.data.set(TestBonus { amount: 9007199254740993 })
+    app.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.state.data.get<TestScore>().points == 9007199254741007
+    assert copy.state.data.get<TestScore>().points == 14
+}
+
+test "resource dependencies beyond the first 64 keys stay independent" {
+    let a = system("writer", add_bonus_system)
+    let b = system("reader", observe_score_system)
+    for i in 0..96 { a.resource_writes.push("game.Score$i") }
+    b.resource_reads.push("game.Score96")
+    assert !conflicts(a, b)
+    b.resource_reads.push("game.Score95")
+    assert conflicts(a, b) && conflicts(b, a)
+    assert resource_conflicts(a, b) == ["game.Score95"]
+}
+
+@derive(resources.Resource)
+struct TestTrace { samples: Vec<f32> = [], label: str = "" }
+
+@derive(bodot.IntoSystem)
+fn measure_trace(trace: TestTrace.View, mut score: resources.Res<TestScore>) {
+    assert trace.label == "a label longer than inline string capacity"
+    score.value.points += trace.samples.len()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_trace(p: Project, mut w: ecs.World<engine.Table>) {
+    for _i in 0..16 { p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP) }
+}
+
+test "native resource view and independent writer keep the read stamp and buffer" {
+    let p = Project.new("")
+    assert p.install([system("measure", measure_trace_system)].to_vec()) == ""
+    let w = p.world()
+    assert w.state.data.read<TestTrace>().field("samples").get<Vec<f32>>() is .None
+    w.state.data.set(TestTrace { samples: [1.5f32, 2.0f32].to_vec(), label: "a label longer than inline string capacity" })
+    let stamp = w.state.data.stamp(resources.key<TestTrace>(false))
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    warm_trace(p, mut w)
+    assert w.state.data.stamp(resources.key<TestTrace>(false)) == stamp
+    assert w.state.data.get<TestScore>().points == 45
+    let snapshot = w.state.data.get<TestTrace>()
+    snapshot.samples[0] = 0.0
+    let trace = w.state.data.read<TestTrace>()
+    assert trace.field("samples").get<Vec<f32>>() is .Some(values) && values[0] == 1.5
+    assert trace.field("samples").get<str>() is .None
+    assert trace.field("label").get<str>() is .Some(text) && text == snapshot.label
+}
+
+@derive(resources.Resource)
+struct TestLeft { gain: f32 = 2.0, enabled: bool = true }
+
+@derive(resources.Resource)
+struct TestRight { gain: f32 = 3.0, enabled: bool = false }
+
+@derive(bodot.IntoSystem)
+fn set_left(mut left: resources.Res<TestLeft>) { left.value.gain += 1.0 }
+
+@derive(bodot.IntoSystem)
+fn check_pair(left: TestLeft.View, right: TestRight.View) {
+    assert left.gain == 4.0 && right.gain == 3.0
+    assert left.enabled && !right.enabled
+}
+
+test "typed resource views preserve nominal keys and missing defaults" {
+    let p = Project.new("")
+    assert p.install([
+        system("first", set_left_system), system("second", set_left_system),
+        system("observe", check_pair_system),
+    ].to_vec()) == ""
+    assert p.batches.len() == 3
+    assert p.systems[2].resource_reads == ["bodot.TestLeft", "bodot.TestRight"]
+    let w = p.world()
+    p.run_stage(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    assert w.state.data.stamp("bodot.TestRight") == 0
+}
+
+@derive(resources.Group)
+struct Reading { label: str = "new", values: Vec<u64> }
+@derive(resources.Group)
+struct ChannelPair { first: Reading.Data, second: Reading.Data }
+
+@derive(resources.Resource)
+struct Telemetry {
+    channels: ChannelPair.Data = ChannelPair.Data {
+        first: Reading.Data { values: [] }, second: Reading.Data { values: [] },
+    },
+    count: u64 = 0,
+}
+
+@derive(bodot.IntoSystem)
+fn collect_trace(mut trace: Telemetry.Mut) {
+    trace.count += 1
+    trace.channels.first.values.push(trace.count)
+    trace.channels.second.label = "sampled"
+    trace.channels.second.values.push(trace.count + 10)
+}
+
+@derive(bodot.IntoSystem)
+fn observe_trace(trace: Telemetry.View, mut score: TestScore.Mut) {
+    assert trace.channels.first.label == "new"
+    assert trace.channels.second.label == "sampled"
+    assert trace.channels.first.values.len() == trace.count
+    assert trace.channels.first.values[trace.count - 1] == trace.count
+    score.points += trace.channels.second.values[trace.count - 1]
+}
+
+test "nested resource views and writes share one parent key across repeated child types" {
+    let p = Project.new("")
+    assert p.install([system("capture", collect_trace_system), system("read", observe_trace_system)].to_vec()) == ""
+    assert p.systems[0].resource_writes == ["bodot.Telemetry"]
+    assert p.systems[1].resource_reads == ["bodot.Telemetry"]
+    assert p.batches.len() == 2
+    let w = p.world()
+    let input = engine.Input.none()
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    let prior = w.clone()
+    let before = w.state.data.stamp("bodot.Telemetry")
+    p.run_stage(.FixedUpdate, mut w, input, engine.STEP)
+    assert w.state.data.stamp("bodot.Telemetry") > before
+    assert w.state.data.get<TestScore>().points == 34
+    assert prior.state.data.get<Telemetry>().channels.first.values.len() == 1
+    let read = w.state.data.read<Telemetry>()
+    assert read.field("channels.first.values").get<Vec<u64>>() is .Some(a) && a[1] == 2
+    assert read.field("channels.second.values").get<Vec<u64>>() is .Some(b) && b[1] == 12
+    assert read.field("channels.third.values").get<Vec<u64>>() is .None
+    p.start(mut w)
+    assert w.state.data.get<Telemetry>().channels.second.label == "new"
+}
+
+@derive(resources.Resource)
+struct FieldTest {
+    samples: Vec<i32> = [],
+    flags: u8 = 1,
+    count: u64 = 0,
+}
+
+@derive(bodot.IntoSystem)
+fn append_sample(mut samples: resources.At<FieldTest, Vec<i32>>) { samples.value.push(-9) }
+
+@derive(bodot.IntoSystem)
+fn update_count(mut count: resources.At<FieldTest, u64>, flags: resources.At<FieldTest, u8>) {
+    count.value += flags.value.to_u64()
+}
+
+@derive(bodot.IntoSystem)
+fn read_fields(value: FieldTest.View) {
+    assert value.samples.len() == value.count && value.samples[0] == -9 && value.flags == 1
+}
+
+@derive(bodot.Schedule)
+priv fn field_schedule() -> [System; 3] {
+    [
+        system("append", append_sample_system),
+        system("count", update_count_system),
+        system("observe", read_fields_system),
+    ]
+}
+
+test "field resource joins partial writes and preserves untouched stamps" {
+    provide { std.tasks.PoolTasks, field_schedule_workers, GameWorkers } {
+        let app = Project.new("")
+        assert app.install(field_schedule().to_vec()) == ""
+        assert app.plan() == "FixedUpdate batch 1    append + count\nFixedUpdate batch 2    observe\n"
+        app.parallel = true
+        let w = app.world()
+        for _i in 0..3 { app.run_scheduled(.FixedUpdate, mut w, engine.Input.none(), engine.STEP) }
+        assert w.state.data.stamp(resources.field_key<FieldTest>("flags")) == 0
+        let first = w.state.data.stamp(resources.field_key<FieldTest>("count"))
+        assert first > 0 && w.state.data.get<FieldTest>().count == 3
+        w.state.data.set(FieldTest {})
+        assert w.state.data.stamp(resources.field_key<FieldTest>("flags")) > first
+    }
+}
+
+@derive(resources.Projection)
+struct FirstChannel {
+    channels__first__values: Telemetry,
+    channels__first__label: Telemetry,
+}
+
+@derive(resources.Projection)
+struct SecondChannel { channels__second__values: Telemetry }
+
+@derive(bodot.IntoSystem)
+fn sample_first(mut channel: FirstChannel.Mut) {
+    channel.channels__first__values.push(42)
+    channel.channels__first__label = "first"
+}
+
+@derive(bodot.IntoSystem)
+fn sample_second(mut channel: SecondChannel.Mut) { channel.channels__second__values.push(9) }
+
+@derive(bodot.IntoSystem)
+fn inspect_first(channel: FirstChannel.View) {
+    assert channel.channels__first__values[0] == 42 && channel.channels__first__label == "first"
+}
+
+@derive(bodot.Schedule)
+priv fn projection_schedule() -> [System; 3] {
+    [
+        system("first", sample_first_system),
+        system("second", sample_second_system),
+        system("read", inspect_first_system),
+    ]
+}
+
+test "typed projections distinguish repeated nested groups and commit multiple leaves" {
+    provide { std.tasks.PoolTasks, projection_schedule_workers, GameWorkers } {
+        let app = Project.new("")
+        assert app.install(projection_schedule().to_vec()) == ""
+        assert app.plan() == "FixedUpdate batch 1    first + second\nFixedUpdate batch 2    read\n"
+        assert app.systems[0].resource_writes == ["bodot.Telemetry#channels.first.values", "bodot.Telemetry#channels.first.label"]
+        assert app.systems[2].resource_reads == app.systems[0].resource_writes
+        app.parallel = true
+        let w = app.world()
+        for _i in 0..3 { app.run_scheduled(.FixedUpdate, mut w, engine.Input.none(), engine.STEP) }
+        let result = w.state.data.get<Telemetry>()
+        assert result.channels.first.values.len() == 3 && result.channels.second.values[2] == 9
+        assert result.channels.second.label == "new" && result.count == 0
+    }
+}
+
+test "schedule infers handler names and keeps explicit labels" {
+    let app = Project.new("")
+    assert app.install([
+        schedule(move_test_system),
+        system("custom", accelerate_test_system).depends_on("move_test"),
+    ].to_vec()) == ""
+    assert app.plan() == "FixedUpdate batch 1    move_test\nFixedUpdate batch 2    custom\n"
+    assert app.install([schedule(move_test_system), schedule(move_test_system)].to_vec()) == "duplicate system move_test"
+}
+
+@derive(ecs.Resource)
+@bodot.IntoSystem(resource: true)
+struct SimulationSpeed { scale: f32 = 1.0 }
+
+@derive(bodot.IntoSystem)
+fn slow_simulation(mut speed: SimulationSpeed) { speed.scale *= 0.5 }
+
+@derive(bodot.IntoSystem)
+fn check_speed(speed: SimulationSpeed) { assert speed.scale == 0.5 }
+
+@derive(bodot.Schedule)
+fn simple_registration(mut app: Systems) {
+    app.add_systems(.Startup, [schedule(slow_simulation_system)])
+    app.add_systems(.FixedUpdate, [schedule(move_test_system), schedule(check_speed_system)])
+    app.add_systems(.AfterPhysics, [schedule(steer_test_system)])
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_lookup() {
+    for i in 0..4 {
+        let entry = lookup_system(simple_registration, i)
+        assert entry.phase == (if i == 0 { SchedulePhase.Startup } else if i == 3 { SchedulePhase.AfterPhysics } else { SchedulePhase.FixedUpdate })
+    }
+}
+
+test "schedule builder keeps worker slots and resource access across stages" {
+    provide { std.tasks.PoolTasks, simple_registration_workers, GameWorkers } {
+        check_lookup()
+        let app = Project.new("")
+        assert app.install(GameSchedule.all()) == ""
+        assert app.systems[0].resource_writes == ["bodot.SimulationSpeed"]
+        assert app.systems[2].resource_reads == ["bodot.SimulationSpeed"]
+        assert app.plan() == "Startup batch 1    slow_simulation\nFixedUpdate batch 1    move_test + check_speed\nAfterPhysics batch 1    steer_test\n"
+        let w = app.world()
+        let _ = w.spawn(engine.TRANSFORM | engine.BODY)
+        app.parallel = true
+        app.start(mut w)
+        assert w.state.data.get<SimulationSpeed>().scale == 0.5
+        app.run_scheduled(.FixedUpdate, mut w, engine.Input.none(), engine.STEP)
+    }
+}
+
+test "fluent templates remember the first invalid registration" {
+    let scene = engine.Scene.new("Item")
+    scene.add(engine.SceneEntity.new("actor", "Actor").with(engine.Body {}))
+    let app = Project.new("").template("item", scene).template("item", scene).template("other", scene)
+    assert app.install([]) == "duplicate scene blood:item"
+    assert app.library.contains("blood:item") && !app.library.contains("blood:other")
+}

@@ -1,0 +1,88 @@
+/// Typed authoring and file authoring share the same declarative document and
+/// validation path. Only authoring and loading perform this conversion.
+namespace engine
+
+pub struct Scene {
+    pub name: str,
+    priv records: Vec<str> = [],
+    pub types: Vec<ecs.Description> = [],
+}
+
+pub struct SceneEntity {
+    priv id: str,
+    priv label: str,
+    priv fields: Vec<str> = [],
+    priv types: Vec<ecs.Description> = [],
+}
+
+pub fn Scene.new(name: str) -> Scene { Scene { name: name.clone() } }
+pub fn SceneEntity.new(id: str, label: str) -> SceneEntity { SceneEntity { id:id.clone(), label:label.clone() } }
+
+pub fn SceneEntity.with<C: ecs.Reflect + std.Default>(move node: SceneEntity, component: C) -> SceneEntity {
+    let d = ecs.describe_type<C>()
+    let key = d.key.clone()
+    if ecs.column_bit<Table,C>() is .Some(bit) { key = ecs.Table.comp_name<Table>(bit) }
+    else { node.types.push(d.clone()) }
+    node.fields.push(key.clone())
+    for i in 0..d.fields.len() {
+        let value = ecs.Reflect.get(component,i)
+        if value is .Absent { continue }
+        if value is .Link { e } && e != ecs.NONE {
+            // Runtime handles do not survive instantiation. The loader reports
+            // these as invalid references. Use link() for persistent targets.
+            node.fields.push("$key.${d.fields[i].name}=@!runtime_handle")
+            continue
+        }
+        if ecs.show(value) == ecs.show(d.defaults[i]) { continue }
+        node.fields.push("$key.${d.fields[i].name}=${show_field(d.fields[i],value)}")
+    }
+    move node
+}
+
+pub fn SceneEntity.link(move node: SceneEntity, field: str, target: str) -> SceneEntity {
+    node.fields.push("$field=@$target")
+    move node
+}
+
+pub fn SceneEntity.parent(move node: SceneEntity, target: str) -> SceneEntity {
+    node.link("parent.entity", target)
+}
+
+pub fn Scene.add(mut scene: Scene, move node: SceneEntity) {
+    for d in node.types {
+        let known = false
+        for old in scene.types { if old.path == d.path { known = true; break } }
+        if !known { scene.types.push(d.clone()) }
+    }
+    let line = std.text.Builder.new()
+    line.push_str("entity ${node.id} ${ecs.quote(node.label)}")
+    for word in node.fields { line.push_str(" $word") }
+    scene.records.push(line.finish())
+}
+
+pub fn Scene.mount(mut scene: Scene, scope: str, asset: str) {
+    scene.records.push("mount $scope ${ecs.quote(asset)}")
+}
+
+pub fn Scene.text(scene: Scene) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("scene 2 ${scene.name}")
+    for line in scene.records { out.push_line(line) }
+    out.finish()
+}
+
+pub fn Scene.instantiate(scene: Scene, mut w: ecs.World<Table>) -> Reply {
+    let fresh = w.empty_like()
+    for d in scene.types {
+        let error = fresh.register(d)
+        if error != "" { return bad(error) }
+    }
+    let result = load_document(mut fresh, scene.text())
+    if result.ok { w = move fresh }
+    result
+}
+
+/// Match the scene parser's sRGB conversion for packed 0xRRGGBB colors.
+pub fn srgb(rgb: u32) -> math.Vec3 {
+    math.Vec3.new(linear((rgb >> 16).to_u8()), linear((rgb >> 8).to_u8()), linear(rgb.to_u8()))
+}
